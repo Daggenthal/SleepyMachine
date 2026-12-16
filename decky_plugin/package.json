@@ -1,0 +1,24 @@
+{
+  "name": "steamos-quick-resume",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Decky Loader UI for SteamOS Quick Resume",
+  "scripts": {
+    "build": "rollup -c",
+    "watch": "rollup -c -w",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@decky/api": "^1.2.0",
+    "@decky/ui": "^5.0.4",
+    "react-icons": "^5.3.0"
+  },
+  "devDependencies": {
+    "@decky/rollup": "^1.0.2",
+    "@types/react": "^18.3.0",
+    "react": "^18.3.1",
+    "rollup": "^4.24.0",
+    "typescript": "^5.6.3"
+  }
+}

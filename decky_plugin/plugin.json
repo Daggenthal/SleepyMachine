@@ -1,0 +1,10 @@
+{
+  "name": "SleepyMachine",
+  "author": "Daggenthal & SleepyMachine Contributors",
+  "flags": ["root"],
+  "api_version": 1,
+  "publish": {
+    "tags": ["utility", "suspend", "quick-resume"],
+    "description": "Xbox Series X-style Quick Resume for SteamOS: snapshot and restore running games with VRAM eviction and time-namespace sync."
+  }
+}

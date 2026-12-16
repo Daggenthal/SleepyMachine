@@ -1,0 +1,3815 @@
+#include "generated_dispatch.hpp"
+#include "ipc_server.hpp"
+#include "layer_log.hpp"
+#include "layer_state.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dirent.h>
+#include <limits.h>
+#include <shared_mutex>
+#include <sys/mman.h>
+#include <unistd.h>
+
+namespace sqr {
+
+namespace {
+
+VkLayerInstanceCreateInfo* find_layer_instance_info(
+    const VkInstanceCreateInfo* pCreateInfo,
+    VkLayerFunction fn) {
+    auto* chain = const_cast<VkLayerInstanceCreateInfo*>(
+        reinterpret_cast<const VkLayerInstanceCreateInfo*>(pCreateInfo->pNext));
+    while (chain) {
+        if (chain->sType == VK_STRUCTURE_TYPE_LOADER_INSTANCE_CREATE_INFO &&
+            chain->function == fn) {
+            return chain;
+        }
+        chain = const_cast<VkLayerInstanceCreateInfo*>(
+            reinterpret_cast<const VkLayerInstanceCreateInfo*>(chain->pNext));
+    }
+    return nullptr;
+}
+
+VkLayerDeviceCreateInfo* find_layer_device_info(
+    const VkDeviceCreateInfo* pCreateInfo,
+    VkLayerFunction fn) {
+    auto* chain = const_cast<VkLayerDeviceCreateInfo*>(
+        reinterpret_cast<const VkLayerDeviceCreateInfo*>(pCreateInfo->pNext));
+    while (chain) {
+        if (chain->sType == VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO &&
+            chain->function == fn) {
+            return chain;
+        }
+        chain = const_cast<VkLayerDeviceCreateInfo*>(
+            reinterpret_cast<const VkLayerDeviceCreateInfo*>(chain->pNext));
+    }
+    return nullptr;
+}
+
+void stamp_device_loader_data(DeviceData& dev, void* obj) {
+    if (dev.has_preserved_loader_dispatch) {
+        *reinterpret_cast<void**>(obj) = dev.preserved_loader_dispatch;
+        return;
+    }
+    set_loader_magic_value(obj);
+    if (dev.set_device_loader_data && dev.wrapped_device != nullptr) {
+        dev.set_device_loader_data(reinterpret_cast<VkDevice>(dev.wrapped_device), obj);
+    } else if (dev.wrapped_device != nullptr) {
+        // Fallback: copy loader dispatch table directly from WrappedDevice
+        *reinterpret_cast<void**>(obj) = *reinterpret_cast<void**>(dev.wrapped_device);
+    }
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Shadow Mapping Sync
+// ---------------------------------------------------------------------------
+
+void free_shadow_buffer(MemoryAllocationRecord& rec) {
+    if (!rec.shadow_ptr) {
+        return;
+    }
+    if (rec.shadow_is_mmap && rec.shadow_mmap_len > 0) {
+        munmap(rec.shadow_ptr, rec.shadow_mmap_len);
+    } else {
+        std::free(rec.shadow_ptr);
+    }
+    rec.shadow_ptr = nullptr;
+    rec.shadow_is_mmap = false;
+    rec.shadow_mmap_len = 0;
+}
+
+void sync_shadow_mappings_to_gpu(DeviceData& dev) {
+    std::lock_guard<std::mutex> lock(dev.state_mutex);
+    if (dev.torn_down_for_freeze) {
+        return;
+    }
+    for (auto& [_, rec] : dev.allocations) {
+        if (!rec.is_mapped || !rec.shadow_ptr || !rec.real_mapped_ptr || rec.size == 0) {
+            continue;
+        }
+        std::memcpy(rec.real_mapped_ptr, rec.shadow_ptr, static_cast<size_t>(rec.size));
+        if (!rec.is_host_coherent && dev.dispatch.FlushMappedMemoryRanges) {
+            VkMappedMemoryRange range{};
+            range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+            range.memory = rec.real_handle;
+            range.offset = 0;
+            range.size = VK_WHOLE_SIZE;
+            dev.dispatch.FlushMappedMemoryRanges(dev.real_device, 1, &range);
+        }
+    }
+}
+
+void sync_gpu_to_shadow_mappings(DeviceData& dev) {
+    std::lock_guard<std::mutex> lock(dev.state_mutex);
+    if (dev.torn_down_for_freeze) {
+        return;
+    }
+    for (auto& [_, rec] : dev.allocations) {
+        if (!rec.is_mapped || !rec.shadow_ptr || !rec.real_mapped_ptr || rec.size == 0) {
+            continue;
+        }
+        // Only sync GPU -> shadow for HOST_CACHED (readback) allocations so we never clobber
+        // concurrent CPU writes to write-combined upload/staging rings on other threads.
+        if ((rec.property_flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) == 0) {
+            continue;
+        }
+        if (!rec.is_host_coherent && dev.dispatch.InvalidateMappedMemoryRanges) {
+            VkMappedMemoryRange range{};
+            range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+            range.memory = rec.real_handle;
+            range.offset = 0;
+            range.size = VK_WHOLE_SIZE;
+            dev.dispatch.InvalidateMappedMemoryRanges(dev.real_device, 1, &range);
+        }
+        std::memcpy(rec.shadow_ptr, rec.real_mapped_ptr, static_cast<size_t>(rec.size));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// LayerRuntime
+// ---------------------------------------------------------------------------
+
+LayerRuntime& LayerRuntime::instance() {
+    static LayerRuntime runtime;
+    return runtime;
+}
+
+LayerRuntime::LayerRuntime() = default;
+
+LayerRuntime::~LayerRuntime() {
+    std::lock_guard<std::mutex> lock(ipc_mutex_);
+    if (ipc_server_) {
+        ipc_server_->stop();
+        ipc_server_.reset();
+    }
+}
+
+void LayerRuntime::register_instance(void* key, std::shared_ptr<InstanceData> data) {
+    std::lock_guard<std::mutex> lock(registry_mutex_);
+    instances_[key] = std::move(data);
+}
+
+void LayerRuntime::unregister_instance(void* key) {
+    std::lock_guard<std::mutex> lock(registry_mutex_);
+    instances_.erase(key);
+}
+
+std::shared_ptr<InstanceData> LayerRuntime::find_instance(void* key) {
+    std::lock_guard<std::mutex> lock(registry_mutex_);
+    auto it = instances_.find(key);
+    return (it != instances_.end()) ? it->second : nullptr;
+}
+
+std::vector<std::shared_ptr<InstanceData>> LayerRuntime::snapshot_all_instances() {
+    std::lock_guard<std::mutex> lock(registry_mutex_);
+    std::vector<std::shared_ptr<InstanceData>> result;
+    result.reserve(instances_.size());
+    for (const auto& [_, inst] : instances_) {
+        result.push_back(inst);
+    }
+    return result;
+}
+
+void LayerRuntime::register_physical_device(VkPhysicalDevice app_phys, std::shared_ptr<InstanceData> inst) {
+    std::lock_guard<std::mutex> lock(registry_mutex_);
+    phys_to_instance_[app_phys] = std::move(inst);
+}
+
+std::shared_ptr<InstanceData> LayerRuntime::find_instance_by_phys(VkPhysicalDevice app_phys) {
+    {
+        std::lock_guard<std::mutex> lock(registry_mutex_);
+        auto it = phys_to_instance_.find(app_phys);
+        if (it != phys_to_instance_.end()) {
+            return it->second;
+        }
+    }
+    return find_instance(dispatch_key(app_phys));
+}
+
+VkPhysicalDevice LayerRuntime::translate_physical_device(VkPhysicalDevice app_phys) {
+    auto inst = find_instance_by_phys(app_phys);
+    if (!inst) {
+        return app_phys;
+    }
+    std::lock_guard<std::mutex> lock(inst->state_mutex);
+    return translate_handle(inst->physical_devices, app_phys);
+}
+
+void LayerRuntime::register_device(WrappedDevice* wrapped, std::shared_ptr<DeviceData> data) {
+    std::lock_guard<std::mutex> lock(registry_mutex_);
+    devices_[wrapped] = std::move(data);
+}
+
+void LayerRuntime::unregister_device(WrappedDevice* wrapped) {
+    std::lock_guard<std::mutex> lock(registry_mutex_);
+    devices_.erase(wrapped);
+}
+
+std::vector<std::shared_ptr<DeviceData>> LayerRuntime::snapshot_all_devices() {
+    std::lock_guard<std::mutex> lock(registry_mutex_);
+    std::vector<std::shared_ptr<DeviceData>> result;
+    result.reserve(devices_.size());
+    for (const auto& [_, dev] : devices_) {
+        result.push_back(dev);
+    }
+    return result;
+}
+
+void LayerRuntime::ensure_ipc_started() {
+    std::lock_guard<std::mutex> lock(ipc_mutex_);
+    if (!ipc_server_) {
+        ipc_server_ = std::make_unique<IpcServer>(*this);
+        if (!ipc_server_->start()) {
+            SQR_LOG_WARN("Failed to start IPC server; Quick Resume control unavailable");
+        }
+    }
+}
+
+void LayerRuntime::stop_ipc_if_no_instances() {
+    bool no_instances = false;
+    {
+        std::lock_guard<std::mutex> lock(registry_mutex_);
+        no_instances = instances_.empty();
+    }
+    if (no_instances) {
+        std::lock_guard<std::mutex> lock(ipc_mutex_);
+        if (ipc_server_) {
+            ipc_server_->stop();
+            ipc_server_.reset();
+        }
+    }
+}
+
+uint32_t LayerRuntime::count_open_drm_render_fds() {
+    uint32_t count = 0;
+    DIR* dir = opendir("/proc/self/fd");
+    if (!dir) {
+        return 0;
+    }
+
+    char link_path[300];
+    char target[PATH_MAX];
+    struct dirent* entry = nullptr;
+    while ((entry = readdir(dir)) != nullptr) {
+        if (entry->d_name[0] == '.') {
+            continue;
+        }
+        std::snprintf(link_path, sizeof(link_path), "/proc/self/fd/%s", entry->d_name);
+        ssize_t len = readlink(link_path, target, sizeof(target) - 1);
+        if (len <= 0) {
+            continue;
+        }
+        target[len] = '\0';
+        if (std::strncmp(target, "/dev/dri/renderD", 16) == 0) {
+            ++count;
+        }
+    }
+
+    closedir(dir);
+    return count;
+}
+
+uint32_t LayerRuntime::count_drm_render_vmas() {
+    uint32_t count = 0;
+    FILE* fp = std::fopen("/proc/self/maps", "r");
+    if (!fp) {
+        return 0;
+    }
+    char line[1024];
+    while (std::fgets(line, sizeof(line), fp)) {
+        if (std::strstr(line, "/dev/dri/renderD") != nullptr) {
+            ++count;
+        }
+    }
+    std::fclose(fp);
+    return count;
+}
+
+void LayerRuntime::populate_instance_dispatch(
+    InstanceDispatchTable& dt,
+    PFN_vkGetInstanceProcAddr gipa,
+    VkInstance real_inst) {
+    auto load = [&](const char* name) { return gipa(real_inst, name); };
+    dt.GetInstanceProcAddr = gipa;
+    dt.DestroyInstance = reinterpret_cast<PFN_vkDestroyInstance>(load("vkDestroyInstance"));
+    dt.CreateDevice = reinterpret_cast<PFN_vkCreateDevice>(load("vkCreateDevice"));
+    dt.EnumeratePhysicalDevices =
+        reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(load("vkEnumeratePhysicalDevices"));
+    dt.GetPhysicalDeviceProperties =
+        reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(load("vkGetPhysicalDeviceProperties"));
+    dt.GetPhysicalDeviceFeatures =
+        reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures>(load("vkGetPhysicalDeviceFeatures"));
+    dt.GetPhysicalDeviceFormatProperties =
+        reinterpret_cast<PFN_vkGetPhysicalDeviceFormatProperties>(load("vkGetPhysicalDeviceFormatProperties"));
+    dt.GetPhysicalDeviceMemoryProperties =
+        reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(load("vkGetPhysicalDeviceMemoryProperties"));
+    dt.GetPhysicalDeviceQueueFamilyProperties =
+        reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(
+            load("vkGetPhysicalDeviceQueueFamilyProperties"));
+    dt.EnumerateDeviceExtensionProperties =
+        reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(load("vkEnumerateDeviceExtensionProperties"));
+    dt.EnumerateDeviceLayerProperties =
+        reinterpret_cast<PFN_vkEnumerateDeviceLayerProperties>(load("vkEnumerateDeviceLayerProperties"));
+
+    dt.CreateWaylandSurfaceKHR =
+        reinterpret_cast<PFN_vkCreateWaylandSurfaceKHR>(load("vkCreateWaylandSurfaceKHR"));
+    dt.CreateXcbSurfaceKHR =
+        reinterpret_cast<PFN_vkCreateXcbSurfaceKHR>(load("vkCreateXcbSurfaceKHR"));
+    dt.CreateXlibSurfaceKHR =
+        reinterpret_cast<PFN_vkCreateXlibSurfaceKHR>(load("vkCreateXlibSurfaceKHR"));
+    dt.DestroySurfaceKHR = reinterpret_cast<PFN_vkDestroySurfaceKHR>(load("vkDestroySurfaceKHR"));
+    dt.GetPhysicalDeviceSurfaceSupportKHR =
+        reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceSupportKHR>(load("vkGetPhysicalDeviceSurfaceSupportKHR"));
+    dt.GetPhysicalDeviceSurfaceCapabilitiesKHR =
+        reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR>(
+            load("vkGetPhysicalDeviceSurfaceCapabilitiesKHR"));
+    dt.GetPhysicalDeviceSurfaceFormatsKHR =
+        reinterpret_cast<PFN_vkGetPhysicalDeviceSurfaceFormatsKHR>(load("vkGetPhysicalDeviceSurfaceFormatsKHR"));
+    dt.GetPhysicalDeviceSurfacePresentModesKHR =
+        reinterpret_cast<PFN_vkGetPhysicalDeviceSurfacePresentModesKHR>(
+            load("vkGetPhysicalDeviceSurfacePresentModesKHR"));
+    dt.CreateDebugUtilsMessengerEXT =
+        reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(load("vkCreateDebugUtilsMessengerEXT"));
+    dt.DestroyDebugUtilsMessengerEXT =
+        reinterpret_cast<PFN_vkDestroyDebugUtilsMessengerEXT>(load("vkDestroyDebugUtilsMessengerEXT"));
+}
+
+void LayerRuntime::populate_device_dispatch(
+    DeviceDispatchTable& dt,
+    PFN_vkGetDeviceProcAddr gdpa,
+    VkDevice real_dev) {
+    auto load = [&](const char* name) { return gdpa(real_dev, name); };
+    dt.GetDeviceProcAddr = gdpa;
+    dt.DestroyDevice = reinterpret_cast<PFN_vkDestroyDevice>(load("vkDestroyDevice"));
+    dt.DeviceWaitIdle = reinterpret_cast<PFN_vkDeviceWaitIdle>(load("vkDeviceWaitIdle"));
+    dt.GetDeviceQueue = reinterpret_cast<PFN_vkGetDeviceQueue>(load("vkGetDeviceQueue"));
+    dt.GetDeviceQueue2 = reinterpret_cast<PFN_vkGetDeviceQueue2>(load("vkGetDeviceQueue2"));
+    dt.AllocateMemory = reinterpret_cast<PFN_vkAllocateMemory>(load("vkAllocateMemory"));
+    dt.FreeMemory = reinterpret_cast<PFN_vkFreeMemory>(load("vkFreeMemory"));
+    dt.MapMemory = reinterpret_cast<PFN_vkMapMemory>(load("vkMapMemory"));
+    dt.UnmapMemory = reinterpret_cast<PFN_vkUnmapMemory>(load("vkUnmapMemory"));
+    dt.FlushMappedMemoryRanges =
+        reinterpret_cast<PFN_vkFlushMappedMemoryRanges>(load("vkFlushMappedMemoryRanges"));
+    dt.InvalidateMappedMemoryRanges =
+        reinterpret_cast<PFN_vkInvalidateMappedMemoryRanges>(load("vkInvalidateMappedMemoryRanges"));
+    dt.QueueSubmit = reinterpret_cast<PFN_vkQueueSubmit>(load("vkQueueSubmit"));
+    dt.QueueSubmit2 = reinterpret_cast<PFN_vkQueueSubmit2>(load("vkQueueSubmit2"));
+    if (!dt.QueueSubmit2) {
+        dt.QueueSubmit2 = reinterpret_cast<PFN_vkQueueSubmit2>(load("vkQueueSubmit2KHR"));
+    }
+    dt.QueueWaitIdle = reinterpret_cast<PFN_vkQueueWaitIdle>(load("vkQueueWaitIdle"));
+
+    dt.CreateBuffer = reinterpret_cast<PFN_vkCreateBuffer>(load("vkCreateBuffer"));
+    dt.DestroyBuffer = reinterpret_cast<PFN_vkDestroyBuffer>(load("vkDestroyBuffer"));
+    dt.GetBufferMemoryRequirements =
+        reinterpret_cast<PFN_vkGetBufferMemoryRequirements>(load("vkGetBufferMemoryRequirements"));
+    dt.BindBufferMemory = reinterpret_cast<PFN_vkBindBufferMemory>(load("vkBindBufferMemory"));
+    dt.BindBufferMemory2 = reinterpret_cast<PFN_vkBindBufferMemory2>(load("vkBindBufferMemory2"));
+    if (!dt.BindBufferMemory2) {
+        dt.BindBufferMemory2 = reinterpret_cast<PFN_vkBindBufferMemory2>(load("vkBindBufferMemory2KHR"));
+    }
+    dt.CreateBufferView = reinterpret_cast<PFN_vkCreateBufferView>(load("vkCreateBufferView"));
+    dt.DestroyBufferView = reinterpret_cast<PFN_vkDestroyBufferView>(load("vkDestroyBufferView"));
+
+    dt.CreateImage = reinterpret_cast<PFN_vkCreateImage>(load("vkCreateImage"));
+    dt.DestroyImage = reinterpret_cast<PFN_vkDestroyImage>(load("vkDestroyImage"));
+    dt.GetImageMemoryRequirements =
+        reinterpret_cast<PFN_vkGetImageMemoryRequirements>(load("vkGetImageMemoryRequirements"));
+    dt.GetImageSubresourceLayout =
+        reinterpret_cast<PFN_vkGetImageSubresourceLayout>(load("vkGetImageSubresourceLayout"));
+    dt.BindImageMemory = reinterpret_cast<PFN_vkBindImageMemory>(load("vkBindImageMemory"));
+    dt.BindImageMemory2 = reinterpret_cast<PFN_vkBindImageMemory2>(load("vkBindImageMemory2"));
+    if (!dt.BindImageMemory2) {
+        dt.BindImageMemory2 = reinterpret_cast<PFN_vkBindImageMemory2>(load("vkBindImageMemory2KHR"));
+    }
+
+    dt.CreateImageView = reinterpret_cast<PFN_vkCreateImageView>(load("vkCreateImageView"));
+    dt.DestroyImageView = reinterpret_cast<PFN_vkDestroyImageView>(load("vkDestroyImageView"));
+    dt.CreateSampler = reinterpret_cast<PFN_vkCreateSampler>(load("vkCreateSampler"));
+    dt.DestroySampler = reinterpret_cast<PFN_vkDestroySampler>(load("vkDestroySampler"));
+    dt.CreateFramebuffer = reinterpret_cast<PFN_vkCreateFramebuffer>(load("vkCreateFramebuffer"));
+    dt.DestroyFramebuffer = reinterpret_cast<PFN_vkDestroyFramebuffer>(load("vkDestroyFramebuffer"));
+    dt.CreateRenderPass = reinterpret_cast<PFN_vkCreateRenderPass>(load("vkCreateRenderPass"));
+    dt.DestroyRenderPass = reinterpret_cast<PFN_vkDestroyRenderPass>(load("vkDestroyRenderPass"));
+    dt.CreateShaderModule = reinterpret_cast<PFN_vkCreateShaderModule>(load("vkCreateShaderModule"));
+    dt.DestroyShaderModule = reinterpret_cast<PFN_vkDestroyShaderModule>(load("vkDestroyShaderModule"));
+    dt.CreatePipelineCache = reinterpret_cast<PFN_vkCreatePipelineCache>(load("vkCreatePipelineCache"));
+    dt.DestroyPipelineCache = reinterpret_cast<PFN_vkDestroyPipelineCache>(load("vkDestroyPipelineCache"));
+    dt.CreatePipelineLayout = reinterpret_cast<PFN_vkCreatePipelineLayout>(load("vkCreatePipelineLayout"));
+    dt.DestroyPipelineLayout = reinterpret_cast<PFN_vkDestroyPipelineLayout>(load("vkDestroyPipelineLayout"));
+    dt.CreateGraphicsPipelines =
+        reinterpret_cast<PFN_vkCreateGraphicsPipelines>(load("vkCreateGraphicsPipelines"));
+    dt.CreateComputePipelines =
+        reinterpret_cast<PFN_vkCreateComputePipelines>(load("vkCreateComputePipelines"));
+    dt.DestroyPipeline = reinterpret_cast<PFN_vkDestroyPipeline>(load("vkDestroyPipeline"));
+    dt.CreateDescriptorSetLayout =
+        reinterpret_cast<PFN_vkCreateDescriptorSetLayout>(load("vkCreateDescriptorSetLayout"));
+    dt.DestroyDescriptorSetLayout =
+        reinterpret_cast<PFN_vkDestroyDescriptorSetLayout>(load("vkDestroyDescriptorSetLayout"));
+    dt.CreateDescriptorPool = reinterpret_cast<PFN_vkCreateDescriptorPool>(load("vkCreateDescriptorPool"));
+    dt.DestroyDescriptorPool = reinterpret_cast<PFN_vkDestroyDescriptorPool>(load("vkDestroyDescriptorPool"));
+    dt.AllocateDescriptorSets =
+        reinterpret_cast<PFN_vkAllocateDescriptorSets>(load("vkAllocateDescriptorSets"));
+    dt.FreeDescriptorSets = reinterpret_cast<PFN_vkFreeDescriptorSets>(load("vkFreeDescriptorSets"));
+    dt.UpdateDescriptorSets = reinterpret_cast<PFN_vkUpdateDescriptorSets>(load("vkUpdateDescriptorSets"));
+
+    dt.CreateCommandPool = reinterpret_cast<PFN_vkCreateCommandPool>(load("vkCreateCommandPool"));
+    dt.DestroyCommandPool = reinterpret_cast<PFN_vkDestroyCommandPool>(load("vkDestroyCommandPool"));
+    dt.ResetCommandPool = reinterpret_cast<PFN_vkResetCommandPool>(load("vkResetCommandPool"));
+    dt.AllocateCommandBuffers =
+        reinterpret_cast<PFN_vkAllocateCommandBuffers>(load("vkAllocateCommandBuffers"));
+    dt.FreeCommandBuffers = reinterpret_cast<PFN_vkFreeCommandBuffers>(load("vkFreeCommandBuffers"));
+    dt.ResetCommandBuffer = reinterpret_cast<PFN_vkResetCommandBuffer>(load("vkResetCommandBuffer"));
+    dt.BeginCommandBuffer = reinterpret_cast<PFN_vkBeginCommandBuffer>(load("vkBeginCommandBuffer"));
+    dt.EndCommandBuffer = reinterpret_cast<PFN_vkEndCommandBuffer>(load("vkEndCommandBuffer"));
+    dt.CmdBeginRenderPass = reinterpret_cast<PFN_vkCmdBeginRenderPass>(load("vkCmdBeginRenderPass"));
+    dt.CmdEndRenderPass = reinterpret_cast<PFN_vkCmdEndRenderPass>(load("vkCmdEndRenderPass"));
+    dt.CmdBindPipeline = reinterpret_cast<PFN_vkCmdBindPipeline>(load("vkCmdBindPipeline"));
+    dt.CmdBindDescriptorSets =
+        reinterpret_cast<PFN_vkCmdBindDescriptorSets>(load("vkCmdBindDescriptorSets"));
+    dt.CmdSetViewport = reinterpret_cast<PFN_vkCmdSetViewport>(load("vkCmdSetViewport"));
+    dt.CmdSetScissor = reinterpret_cast<PFN_vkCmdSetScissor>(load("vkCmdSetScissor"));
+    dt.CmdDraw = reinterpret_cast<PFN_vkCmdDraw>(load("vkCmdDraw"));
+    dt.CmdPipelineBarrier = reinterpret_cast<PFN_vkCmdPipelineBarrier>(load("vkCmdPipelineBarrier"));
+    dt.CmdCopyBuffer = reinterpret_cast<PFN_vkCmdCopyBuffer>(load("vkCmdCopyBuffer"));
+    dt.CmdCopyBufferToImage = reinterpret_cast<PFN_vkCmdCopyBufferToImage>(load("vkCmdCopyBufferToImage"));
+    dt.CmdBeginDebugUtilsLabelEXT =
+        reinterpret_cast<PFN_vkCmdBeginDebugUtilsLabelEXT>(load("vkCmdBeginDebugUtilsLabelEXT"));
+    dt.CmdEndDebugUtilsLabelEXT =
+        reinterpret_cast<PFN_vkCmdEndDebugUtilsLabelEXT>(load("vkCmdEndDebugUtilsLabelEXT"));
+    dt.SetDebugUtilsObjectNameEXT =
+        reinterpret_cast<PFN_vkSetDebugUtilsObjectNameEXT>(load("vkSetDebugUtilsObjectNameEXT"));
+
+    dt.CreateFence = reinterpret_cast<PFN_vkCreateFence>(load("vkCreateFence"));
+    dt.DestroyFence = reinterpret_cast<PFN_vkDestroyFence>(load("vkDestroyFence"));
+    dt.ResetFences = reinterpret_cast<PFN_vkResetFences>(load("vkResetFences"));
+    dt.WaitForFences = reinterpret_cast<PFN_vkWaitForFences>(load("vkWaitForFences"));
+    dt.GetFenceStatus = reinterpret_cast<PFN_vkGetFenceStatus>(load("vkGetFenceStatus"));
+    dt.CreateSemaphore = reinterpret_cast<PFN_vkCreateSemaphore>(load("vkCreateSemaphore"));
+    dt.DestroySemaphore = reinterpret_cast<PFN_vkDestroySemaphore>(load("vkDestroySemaphore"));
+    dt.CreateQueryPool = reinterpret_cast<PFN_vkCreateQueryPool>(load("vkCreateQueryPool"));
+    dt.DestroyQueryPool = reinterpret_cast<PFN_vkDestroyQueryPool>(load("vkDestroyQueryPool"));
+    dt.CreateEvent = reinterpret_cast<PFN_vkCreateEvent>(load("vkCreateEvent"));
+    dt.DestroyEvent = reinterpret_cast<PFN_vkDestroyEvent>(load("vkDestroyEvent"));
+
+    dt.CreateSwapchainKHR = reinterpret_cast<PFN_vkCreateSwapchainKHR>(load("vkCreateSwapchainKHR"));
+    dt.DestroySwapchainKHR = reinterpret_cast<PFN_vkDestroySwapchainKHR>(load("vkDestroySwapchainKHR"));
+    dt.GetSwapchainImagesKHR =
+        reinterpret_cast<PFN_vkGetSwapchainImagesKHR>(load("vkGetSwapchainImagesKHR"));
+    dt.AcquireNextImageKHR = reinterpret_cast<PFN_vkAcquireNextImageKHR>(load("vkAcquireNextImageKHR"));
+    dt.QueuePresentKHR = reinterpret_cast<PFN_vkQueuePresentKHR>(load("vkQueuePresentKHR"));
+}
+
+sqr_ipc_status_payload_t LayerRuntime::build_status_payload() {
+    sqr_ipc_status_payload_t status{};
+    status.pid = static_cast<uint32_t>(getpid());
+    status.lifecycle_state = static_cast<uint32_t>(lifecycle_state());
+    status.open_drm_fds = count_open_drm_render_fds();
+    status.present_count = present_count();
+
+    auto all_devices = snapshot_all_devices();
+    status.tracked_devices = static_cast<uint32_t>(all_devices.size());
+
+    for (const auto& dev : all_devices) {
+        std::lock_guard<std::mutex> lock(dev->state_mutex);
+        status.tracked_allocations += static_cast<uint32_t>(dev->allocations.size());
+        status.tracked_swapchains += static_cast<uint32_t>(dev->swapchains.size());
+        for (const auto& [_, rec] : dev->allocations) {
+            if (rec.is_device_local) {
+                status.tracked_vram_bytes += static_cast<uint64_t>(rec.size);
+            }
+            status.evicted_host_bytes += static_cast<uint64_t>(rec.host_backup.size());
+        }
+    }
+
+    return status;
+}
+
+// ---------------------------------------------------------------------------
+// Instance & PhysicalDevice Hooks
+// ---------------------------------------------------------------------------
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateInstance(
+    const VkInstanceCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator,
+    VkInstance* pInstance) {
+    auto* link_info = find_layer_instance_info(pCreateInfo, VK_LAYER_LINK_INFO);
+    if (!link_info || !link_info->u.pLayerInfo) {
+        SQR_LOG_ERROR("vkCreateInstance: missing VK_LAYER_LINK_INFO");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+
+    PFN_vkGetInstanceProcAddr next_gipa = link_info->u.pLayerInfo->pfnNextGetInstanceProcAddr;
+    link_info->u.pLayerInfo = link_info->u.pLayerInfo->pNext;
+
+    auto* loader_cb = find_layer_instance_info(pCreateInfo, VK_LOADER_DATA_CALLBACK);
+
+    auto next_create_instance =
+        reinterpret_cast<PFN_vkCreateInstance>(next_gipa(VK_NULL_HANDLE, "vkCreateInstance"));
+    if (!next_create_instance) {
+        SQR_LOG_ERROR("vkCreateInstance: failed to resolve downstream vkCreateInstance");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+
+    VkResult res = next_create_instance(pCreateInfo, pAllocator, pInstance);
+    if (res != VK_SUCCESS) {
+        return res;
+    }
+
+    auto inst = std::make_shared<InstanceData>();
+    inst->app_instance = *pInstance;
+    inst->real_instance = *pInstance;
+    if (loader_cb) {
+        inst->set_instance_loader_data = loader_cb->u.pfnSetInstanceLoaderData;
+    }
+    LayerRuntime::populate_instance_dispatch(inst->dispatch, next_gipa, *pInstance);
+
+    if (pCreateInfo) {
+        if (pCreateInfo->pApplicationInfo) {
+            const auto* app = pCreateInfo->pApplicationInfo;
+            if (app->pApplicationName) inst->create_snapshot.app_name = app->pApplicationName;
+            inst->create_snapshot.app_version = app->applicationVersion;
+            if (app->pEngineName) inst->create_snapshot.engine_name = app->pEngineName;
+            inst->create_snapshot.engine_version = app->engineVersion;
+            inst->create_snapshot.api_version = app->apiVersion;
+        }
+        if (pCreateInfo->ppEnabledExtensionNames) {
+            for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i) {
+                inst->create_snapshot.enabled_extensions.emplace_back(pCreateInfo->ppEnabledExtensionNames[i]);
+            }
+        }
+        if (pCreateInfo->ppEnabledLayerNames) {
+            for (uint32_t i = 0; i < pCreateInfo->enabledLayerCount; ++i) {
+                inst->create_snapshot.enabled_layers.emplace_back(pCreateInfo->ppEnabledLayerNames[i]);
+            }
+        }
+    }
+
+    LayerRuntime::instance().register_instance(dispatch_key(*pInstance), inst);
+    LayerRuntime::instance().ensure_ipc_started();
+
+    SQR_LOG_INFO("Attached to VkInstance %p (open DRM render fds: %u)",
+                 static_cast<void*>(*pInstance),
+                 LayerRuntime::count_open_drm_render_fds());
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkDestroyInstance(
+    VkInstance instance,
+    const VkAllocationCallbacks* pAllocator) {
+    if (instance == VK_NULL_HANDLE) {
+        return;
+    }
+
+    void* key = dispatch_key(instance);
+    auto inst = LayerRuntime::instance().find_instance(key);
+    if (inst && inst->dispatch.DestroyInstance && !inst->torn_down_for_freeze) {
+        inst->dispatch.DestroyInstance(inst->real_instance, pAllocator);
+    }
+
+    LayerRuntime::instance().unregister_instance(key);
+    LayerRuntime::instance().stop_ipc_if_no_instances();
+    SQR_LOG_INFO("Destroyed VkInstance %p", static_cast<void*>(instance));
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkEnumeratePhysicalDevices(
+    VkInstance instance,
+    uint32_t* pPhysicalDeviceCount,
+    VkPhysicalDevice* pPhysicalDevices) {
+    auto inst = LayerRuntime::instance().find_instance(dispatch_key(instance));
+    if (!inst || !inst->dispatch.EnumeratePhysicalDevices) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+    VkResult res = inst->dispatch.EnumeratePhysicalDevices(
+        inst->real_instance, pPhysicalDeviceCount, pPhysicalDevices);
+    if ((res == VK_SUCCESS || res == VK_INCOMPLETE) && pPhysicalDevices && pPhysicalDeviceCount) {
+        std::lock_guard<std::mutex> lock(inst->state_mutex);
+        for (uint32_t i = 0; i < *pPhysicalDeviceCount; ++i) {
+            PhysicalDeviceRecord rec{};
+            rec.app_handle = pPhysicalDevices[i];
+            rec.real_handle = pPhysicalDevices[i];
+            rec.device_index = i;
+            rec.instance_data = inst;
+            inst->physical_devices[pPhysicalDevices[i]] = rec;
+            LayerRuntime::instance().register_physical_device(pPhysicalDevices[i], inst);
+        }
+    }
+    return res;
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkGetPhysicalDeviceProperties(
+    VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties* pProperties) {
+    auto inst = LayerRuntime::instance().find_instance_by_phys(physicalDevice);
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+    VkPhysicalDevice real_phys = LayerRuntime::instance().translate_physical_device(physicalDevice);
+    inst->dispatch.GetPhysicalDeviceProperties(real_phys, pProperties);
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkGetPhysicalDeviceFeatures(
+    VkPhysicalDevice physicalDevice, VkPhysicalDeviceFeatures* pFeatures) {
+    auto inst = LayerRuntime::instance().find_instance_by_phys(physicalDevice);
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+    VkPhysicalDevice real_phys = LayerRuntime::instance().translate_physical_device(physicalDevice);
+    inst->dispatch.GetPhysicalDeviceFeatures(real_phys, pFeatures);
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkGetPhysicalDeviceFormatProperties(
+    VkPhysicalDevice physicalDevice, VkFormat format, VkFormatProperties* pFormatProperties) {
+    auto inst = LayerRuntime::instance().find_instance_by_phys(physicalDevice);
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+    VkPhysicalDevice real_phys = LayerRuntime::instance().translate_physical_device(physicalDevice);
+    inst->dispatch.GetPhysicalDeviceFormatProperties(real_phys, format, pFormatProperties);
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkGetPhysicalDeviceMemoryProperties(
+    VkPhysicalDevice physicalDevice, VkPhysicalDeviceMemoryProperties* pMemoryProperties) {
+    auto inst = LayerRuntime::instance().find_instance_by_phys(physicalDevice);
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+    VkPhysicalDevice real_phys = LayerRuntime::instance().translate_physical_device(physicalDevice);
+    inst->dispatch.GetPhysicalDeviceMemoryProperties(real_phys, pMemoryProperties);
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkGetPhysicalDeviceQueueFamilyProperties(
+    VkPhysicalDevice physicalDevice, uint32_t* pQueueFamilyPropertyCount,
+    VkQueueFamilyProperties* pQueueFamilyProperties) {
+    auto inst = LayerRuntime::instance().find_instance_by_phys(physicalDevice);
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+    VkPhysicalDevice real_phys = LayerRuntime::instance().translate_physical_device(physicalDevice);
+    inst->dispatch.GetPhysicalDeviceQueueFamilyProperties(
+        real_phys, pQueueFamilyPropertyCount, pQueueFamilyProperties);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkEnumerateDeviceExtensionProperties(
+    VkPhysicalDevice physicalDevice, const char* pLayerName,
+    uint32_t* pPropertyCount, VkExtensionProperties* pProperties) {
+    auto inst = LayerRuntime::instance().find_instance_by_phys(physicalDevice);
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+    VkPhysicalDevice real_phys = LayerRuntime::instance().translate_physical_device(physicalDevice);
+    return inst->dispatch.EnumerateDeviceExtensionProperties(
+        real_phys, pLayerName, pPropertyCount, pProperties);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkEnumerateDeviceLayerProperties(
+    VkPhysicalDevice physicalDevice, uint32_t* pPropertyCount, VkLayerProperties* pProperties) {
+    auto inst = LayerRuntime::instance().find_instance_by_phys(physicalDevice);
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+    VkPhysicalDevice real_phys = LayerRuntime::instance().translate_physical_device(physicalDevice);
+    return inst->dispatch.EnumerateDeviceLayerProperties(
+        real_phys, pPropertyCount, pProperties);
+}
+
+// ---------------------------------------------------------------------------
+// WSI Surface Hooks
+// ---------------------------------------------------------------------------
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateWaylandSurfaceKHR(
+    VkInstance instance,
+    const VkWaylandSurfaceCreateInfoKHR* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator,
+    VkSurfaceKHR* pSurface) {
+    auto inst = LayerRuntime::instance().find_instance(dispatch_key(instance));
+    if (!inst || !inst->dispatch.CreateWaylandSurfaceKHR) {
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    }
+
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+    VkSurfaceKHR real_surf = VK_NULL_HANDLE;
+    VkResult res = inst->dispatch.CreateWaylandSurfaceKHR(
+        inst->real_instance, pCreateInfo, pAllocator, &real_surf);
+    if (res == VK_SUCCESS && pCreateInfo && pSurface) {
+        VkSurfaceKHR vh = alloc_virtual_handle<VkSurfaceKHR>();
+        SurfaceRecord rec{};
+        rec.app_handle = vh;
+        rec.real_handle = real_surf;
+        rec.platform = SurfacePlatform::Wayland;
+        rec.wayland_display = pCreateInfo->display;
+        rec.wayland_surface = pCreateInfo->surface;
+        std::lock_guard<std::mutex> lock(inst->state_mutex);
+        inst->surfaces[vh] = rec;
+        *pSurface = vh;
+        SQR_LOG_INFO("Tracked Wayland VkSurfaceKHR %p (real=%p)",
+                     static_cast<void*>(vh), static_cast<void*>(real_surf));
+    }
+    return res;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateXcbSurfaceKHR(
+    VkInstance instance,
+    const VkXcbSurfaceCreateInfoKHR* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator,
+    VkSurfaceKHR* pSurface) {
+    auto inst = LayerRuntime::instance().find_instance(dispatch_key(instance));
+    if (!inst || !inst->dispatch.CreateXcbSurfaceKHR) {
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    }
+
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+    VkSurfaceKHR real_surf = VK_NULL_HANDLE;
+    VkResult res = inst->dispatch.CreateXcbSurfaceKHR(
+        inst->real_instance, pCreateInfo, pAllocator, &real_surf);
+    if (res == VK_SUCCESS && pCreateInfo && pSurface) {
+        VkSurfaceKHR vh = alloc_virtual_handle<VkSurfaceKHR>();
+        SurfaceRecord rec{};
+        rec.app_handle = vh;
+        rec.real_handle = real_surf;
+        rec.platform = SurfacePlatform::Xcb;
+        rec.xcb_connection = pCreateInfo->connection;
+        rec.xcb_window = static_cast<uint32_t>(pCreateInfo->window);
+        std::lock_guard<std::mutex> lock(inst->state_mutex);
+        inst->surfaces[vh] = rec;
+        *pSurface = vh;
+        SQR_LOG_INFO("Tracked XCB VkSurfaceKHR %p (real=%p)",
+                     static_cast<void*>(vh), static_cast<void*>(real_surf));
+    }
+    return res;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateXlibSurfaceKHR(
+    VkInstance instance,
+    const VkXlibSurfaceCreateInfoKHR* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator,
+    VkSurfaceKHR* pSurface) {
+    auto inst = LayerRuntime::instance().find_instance(dispatch_key(instance));
+    if (!inst || !inst->dispatch.CreateXlibSurfaceKHR) {
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    }
+
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+    VkSurfaceKHR real_surf = VK_NULL_HANDLE;
+    VkResult res = inst->dispatch.CreateXlibSurfaceKHR(
+        inst->real_instance, pCreateInfo, pAllocator, &real_surf);
+    if (res == VK_SUCCESS && pCreateInfo && pSurface) {
+        VkSurfaceKHR vh = alloc_virtual_handle<VkSurfaceKHR>();
+        SurfaceRecord rec{};
+        rec.app_handle = vh;
+        rec.real_handle = real_surf;
+        rec.platform = SurfacePlatform::Xlib;
+        rec.xlib_dpy = pCreateInfo->dpy;
+        rec.xlib_window = static_cast<unsigned long>(pCreateInfo->window);
+        std::lock_guard<std::mutex> lock(inst->state_mutex);
+        inst->surfaces[vh] = rec;
+        *pSurface = vh;
+        SQR_LOG_INFO("Tracked Xlib VkSurfaceKHR %p (real=%p)",
+                     static_cast<void*>(vh), static_cast<void*>(real_surf));
+    }
+    return res;
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkDestroySurfaceKHR(
+    VkInstance instance, VkSurfaceKHR surface, const VkAllocationCallbacks* pAllocator) {
+    auto inst = LayerRuntime::instance().find_instance(dispatch_key(instance));
+    if (!inst) {
+        return;
+    }
+
+    VkSurfaceKHR real_surface = surface;
+    {
+        std::lock_guard<std::mutex> lock(inst->state_mutex);
+        auto it = inst->surfaces.find(surface);
+        if (it != inst->surfaces.end()) {
+            real_surface = it->second.real_handle;
+            inst->surfaces.erase(it);
+        }
+    }
+
+    if (inst->dispatch.DestroySurfaceKHR && !inst->torn_down_for_freeze) {
+        inst->dispatch.DestroySurfaceKHR(inst->real_instance, real_surface, pAllocator);
+    }
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkGetPhysicalDeviceSurfaceSupportKHR(
+    VkPhysicalDevice physicalDevice, uint32_t queueFamilyIndex, VkSurfaceKHR surface, VkBool32* pSupported) {
+    auto inst = LayerRuntime::instance().find_instance_by_phys(physicalDevice);
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+    VkPhysicalDevice real_phys = LayerRuntime::instance().translate_physical_device(physicalDevice);
+    VkSurfaceKHR real_surf = VK_NULL_HANDLE;
+    {
+        std::lock_guard<std::mutex> lock(inst->state_mutex);
+        real_surf = translate_handle(inst->surfaces, surface);
+    }
+    return inst->dispatch.GetPhysicalDeviceSurfaceSupportKHR(
+        real_phys, queueFamilyIndex, real_surf, pSupported);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
+    VkPhysicalDevice physicalDevice, VkSurfaceKHR surface, VkSurfaceCapabilitiesKHR* pSurfaceCapabilities) {
+    auto inst = LayerRuntime::instance().find_instance_by_phys(physicalDevice);
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+    VkPhysicalDevice real_phys = LayerRuntime::instance().translate_physical_device(physicalDevice);
+    VkSurfaceKHR real_surf = VK_NULL_HANDLE;
+    {
+        std::lock_guard<std::mutex> lock(inst->state_mutex);
+        real_surf = translate_handle(inst->surfaces, surface);
+    }
+    return inst->dispatch.GetPhysicalDeviceSurfaceCapabilitiesKHR(
+        real_phys, real_surf, pSurfaceCapabilities);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkGetPhysicalDeviceSurfaceFormatsKHR(
+    VkPhysicalDevice physicalDevice, VkSurfaceKHR surface,
+    uint32_t* pSurfaceFormatCount, VkSurfaceFormatKHR* pSurfaceFormats) {
+    auto inst = LayerRuntime::instance().find_instance_by_phys(physicalDevice);
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+    VkPhysicalDevice real_phys = LayerRuntime::instance().translate_physical_device(physicalDevice);
+    VkSurfaceKHR real_surf = VK_NULL_HANDLE;
+    {
+        std::lock_guard<std::mutex> lock(inst->state_mutex);
+        real_surf = translate_handle(inst->surfaces, surface);
+    }
+    return inst->dispatch.GetPhysicalDeviceSurfaceFormatsKHR(
+        real_phys, real_surf, pSurfaceFormatCount, pSurfaceFormats);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkGetPhysicalDeviceSurfacePresentModesKHR(
+    VkPhysicalDevice physicalDevice, VkSurfaceKHR surface,
+    uint32_t* pPresentModeCount, VkPresentModeKHR* pPresentModes) {
+    auto inst = LayerRuntime::instance().find_instance_by_phys(physicalDevice);
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+    VkPhysicalDevice real_phys = LayerRuntime::instance().translate_physical_device(physicalDevice);
+    VkSurfaceKHR real_surf = VK_NULL_HANDLE;
+    {
+        std::lock_guard<std::mutex> lock(inst->state_mutex);
+        real_surf = translate_handle(inst->surfaces, surface);
+    }
+    return inst->dispatch.GetPhysicalDeviceSurfacePresentModesKHR(
+        real_phys, real_surf, pPresentModeCount, pPresentModes);
+}
+
+// ---------------------------------------------------------------------------
+// Device & Queue Hooks
+// ---------------------------------------------------------------------------
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateDevice(
+    VkPhysicalDevice physicalDevice,
+    const VkDeviceCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator,
+    VkDevice* pDevice) {
+    auto* link_info = find_layer_device_info(pCreateInfo, VK_LAYER_LINK_INFO);
+    if (!link_info || !link_info->u.pLayerInfo) {
+        SQR_LOG_ERROR("vkCreateDevice: missing VK_LAYER_LINK_INFO");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+
+    PFN_vkGetInstanceProcAddr next_gipa = link_info->u.pLayerInfo->pfnNextGetInstanceProcAddr;
+    PFN_vkGetDeviceProcAddr next_gdpa = link_info->u.pLayerInfo->pfnNextGetDeviceProcAddr;
+    link_info->u.pLayerInfo = link_info->u.pLayerInfo->pNext;
+
+    auto* loader_cb = find_layer_device_info(pCreateInfo, VK_LOADER_DATA_CALLBACK);
+
+    auto inst = LayerRuntime::instance().find_instance_by_phys(physicalDevice);
+    VkInstance real_inst = inst ? inst->real_instance : VK_NULL_HANDLE;
+    VkPhysicalDevice real_phys = LayerRuntime::instance().translate_physical_device(physicalDevice);
+
+    auto next_create_device =
+        reinterpret_cast<PFN_vkCreateDevice>(next_gipa(real_inst, "vkCreateDevice"));
+    if (!next_create_device) {
+        SQR_LOG_ERROR("vkCreateDevice: failed to resolve downstream vkCreateDevice");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+
+    // Check if physical device supports BDA & DescriptorBuffer capture/replay so we can preserve
+    // exact 64-bit GPU virtual addresses across FREEZE -> THAW.
+    bool phys_supports_bda_cr = false;
+    bool phys_supports_desc_buf_cr = false;
+    if (next_gipa && real_inst != VK_NULL_HANDLE) {
+        auto get_feat2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(
+            next_gipa(real_inst, "vkGetPhysicalDeviceFeatures2"));
+        if (get_feat2) {
+            VkPhysicalDeviceDescriptorBufferFeaturesEXT supp_db{};
+            supp_db.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT;
+            VkPhysicalDeviceVulkan12Features supp_vk12{};
+            supp_vk12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+            supp_vk12.pNext = &supp_db;
+            VkPhysicalDeviceFeatures2 supp_f2{};
+            supp_f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            supp_f2.pNext = &supp_vk12;
+            get_feat2(real_phys, &supp_f2);
+            phys_supports_bda_cr = (supp_vk12.bufferDeviceAddressCaptureReplay == VK_TRUE);
+            phys_supports_desc_buf_cr = (supp_db.descriptorBufferCaptureReplay == VK_TRUE);
+        }
+    }
+
+    // Temporarily enable capture/replay bits in caller's feature structs if the app enabled BDA / DescriptorBuffer,
+    // and restore caller's original values immediately after vkCreateDevice.
+    struct SavedBoolPatch {
+        VkBool32* ptr;
+        VkBool32 orig;
+    };
+    std::vector<SavedBoolPatch> patches;
+    bool bda_cr_enabled = false;
+    bool desc_buf_cr_enabled = false;
+    if (pCreateInfo && pCreateInfo->pNext) {
+        auto* cur = const_cast<VkBaseOutStructure*>(
+            reinterpret_cast<const VkBaseOutStructure*>(pCreateInfo->pNext));
+        while (cur) {
+            if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES && phys_supports_bda_cr) {
+                auto* f12 = reinterpret_cast<VkPhysicalDeviceVulkan12Features*>(cur);
+                if (f12->bufferDeviceAddress) {
+                    patches.push_back({&f12->bufferDeviceAddressCaptureReplay, f12->bufferDeviceAddressCaptureReplay});
+                    f12->bufferDeviceAddressCaptureReplay = VK_TRUE;
+                    bda_cr_enabled = true;
+                }
+            } else if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES &&
+                       phys_supports_bda_cr) {
+                auto* fbda = reinterpret_cast<VkPhysicalDeviceBufferDeviceAddressFeatures*>(cur);
+                if (fbda->bufferDeviceAddress) {
+                    patches.push_back({&fbda->bufferDeviceAddressCaptureReplay, fbda->bufferDeviceAddressCaptureReplay});
+                    fbda->bufferDeviceAddressCaptureReplay = VK_TRUE;
+                    bda_cr_enabled = true;
+                }
+            } else if (cur->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT &&
+                       phys_supports_desc_buf_cr) {
+                auto* fdb = reinterpret_cast<VkPhysicalDeviceDescriptorBufferFeaturesEXT*>(cur);
+                if (fdb->descriptorBuffer) {
+                    patches.push_back({&fdb->descriptorBufferCaptureReplay, fdb->descriptorBufferCaptureReplay});
+                    fdb->descriptorBufferCaptureReplay = VK_TRUE;
+                    desc_buf_cr_enabled = true;
+                }
+            }
+            cur = cur->pNext;
+        }
+    }
+
+    // Preserve IN/OUT *pDevice passed by Vulkan Loader trampoline (Policy #LLP_LAYER_22).
+    VkDevice real_device = *pDevice;
+    VkResult res = next_create_device(real_phys, pCreateInfo, pAllocator, &real_device);
+    if (res != VK_SUCCESS) {
+        for (const auto& p : patches) {
+            *p.ptr = p.orig;
+        }
+        return res;
+    }
+
+    auto dev = std::make_shared<DeviceData>();
+    dev->real_device = real_device;
+    dev->app_phys_device = physicalDevice;
+    dev->instance_data = inst;
+    dev->bda_capture_replay_enabled = bda_cr_enabled;
+    dev->desc_buf_capture_replay_enabled = desc_buf_cr_enabled;
+    if (desc_buf_cr_enabled && next_gipa && real_inst != VK_NULL_HANDLE) {
+        auto get_props2 = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+            next_gipa(real_inst, "vkGetPhysicalDeviceProperties2"));
+        if (get_props2) {
+            VkPhysicalDeviceDescriptorBufferPropertiesEXT db_props{};
+            db_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_PROPERTIES_EXT;
+            VkPhysicalDeviceProperties2 p2{};
+            p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+            p2.pNext = &db_props;
+            get_props2(real_phys, &p2);
+            dev->buf_capture_data_size = db_props.bufferCaptureReplayDescriptorDataSize;
+            dev->img_capture_data_size = db_props.imageCaptureReplayDescriptorDataSize;
+            dev->img_view_capture_data_size = db_props.imageViewCaptureReplayDescriptorDataSize;
+            dev->sampler_capture_data_size = db_props.samplerCaptureReplayDescriptorDataSize;
+        }
+    }
+    if (loader_cb) {
+        dev->set_device_loader_data = loader_cb->u.pfnSetDeviceLoaderData;
+    }
+
+    LayerRuntime::populate_device_dispatch(dev->dispatch, next_gdpa, real_device);
+
+    if (inst && inst->dispatch.GetPhysicalDeviceMemoryProperties) {
+        inst->dispatch.GetPhysicalDeviceMemoryProperties(real_phys, &dev->memory_properties);
+    }
+
+    if (pCreateInfo) {
+        if (pCreateInfo->ppEnabledExtensionNames) {
+            for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i) {
+                dev->create_snapshot.enabled_extensions.emplace_back(pCreateInfo->ppEnabledExtensionNames[i]);
+            }
+        }
+        if (pCreateInfo->pQueueCreateInfos) {
+            for (uint32_t i = 0; i < pCreateInfo->queueCreateInfoCount; ++i) {
+                const auto& qci = pCreateInfo->pQueueCreateInfos[i];
+                dev->create_snapshot.queue_family_indices.push_back(qci.queueFamilyIndex);
+                std::vector<float> prios;
+                if (qci.pQueuePriorities) {
+                    prios.assign(qci.pQueuePriorities, qci.pQueuePriorities + qci.queueCount);
+                }
+                dev->create_snapshot.queue_priorities.push_back(std::move(prios));
+            }
+        }
+        if (pCreateInfo->pEnabledFeatures) {
+            dev->create_snapshot.has_enabled_features = true;
+            dev->create_snapshot.enabled_features = *pCreateInfo->pEnabledFeatures;
+        }
+        // Snapshot ALL POD pNext feature/config structs (preserving our enabled capture/replay bits!)
+        const auto* next = reinterpret_cast<const VkBaseInStructure*>(pCreateInfo->pNext);
+        while (next) {
+            if (next->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) {
+                dev->create_snapshot.has_features2 = true;
+            }
+            size_t blob_sz = get_device_create_pnext_struct_size(next->sType);
+            if (blob_sz >= sizeof(VkBaseOutStructure)) {
+                std::vector<uint8_t> blob(blob_sz);
+                std::memcpy(blob.data(), next, blob_sz);
+                reinterpret_cast<VkBaseOutStructure*>(blob.data())->pNext = nullptr;
+                dev->create_snapshot.pnext_blobs.push_back(std::move(blob));
+            }
+            next = next->pNext;
+        }
+    }
+    // Restore caller's original feature booleans
+    for (const auto& p : patches) {
+        *p.ptr = p.orig;
+    }
+    if (bda_cr_enabled || desc_buf_cr_enabled) {
+        SQR_LOG_INFO("Enabled GPU VA capture/replay (bda=%d, descBuf=%d, sizes=%zu/%zu/%zu/%zu)",
+                     bda_cr_enabled ? 1 : 0, desc_buf_cr_enabled ? 1 : 0,
+                     dev->buf_capture_data_size, dev->img_capture_data_size,
+                     dev->img_view_capture_data_size, dev->sampler_capture_data_size);
+    }
+
+    auto* wdev = new WrappedDevice{};
+    set_loader_magic_value(wdev);
+    wdev->real = real_device;
+    wdev->device_data = dev;
+    dev->wrapped_device = wdev;
+    if (dev->set_device_loader_data) {
+        dev->set_device_loader_data(real_device, wdev);
+    } else {
+        *reinterpret_cast<void**>(wdev) = *reinterpret_cast<void**>(real_device);
+    }
+
+    LayerRuntime::instance().register_device(wdev, dev);
+    *pDevice = reinterpret_cast<VkDevice>(wdev);
+
+    SQR_LOG_INFO("Tracked wrapped VkDevice %p (real=%p, memory types=%u, open DRM fds=%u)",
+                 static_cast<void*>(wdev),
+                 static_cast<void*>(real_device),
+                 dev->memory_properties.memoryTypeCount,
+                 LayerRuntime::count_open_drm_render_fds());
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkDestroyDevice(
+    VkDevice device, const VkAllocationCallbacks* pAllocator) {
+    if (device == VK_NULL_HANDLE) {
+        return;
+    }
+
+    auto* wdev = unwrap_dev(device);
+    auto dev = wdev->device_data;
+    if (dev) {
+        {
+            std::lock_guard<std::mutex> lock(dev->state_mutex);
+            for (auto& [_, rec] : dev->allocations) {
+                free_shadow_buffer(rec);
+            }
+        }
+        if (dev->dispatch.DestroyDevice && !dev->torn_down_for_freeze) {
+            dev->dispatch.DestroyDevice(dev->real_device, pAllocator);
+        }
+        LayerRuntime::instance().unregister_device(wdev);
+    }
+
+    SQR_LOG_INFO("Destroyed wrapped VkDevice %p", static_cast<void*>(wdev));
+    delete wdev;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkDeviceWaitIdle(VkDevice device) {
+    auto* wdev = unwrap_dev(device);
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+    VkResult res = wdev->device_data->dispatch.DeviceWaitIdle(wdev->real);
+    if (res == VK_SUCCESS) {
+        sync_gpu_to_shadow_mappings(*wdev->device_data);
+    }
+    return res;
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkGetDeviceQueue(
+    VkDevice device, uint32_t queueFamilyIndex, uint32_t queueIndex, VkQueue* pQueue) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    std::lock_guard<std::mutex> lock(dev.state_mutex);
+    for (const auto& q : dev.queues) {
+        if (q->family_index == queueFamilyIndex && q->queue_index == queueIndex) {
+            *pQueue = reinterpret_cast<VkQueue>(q.get());
+            return;
+        }
+    }
+
+    VkQueue real_queue = VK_NULL_HANDLE;
+    dev.dispatch.GetDeviceQueue(wdev->real, queueFamilyIndex, queueIndex, &real_queue);
+    if (real_queue == VK_NULL_HANDLE) {
+        *pQueue = VK_NULL_HANDLE;
+        return;
+    }
+
+    auto wq = std::make_unique<WrappedQueue>();
+    wq->real = real_queue;
+    wq->family_index = queueFamilyIndex;
+    wq->queue_index = queueIndex;
+    wq->device_data = wdev->device_data;
+    stamp_device_loader_data(dev, wq.get());
+
+    *pQueue = reinterpret_cast<VkQueue>(wq.get());
+    dev.queues.push_back(std::move(wq));
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkGetDeviceQueue2(
+    VkDevice device, const VkDeviceQueueInfo2* pQueueInfo, VkQueue* pQueue) {
+    if (!pQueueInfo || !pQueue) {
+        return;
+    }
+    hook_vkGetDeviceQueue(device, pQueueInfo->queueFamilyIndex, pQueueInfo->queueIndex, pQueue);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueueWaitIdle(VkQueue queue) {
+    auto* wq = unwrap_queue(queue);
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+    VkResult res = wq->device_data->dispatch.QueueWaitIdle(wq->real);
+    if (res == VK_SUCCESS) {
+        sync_gpu_to_shadow_mappings(*wq->device_data);
+    }
+    return res;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueueSubmit(
+    VkQueue queue, uint32_t submitCount, const VkSubmitInfo* pSubmits, VkFence fence) {
+    auto* wq = unwrap_queue(queue);
+    auto& dev = *wq->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    sync_shadow_mappings_to_gpu(dev);
+
+    std::vector<VkSubmitInfo> translated_submits(submitCount);
+    std::vector<std::vector<VkSemaphore>> wait_sems(submitCount);
+    std::vector<std::vector<VkPipelineStageFlags>> wait_stages(submitCount);
+    std::vector<std::vector<VkCommandBuffer>> cmd_bufs(submitCount);
+    std::vector<std::vector<VkSemaphore>> sig_sems(submitCount);
+    VkFence real_fence = VK_NULL_HANDLE;
+
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        real_fence = translate_handle(dev.fences, fence);
+
+        for (uint32_t i = 0; i < submitCount; ++i) {
+            translated_submits[i] = pSubmits[i];
+
+            for (uint32_t j = 0; j < pSubmits[i].waitSemaphoreCount; ++j) {
+                VkSemaphore app_sem = pSubmits[i].pWaitSemaphores[j];
+                auto it = dev.semaphores.find(app_sem);
+                if (it != dev.semaphores.end() && it->second.acquired_pending) {
+                    // Consume stale post-thaw semaphore wait once to prevent deadlock
+                    it->second.acquired_pending = false;
+                    continue;
+                }
+                wait_sems[i].push_back(translate_handle(dev.semaphores, app_sem));
+                wait_stages[i].push_back(pSubmits[i].pWaitDstStageMask[j]);
+            }
+            translated_submits[i].waitSemaphoreCount = static_cast<uint32_t>(wait_sems[i].size());
+            translated_submits[i].pWaitSemaphores = wait_sems[i].empty() ? nullptr : wait_sems[i].data();
+            translated_submits[i].pWaitDstStageMask = wait_stages[i].empty() ? nullptr : wait_stages[i].data();
+
+            cmd_bufs[i].resize(pSubmits[i].commandBufferCount);
+            for (uint32_t j = 0; j < pSubmits[i].commandBufferCount; ++j) {
+                cmd_bufs[i][j] = unwrap_cmd(pSubmits[i].pCommandBuffers[j])->real;
+            }
+            translated_submits[i].pCommandBuffers = cmd_bufs[i].empty() ? nullptr : cmd_bufs[i].data();
+
+            sig_sems[i].resize(pSubmits[i].signalSemaphoreCount);
+            for (uint32_t j = 0; j < pSubmits[i].signalSemaphoreCount; ++j) {
+                sig_sems[i][j] = translate_handle(dev.semaphores, pSubmits[i].pSignalSemaphores[j]);
+            }
+            translated_submits[i].pSignalSemaphores = sig_sems[i].empty() ? nullptr : sig_sems[i].data();
+        }
+    }
+
+    return dev.dispatch.QueueSubmit(wq->real, submitCount, translated_submits.data(), real_fence);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueueSubmit2(
+    VkQueue queue, uint32_t submitCount, const VkSubmitInfo2* pSubmits, VkFence fence) {
+    auto* wq = unwrap_queue(queue);
+    auto& dev = *wq->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    sync_shadow_mappings_to_gpu(dev);
+
+    std::vector<VkSubmitInfo2> translated_submits(submitCount);
+    std::vector<std::vector<VkSemaphoreSubmitInfo>> wait_infos(submitCount);
+    std::vector<std::vector<VkCommandBufferSubmitInfo>> cb_infos(submitCount);
+    std::vector<std::vector<VkSemaphoreSubmitInfo>> sig_infos(submitCount);
+    VkFence real_fence = VK_NULL_HANDLE;
+
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        real_fence = translate_handle(dev.fences, fence);
+        for (uint32_t i = 0; i < submitCount; ++i) {
+            translated_submits[i] = pSubmits[i];
+            for (uint32_t j = 0; j < pSubmits[i].waitSemaphoreInfoCount; ++j) {
+                auto wi = pSubmits[i].pWaitSemaphoreInfos[j];
+                auto it = dev.semaphores.find(wi.semaphore);
+                if (it != dev.semaphores.end() && it->second.acquired_pending) {
+                    it->second.acquired_pending = false;
+                    continue;
+                }
+                wi.semaphore = translate_handle(dev.semaphores, wi.semaphore);
+                wait_infos[i].push_back(wi);
+            }
+            translated_submits[i].waitSemaphoreInfoCount = static_cast<uint32_t>(wait_infos[i].size());
+            translated_submits[i].pWaitSemaphoreInfos = wait_infos[i].empty() ? nullptr : wait_infos[i].data();
+
+            cb_infos[i].assign(
+                pSubmits[i].pCommandBufferInfos,
+                pSubmits[i].pCommandBufferInfos + pSubmits[i].commandBufferInfoCount);
+            for (auto& ci : cb_infos[i]) {
+                ci.commandBuffer = unwrap_cmd(ci.commandBuffer)->real;
+            }
+            translated_submits[i].pCommandBufferInfos = cb_infos[i].data();
+
+            sig_infos[i].assign(
+                pSubmits[i].pSignalSemaphoreInfos,
+                pSubmits[i].pSignalSemaphoreInfos + pSubmits[i].signalSemaphoreInfoCount);
+            for (auto& si : sig_infos[i]) {
+                si.semaphore = translate_handle(dev.semaphores, si.semaphore);
+            }
+            translated_submits[i].pSignalSemaphoreInfos = sig_infos[i].data();
+        }
+    }
+
+    return dev.dispatch.QueueSubmit2(wq->real, submitCount, translated_submits.data(), real_fence);
+}
+
+// ---------------------------------------------------------------------------
+// Memory Hooks (with Persistent Shadow Mapping)
+// ---------------------------------------------------------------------------
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkAllocateMemory(
+    VkDevice device, const VkMemoryAllocateInfo* pAllocateInfo,
+    const VkAllocationCallbacks* pAllocator, VkDeviceMemory* pMemory) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    // Translate any VkMemoryDedicatedAllocateInfo in pAllocateInfo->pNext without mutating caller memory
+    VkMemoryAllocateInfo alloc_copy = *pAllocateInfo;
+    VkMemoryDedicatedAllocateInfo dedicated_copy{};
+    bool has_dedicated = false;
+    std::vector<VkBaseOutStructure*> cloned_chain;
+    // If pNext contains a VkMemoryDedicatedAllocateInfo, shallow-clone just the pNext nodes up to and including it
+    {
+        const auto* cur = static_cast<const VkBaseInStructure*>(pAllocateInfo->pNext);
+        while (cur) {
+            if (cur->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO) {
+                has_dedicated = true;
+                dedicated_copy = *reinterpret_cast<const VkMemoryDedicatedAllocateInfo*>(cur);
+                break;
+            }
+            cur = cur->pNext;
+        }
+    }
+    std::vector<std::vector<uint8_t>> pnext_storage;
+    if (has_dedicated) {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        dedicated_copy.image = translate_handle(dev.images, dedicated_copy.image);
+        dedicated_copy.buffer = translate_handle(dev.buffers, dedicated_copy.buffer);
+        // Rebuild pNext links preserving all other structs; if dedicated is first, point directly
+        if (pAllocateInfo->pNext &&
+            static_cast<const VkBaseInStructure*>(pAllocateInfo->pNext)->sType ==
+                VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO) {
+            alloc_copy.pNext = &dedicated_copy;
+        } else {
+            // Walk chain and copy intermediate known headers? Better: temporarily patch only if direct,
+            // otherwise place dedicated_copy at head and skip original dedicated node by linking around it
+            // only if simple. To stay completely general without knowing arbitrary struct sizes:
+            // link dedicated_copy->pNext = orig_dedicated->pNext, and if there are preceding nodes,
+            // handle common preceding nodes (VkMemoryAllocateFlagsInfo, VkExportMemoryAllocateInfo, VkImportMemoryFdInfoKHR).
+            const auto* cur = static_cast<const VkBaseInStructure*>(pAllocateInfo->pNext);
+            const void* prev_next = nullptr;
+            bool rebuilt = true;
+            // Collect nodes before dedicated
+            std::vector<const VkBaseInStructure*> before;
+            while (cur && cur->sType != VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO) {
+                before.push_back(cur);
+                cur = cur->pNext;
+            }
+            const void* after_dedicated = cur ? cur->pNext : nullptr;
+            dedicated_copy.pNext = after_dedicated;
+            const void* tail = &dedicated_copy;
+            for (auto it = before.rbegin(); it != before.rend(); ++it) {
+                const auto* node = *it;
+                size_t sz = 0;
+                if (node->sType == VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO) {
+                    sz = sizeof(VkMemoryAllocateFlagsInfo);
+                } else if (node->sType == VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO) {
+                    sz = sizeof(VkExportMemoryAllocateInfo);
+                } else if (node->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR) {
+                    sz = sizeof(VkImportMemoryFdInfoKHR);
+                } else if (node->sType == VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT) {
+                    sz = sizeof(VkMemoryPriorityAllocateInfoEXT);
+                } else if (node->sType == VK_STRUCTURE_TYPE_MEMORY_OPAQUE_CAPTURE_ADDRESS_ALLOCATE_INFO) {
+                    sz = sizeof(VkMemoryOpaqueCaptureAddressAllocateInfo);
+                } else {
+                    rebuilt = false;
+                    break;
+                }
+                pnext_storage.emplace_back(sz);
+                std::memcpy(pnext_storage.back().data(), node, sz);
+                auto* out_hdr = reinterpret_cast<VkBaseOutStructure*>(pnext_storage.back().data());
+                out_hdr->pNext = const_cast<VkBaseOutStructure*>(static_cast<const VkBaseOutStructure*>(tail));
+                tail = out_hdr;
+            }
+            if (rebuilt) {
+                alloc_copy.pNext = tail;
+            } else {
+                // Fallback: mutate in-place temporarily (rare unknown pNext preceding dedicated)
+                alloc_copy.pNext = &dedicated_copy;
+            }
+            (void)prev_next;
+        }
+    }
+
+    // Inject DEVICE_ADDRESS_CAPTURE_REPLAY_BIT for non-imported allocations when capture/replay is enabled
+    VkMemoryAllocateFlagsInfo injected_flags_info{};
+    VkMemoryAllocateFlags* existing_flags_ptr = nullptr;
+    VkMemoryAllocateFlags orig_existing_flags = 0;
+    VkMemoryAllocateFlags effective_alloc_flags = 0;
+    bool has_external_import = false;
+    {
+        const auto* cur = static_cast<const VkBaseInStructure*>(alloc_copy.pNext);
+        while (cur) {
+            if (cur->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR ||
+                cur->sType == VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT) {
+                has_external_import = true;
+            } else if (cur->sType == VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO) {
+                existing_flags_ptr = &const_cast<VkMemoryAllocateFlagsInfo*>(
+                                          reinterpret_cast<const VkMemoryAllocateFlagsInfo*>(cur))
+                                          ->flags;
+                orig_existing_flags = *existing_flags_ptr;
+                effective_alloc_flags = orig_existing_flags;
+            }
+            cur = cur->pNext;
+        }
+    }
+    if (dev.bda_capture_replay_enabled && !has_external_import) {
+        const VkMemoryAllocateFlags cr_bits =
+            VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT | VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT;
+        if (existing_flags_ptr) {
+            *existing_flags_ptr |= cr_bits;
+            effective_alloc_flags = *existing_flags_ptr;
+        } else {
+            injected_flags_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+            injected_flags_info.pNext = alloc_copy.pNext;
+            injected_flags_info.flags = cr_bits;
+            alloc_copy.pNext = &injected_flags_info;
+            effective_alloc_flags = cr_bits;
+        }
+    }
+
+    VkDeviceMemory real_mem = VK_NULL_HANDLE;
+    VkResult res = dev.dispatch.AllocateMemory(wdev->real, &alloc_copy, pAllocator, &real_mem);
+    if (existing_flags_ptr) {
+        *existing_flags_ptr = orig_existing_flags;
+    }
+    if (res != VK_SUCCESS || !pAllocateInfo || !pMemory) {
+        return res;
+    }
+
+    VkDeviceMemory vh = alloc_virtual_handle<VkDeviceMemory>();
+    MemoryAllocationRecord rec{};
+    rec.app_handle = vh;
+    rec.real_handle = real_mem;
+    rec.size = pAllocateInfo->allocationSize;
+    rec.memory_type_index = pAllocateInfo->memoryTypeIndex;
+    rec.allocate_flags = effective_alloc_flags;
+    if (rec.memory_type_index < dev.memory_properties.memoryTypeCount) {
+        rec.property_flags = dev.memory_properties.memoryTypes[rec.memory_type_index].propertyFlags;
+    }
+    rec.is_device_local = (rec.property_flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
+    rec.is_host_visible = (rec.property_flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
+    rec.is_host_coherent = (rec.property_flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        dev.allocations[vh] = std::move(rec);
+    }
+    *pMemory = vh;
+
+    SQR_LOG_DEBUG("vkAllocateMemory: handle=%p (real=%p) size=%llu type=%u flags=0x%x",
+                  static_cast<void*>(vh),
+                  static_cast<void*>(real_mem),
+                  static_cast<unsigned long long>(pAllocateInfo->allocationSize),
+                  pAllocateInfo->memoryTypeIndex,
+                  static_cast<unsigned>(rec.property_flags));
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkFreeMemory(
+    VkDevice device, VkDeviceMemory memory, const VkAllocationCallbacks* pAllocator) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkDeviceMemory real_mem = memory;
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        auto it = dev.allocations.find(memory);
+        if (it != dev.allocations.end()) {
+            real_mem = it->second.real_handle;
+            if (it->second.real_mapped_ptr && dev.dispatch.UnmapMemory && !dev.torn_down_for_freeze) {
+                dev.dispatch.UnmapMemory(wdev->real, real_mem);
+                it->second.real_mapped_ptr = nullptr;
+            }
+            free_shadow_buffer(it->second);
+            dev.allocations.erase(it);
+        }
+    }
+
+    if (dev.dispatch.FreeMemory && !dev.torn_down_for_freeze) {
+        dev.dispatch.FreeMemory(wdev->real, real_mem, pAllocator);
+    }
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkMapMemory(
+    VkDevice device, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize size,
+    VkMemoryMapFlags flags, void** ppData) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    std::lock_guard<std::mutex> lock(dev.state_mutex);
+    auto it = dev.allocations.find(memory);
+    if (it == dev.allocations.end()) {
+        return dev.dispatch.MapMemory(wdev->real, memory, offset, size, flags, ppData);
+    }
+
+    auto& rec = it->second;
+    if (!rec.real_mapped_ptr) {
+        VkResult res = dev.dispatch.MapMemory(wdev->real, rec.real_handle, 0, rec.size, flags, &rec.real_mapped_ptr);
+        if (res != VK_SUCCESS || !rec.real_mapped_ptr) {
+            return res;
+        }
+    }
+
+    // Zero-overhead direct mapping during normal execution: return real_mapped_ptr directly
+    // (avoiding per-submit memcpy overhead and multi-threaded staging races). If a FREEZE
+    // later occurs while mapped, teardown_device_for_criu pins an anonymous host RAM mapping
+    // at this exact virtual address via mmap(MAP_FIXED) and transitions it into shadow mode.
+    rec.is_mapped = true;
+    rec.mapped_offset = offset;
+    rec.mapped_size = (size == VK_WHOLE_SIZE) ? (rec.size - offset) : size;
+    if (ppData) {
+        void* base = rec.shadow_ptr ? rec.shadow_ptr : rec.real_mapped_ptr;
+        *ppData = static_cast<uint8_t*>(base) + offset;
+    }
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkUnmapMemory(VkDevice device, VkDeviceMemory memory) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    std::lock_guard<std::mutex> lock(dev.state_mutex);
+    auto it = dev.allocations.find(memory);
+    if (it == dev.allocations.end()) {
+        if (!dev.torn_down_for_freeze) {
+            dev.dispatch.UnmapMemory(wdev->real, memory);
+        }
+        return;
+    }
+
+    auto& rec = it->second;
+    if (rec.real_mapped_ptr && !dev.torn_down_for_freeze) {
+        if (rec.shadow_ptr) {
+            std::memcpy(rec.real_mapped_ptr, rec.shadow_ptr, static_cast<size_t>(rec.size));
+            if (!rec.is_host_coherent && dev.dispatch.FlushMappedMemoryRanges) {
+                VkMappedMemoryRange range{};
+                range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+                range.memory = rec.real_handle;
+                range.offset = 0;
+                range.size = VK_WHOLE_SIZE;
+                dev.dispatch.FlushMappedMemoryRanges(wdev->real, 1, &range);
+            }
+        }
+        dev.dispatch.UnmapMemory(wdev->real, rec.real_handle);
+        rec.real_mapped_ptr = nullptr;
+    }
+    free_shadow_buffer(rec);
+    rec.is_mapped = false;
+    rec.mapped_offset = 0;
+    rec.mapped_size = 0;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkMapMemory2(
+    VkDevice device, const VkMemoryMapInfoKHR* pMemoryMapInfo, void** ppData) {
+    if (!pMemoryMapInfo) {
+        return VK_ERROR_MEMORY_MAP_FAILED;
+    }
+    return hook_vkMapMemory(
+        device, pMemoryMapInfo->memory, pMemoryMapInfo->offset, pMemoryMapInfo->size, 0, ppData);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkUnmapMemory2(
+    VkDevice device, const VkMemoryUnmapInfoKHR* pMemoryUnmapInfo) {
+    if (!pMemoryUnmapInfo) {
+        return VK_SUCCESS;
+    }
+    hook_vkUnmapMemory(device, pMemoryUnmapInfo->memory);
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkFlushMappedMemoryRanges(
+    VkDevice device, uint32_t memoryRangeCount, const VkMappedMemoryRange* pMemoryRanges) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    std::vector<VkMappedMemoryRange> ranges(pMemoryRanges, pMemoryRanges + memoryRangeCount);
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        for (auto& r : ranges) {
+            auto it = dev.allocations.find(r.memory);
+            if (it != dev.allocations.end()) {
+                auto& rec = it->second;
+                if (rec.shadow_ptr && rec.real_mapped_ptr) {
+                    VkDeviceSize copy_size = (r.size == VK_WHOLE_SIZE) ? (rec.size - r.offset) : r.size;
+                    std::memcpy(
+                        static_cast<uint8_t*>(rec.real_mapped_ptr) + r.offset,
+                        static_cast<uint8_t*>(rec.shadow_ptr) + r.offset,
+                        static_cast<size_t>(copy_size));
+                }
+                r.memory = rec.real_handle;
+            }
+        }
+    }
+    return dev.dispatch.FlushMappedMemoryRanges(wdev->real, memoryRangeCount, ranges.data());
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkInvalidateMappedMemoryRanges(
+    VkDevice device, uint32_t memoryRangeCount, const VkMappedMemoryRange* pMemoryRanges) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    std::vector<VkMappedMemoryRange> ranges(pMemoryRanges, pMemoryRanges + memoryRangeCount);
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        for (auto& r : ranges) {
+            r.memory = translate_handle(dev.allocations, r.memory);
+        }
+    }
+    VkResult res = dev.dispatch.InvalidateMappedMemoryRanges(wdev->real, memoryRangeCount, ranges.data());
+    if (res == VK_SUCCESS) {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        for (uint32_t i = 0; i < memoryRangeCount; ++i) {
+            auto it = dev.allocations.find(pMemoryRanges[i].memory);
+            if (it != dev.allocations.end() && it->second.shadow_ptr && it->second.real_mapped_ptr) {
+                auto& rec = it->second;
+                VkDeviceSize off = pMemoryRanges[i].offset;
+                VkDeviceSize sz = (pMemoryRanges[i].size == VK_WHOLE_SIZE) ? (rec.size - off) : pMemoryRanges[i].size;
+                std::memcpy(
+                    static_cast<uint8_t*>(rec.shadow_ptr) + off,
+                    static_cast<uint8_t*>(rec.real_mapped_ptr) + off,
+                    static_cast<size_t>(sz));
+            }
+        }
+    }
+    return res;
+}
+
+// ---------------------------------------------------------------------------
+// Buffer, Image, ImageView, Sampler Hooks
+// ---------------------------------------------------------------------------
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateBuffer(
+    VkDevice device, const VkBufferCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkBuffer* pBuffer) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkBufferCreateInfo bci = *pCreateInfo;
+    if (dev.bda_capture_replay_enabled && (bci.usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT)) {
+        bci.flags |= VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT;
+    }
+    if (dev.desc_buf_capture_replay_enabled) {
+        bci.flags |= VK_BUFFER_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT;
+    }
+
+    VkBuffer real_buf = VK_NULL_HANDLE;
+    VkResult res = dev.dispatch.CreateBuffer(wdev->real, &bci, pAllocator, &real_buf);
+    if (res == VK_SUCCESS && pCreateInfo && pBuffer) {
+        VkBuffer vh = alloc_virtual_handle<VkBuffer>();
+        BufferRecord rec{};
+        rec.app_handle = vh;
+        rec.real_handle = real_buf;
+        rec.create_info = bci;
+        rec.create_info.pNext = nullptr;
+        if (pCreateInfo->pQueueFamilyIndices && pCreateInfo->queueFamilyIndexCount > 0) {
+            rec.queue_family_indices.assign(
+                pCreateInfo->pQueueFamilyIndices,
+                pCreateInfo->pQueueFamilyIndices + pCreateInfo->queueFamilyIndexCount);
+        }
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        dev.buffers[vh] = std::move(rec);
+        *pBuffer = vh;
+    }
+    return res;
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkDestroyBuffer(
+    VkDevice device, VkBuffer buffer, const VkAllocationCallbacks* pAllocator) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkBuffer real_h = buffer;
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        auto it = dev.buffers.find(buffer);
+        if (it != dev.buffers.end()) {
+            real_h = it->second.real_handle;
+            dev.buffers.erase(it);
+        }
+    }
+    if (!dev.torn_down_for_freeze) {
+        dev.dispatch.DestroyBuffer(wdev->real, real_h, pAllocator);
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkGetBufferMemoryRequirements(
+    VkDevice device, VkBuffer buffer, VkMemoryRequirements* pMemoryRequirements) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+    VkBuffer real_h = VK_NULL_HANDLE;
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        real_h = translate_handle(dev.buffers, buffer);
+    }
+    dev.dispatch.GetBufferMemoryRequirements(wdev->real, real_h, pMemoryRequirements);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkBindBufferMemory(
+    VkDevice device, VkBuffer buffer, VkDeviceMemory memory, VkDeviceSize memoryOffset) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkBuffer real_buf = buffer;
+    VkDeviceMemory real_mem = memory;
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        real_buf = translate_handle(dev.buffers, buffer);
+        real_mem = translate_handle(dev.allocations, memory);
+        auto it = dev.buffers.find(buffer);
+        if (it != dev.buffers.end()) {
+            it->second.bound = true;
+            it->second.bound_memory = memory;
+            it->second.bound_offset = memoryOffset;
+        }
+    }
+    return dev.dispatch.BindBufferMemory(wdev->real, real_buf, real_mem, memoryOffset);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkBindBufferMemory2(
+    VkDevice device, uint32_t bindInfoCount, const VkBindBufferMemoryInfo* pBindInfos) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    std::vector<VkBindBufferMemoryInfo> translated(pBindInfos, pBindInfos + bindInfoCount);
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        for (uint32_t i = 0; i < bindInfoCount; ++i) {
+            auto it = dev.buffers.find(pBindInfos[i].buffer);
+            if (it != dev.buffers.end()) {
+                it->second.bound = true;
+                it->second.bound_memory = pBindInfos[i].memory;
+                it->second.bound_offset = pBindInfos[i].memoryOffset;
+            }
+            translated[i].buffer = translate_handle(dev.buffers, pBindInfos[i].buffer);
+            translated[i].memory = translate_handle(dev.allocations, pBindInfos[i].memory);
+        }
+    }
+    return dev.dispatch.BindBufferMemory2(wdev->real, bindInfoCount, translated.data());
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateBufferView(
+    VkDevice device, const VkBufferViewCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkBufferView* pView) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkBufferViewCreateInfo translated = *pCreateInfo;
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        translated.buffer = translate_handle(dev.buffers, pCreateInfo->buffer);
+    }
+    VkBufferView real_bv = VK_NULL_HANDLE;
+    VkResult res = dev.dispatch.CreateBufferView(wdev->real, &translated, pAllocator, &real_bv);
+    if (res == VK_SUCCESS && pView) {
+        VkBufferView vh = alloc_virtual_handle<VkBufferView>();
+        BufferViewRecord rec{};
+        rec.app_handle = vh;
+        rec.real_handle = real_bv;
+        rec.create_info = *pCreateInfo;
+        rec.create_info.pNext = nullptr;
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        dev.buffer_views[vh] = rec;
+        *pView = vh;
+    }
+    return res;
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkDestroyBufferView(
+    VkDevice device, VkBufferView bufferView, const VkAllocationCallbacks* pAllocator) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkBufferView real_h = bufferView;
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        auto it = dev.buffer_views.find(bufferView);
+        if (it != dev.buffer_views.end()) {
+            real_h = it->second.real_handle;
+            dev.buffer_views.erase(it);
+        }
+    }
+    if (!dev.torn_down_for_freeze && dev.dispatch.DestroyBufferView) {
+        dev.dispatch.DestroyBufferView(wdev->real, real_h, pAllocator);
+    }
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateImage(
+    VkDevice device, const VkImageCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkImage* pImage) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkImageCreateInfo ici = *pCreateInfo;
+    if (dev.desc_buf_capture_replay_enabled) {
+        ici.flags |= VK_IMAGE_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT;
+    }
+
+    VkImage real_img = VK_NULL_HANDLE;
+    VkResult res = dev.dispatch.CreateImage(wdev->real, &ici, pAllocator, &real_img);
+    if (res == VK_SUCCESS && pCreateInfo && pImage) {
+        VkImage vh = alloc_virtual_handle<VkImage>();
+        ImageRecord rec{};
+        rec.app_handle = vh;
+        rec.real_handle = real_img;
+        rec.create_info = ici;
+        rec.create_info.pNext = nullptr;
+        rec.last_known_layout = pCreateInfo->initialLayout;
+        if (pCreateInfo->pQueueFamilyIndices && pCreateInfo->queueFamilyIndexCount > 0) {
+            rec.queue_family_indices.assign(
+                pCreateInfo->pQueueFamilyIndices,
+                pCreateInfo->pQueueFamilyIndices + pCreateInfo->queueFamilyIndexCount);
+        }
+        {
+            const auto* cur = static_cast<const VkBaseInStructure*>(pCreateInfo->pNext);
+            while (cur) {
+                if (cur->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO) {
+                    const auto* fl = reinterpret_cast<const VkImageFormatListCreateInfo*>(cur);
+                    if (fl->pViewFormats && fl->viewFormatCount > 0) {
+                        rec.view_formats.assign(fl->pViewFormats, fl->pViewFormats + fl->viewFormatCount);
+                    }
+                }
+                cur = cur->pNext;
+            }
+        }
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        dev.images[vh] = std::move(rec);
+        *pImage = vh;
+    }
+    return res;
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkDestroyImage(
+    VkDevice device, VkImage image, const VkAllocationCallbacks* pAllocator) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkImage real_h = image;
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        auto it = dev.images.find(image);
+        if (it != dev.images.end()) {
+            real_h = it->second.real_handle;
+            dev.images.erase(it);
+        }
+    }
+    if (!dev.torn_down_for_freeze) {
+        dev.dispatch.DestroyImage(wdev->real, real_h, pAllocator);
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkGetImageMemoryRequirements(
+    VkDevice device, VkImage image, VkMemoryRequirements* pMemoryRequirements) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+    VkImage real_h = VK_NULL_HANDLE;
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        real_h = translate_handle(dev.images, image);
+    }
+    dev.dispatch.GetImageMemoryRequirements(wdev->real, real_h, pMemoryRequirements);
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkGetImageSubresourceLayout(
+    VkDevice device, VkImage image, const VkImageSubresource* pSubresource, VkSubresourceLayout* pLayout) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+    VkImage real_h = VK_NULL_HANDLE;
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        real_h = translate_handle(dev.images, image);
+    }
+    dev.dispatch.GetImageSubresourceLayout(wdev->real, real_h, pSubresource, pLayout);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkBindImageMemory(
+    VkDevice device, VkImage image, VkDeviceMemory memory, VkDeviceSize memoryOffset) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkImage real_img = image;
+    VkDeviceMemory real_mem = memory;
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        real_img = translate_handle(dev.images, image);
+        real_mem = translate_handle(dev.allocations, memory);
+        auto it = dev.images.find(image);
+        if (it != dev.images.end()) {
+            it->second.bound = true;
+            it->second.bound_memory = memory;
+            it->second.bound_offset = memoryOffset;
+        }
+    }
+    return dev.dispatch.BindImageMemory(wdev->real, real_img, real_mem, memoryOffset);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkBindImageMemory2(
+    VkDevice device, uint32_t bindInfoCount, const VkBindImageMemoryInfo* pBindInfos) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    std::vector<VkBindImageMemoryInfo> translated(pBindInfos, pBindInfos + bindInfoCount);
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        for (uint32_t i = 0; i < bindInfoCount; ++i) {
+            auto it = dev.images.find(pBindInfos[i].image);
+            if (it != dev.images.end()) {
+                it->second.bound = true;
+                it->second.bound_memory = pBindInfos[i].memory;
+                it->second.bound_offset = pBindInfos[i].memoryOffset;
+            }
+            translated[i].image = translate_handle(dev.images, pBindInfos[i].image);
+            translated[i].memory = translate_handle(dev.allocations, pBindInfos[i].memory);
+        }
+    }
+    return dev.dispatch.BindImageMemory2(wdev->real, bindInfoCount, translated.data());
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateImageView(
+    VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkImageView* pView) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkImageViewCreateInfo translated = *pCreateInfo;
+    bool is_swapchain_img = false;
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        auto it = dev.images.find(pCreateInfo->image);
+        if (it != dev.images.end()) {
+            translated.image = it->second.real_handle;
+            is_swapchain_img = it->second.is_swapchain_image;
+        }
+    }
+    if (dev.desc_buf_capture_replay_enabled && !is_swapchain_img) {
+        translated.flags |= VK_IMAGE_VIEW_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT;
+    }
+
+    VkImageView real_iv = VK_NULL_HANDLE;
+    VkResult res = dev.dispatch.CreateImageView(wdev->real, &translated, pAllocator, &real_iv);
+    if (res == VK_SUCCESS && pView) {
+        VkImageView vh = alloc_virtual_handle<VkImageView>();
+        ImageViewRecord rec{};
+        rec.app_handle = vh;
+        rec.real_handle = real_iv;
+        rec.create_info = *pCreateInfo; // Keep app-facing image handle
+        rec.create_info.flags = translated.flags;
+        rec.create_info.pNext = nullptr;
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        dev.image_views[vh] = rec;
+        *pView = vh;
+    }
+    return res;
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkDestroyImageView(
+    VkDevice device, VkImageView imageView, const VkAllocationCallbacks* pAllocator) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkImageView real_h = imageView;
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        auto it = dev.image_views.find(imageView);
+        if (it != dev.image_views.end()) {
+            real_h = it->second.real_handle;
+            dev.image_views.erase(it);
+        }
+    }
+    if (!dev.torn_down_for_freeze) {
+        dev.dispatch.DestroyImageView(wdev->real, real_h, pAllocator);
+    }
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateSampler(
+    VkDevice device, const VkSamplerCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkSampler* pSampler) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkSamplerCreateInfo sci = *pCreateInfo;
+    if (dev.desc_buf_capture_replay_enabled) {
+        sci.flags |= VK_SAMPLER_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT;
+    }
+
+    VkSampler real_samp = VK_NULL_HANDLE;
+    VkResult res = dev.dispatch.CreateSampler(wdev->real, &sci, pAllocator, &real_samp);
+    if (res == VK_SUCCESS && pCreateInfo && pSampler) {
+        VkSampler vh = alloc_virtual_handle<VkSampler>();
+        SamplerRecord rec{};
+        rec.app_handle = vh;
+        rec.real_handle = real_samp;
+        rec.create_info = sci;
+        rec.create_info.pNext = nullptr;
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        dev.samplers[vh] = rec;
+        *pSampler = vh;
+    }
+    return res;
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkDestroySampler(
+    VkDevice device, VkSampler sampler, const VkAllocationCallbacks* pAllocator) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkSampler real_h = sampler;
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        auto it = dev.samplers.find(sampler);
+        if (it != dev.samplers.end()) {
+            real_h = it->second.real_handle;
+            dev.samplers.erase(it);
+        }
+    }
+    if (!dev.torn_down_for_freeze) {
+        dev.dispatch.DestroySampler(wdev->real, real_h, pAllocator);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shader, RenderPass, Framebuffer, Descriptor, Pipeline Hooks
+// ---------------------------------------------------------------------------
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateShaderModule(
+    VkDevice device, const VkShaderModuleCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkShaderModule* pShaderModule) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkShaderModule real_sm = VK_NULL_HANDLE;
+    VkResult res = dev.dispatch.CreateShaderModule(wdev->real, pCreateInfo, pAllocator, &real_sm);
+    if (res == VK_SUCCESS && pCreateInfo && pShaderModule) {
+        VkShaderModule vh = alloc_virtual_handle<VkShaderModule>();
+        ShaderModuleRecord rec{};
+        rec.app_handle = vh;
+        rec.real_handle = real_sm;
+        rec.flags = pCreateInfo->flags;
+        if (pCreateInfo->pCode && pCreateInfo->codeSize >= 4) {
+            rec.code.assign(pCreateInfo->pCode, pCreateInfo->pCode + (pCreateInfo->codeSize / 4));
+        }
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        dev.shader_modules[vh] = std::move(rec);
+        *pShaderModule = vh;
+    }
+    return res;
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkDestroyShaderModule(
+    VkDevice device, VkShaderModule shaderModule, const VkAllocationCallbacks* pAllocator) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkShaderModule real_h = shaderModule;
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        auto it = dev.shader_modules.find(shaderModule);
+        if (it != dev.shader_modules.end()) {
+            real_h = it->second.real_handle;
+            dev.shader_modules.erase(it);
+        }
+    }
+    if (!dev.torn_down_for_freeze) {
+        dev.dispatch.DestroyShaderModule(wdev->real, real_h, pAllocator);
+    }
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateRenderPass(
+    VkDevice device, const VkRenderPassCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkRenderPass* pRenderPass) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkRenderPass real_rp = VK_NULL_HANDLE;
+    VkResult res = dev.dispatch.CreateRenderPass(wdev->real, pCreateInfo, pAllocator, &real_rp);
+    if (res == VK_SUCCESS && pCreateInfo && pRenderPass) {
+        VkRenderPass vh = alloc_virtual_handle<VkRenderPass>();
+        RenderPassRecord rec{};
+        rec.app_handle = vh;
+        rec.real_handle = real_rp;
+        rec.flags = pCreateInfo->flags;
+        if (pCreateInfo->pAttachments) {
+            rec.attachments.assign(
+                pCreateInfo->pAttachments, pCreateInfo->pAttachments + pCreateInfo->attachmentCount);
+        }
+        if (pCreateInfo->pSubpasses) {
+            rec.subpasses.reserve(pCreateInfo->subpassCount);
+            for (uint32_t i = 0; i < pCreateInfo->subpassCount; ++i) {
+                const auto& sp = pCreateInfo->pSubpasses[i];
+                SubpassRecord srec{};
+                srec.flags = sp.flags;
+                srec.bind_point = sp.pipelineBindPoint;
+                if (sp.pInputAttachments) {
+                    srec.input_attachments.assign(sp.pInputAttachments, sp.pInputAttachments + sp.inputAttachmentCount);
+                }
+                if (sp.pColorAttachments) {
+                    srec.color_attachments.assign(sp.pColorAttachments, sp.pColorAttachments + sp.colorAttachmentCount);
+                }
+                if (sp.pResolveAttachments) {
+                    srec.resolve_attachments.assign(
+                        sp.pResolveAttachments, sp.pResolveAttachments + sp.colorAttachmentCount);
+                }
+                if (sp.pDepthStencilAttachment) {
+                    srec.has_depth_stencil = true;
+                    srec.depth_stencil_attachment = *sp.pDepthStencilAttachment;
+                }
+                if (sp.pPreserveAttachments) {
+                    srec.preserve_attachments.assign(
+                        sp.pPreserveAttachments, sp.pPreserveAttachments + sp.preserveAttachmentCount);
+                }
+                rec.subpasses.push_back(std::move(srec));
+            }
+        }
+        if (pCreateInfo->pDependencies) {
+            rec.dependencies.assign(
+                pCreateInfo->pDependencies, pCreateInfo->pDependencies + pCreateInfo->dependencyCount);
+        }
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        dev.render_passes[vh] = std::move(rec);
+        *pRenderPass = vh;
+    }
+    return res;
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkDestroyRenderPass(
+    VkDevice device, VkRenderPass renderPass, const VkAllocationCallbacks* pAllocator) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkRenderPass real_h = renderPass;
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        auto it = dev.render_passes.find(renderPass);
+        if (it != dev.render_passes.end()) {
+            real_h = it->second.real_handle;
+            dev.render_passes.erase(it);
+        }
+    }
+    if (!dev.torn_down_for_freeze) {
+        dev.dispatch.DestroyRenderPass(wdev->real, real_h, pAllocator);
+    }
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateFramebuffer(
+    VkDevice device, const VkFramebufferCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkFramebuffer* pFramebuffer) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkFramebufferCreateInfo translated = *pCreateInfo;
+    std::vector<VkImageView> real_attachments(pCreateInfo->attachmentCount);
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        translated.renderPass = translate_handle(dev.render_passes, pCreateInfo->renderPass);
+        for (uint32_t i = 0; i < pCreateInfo->attachmentCount; ++i) {
+            real_attachments[i] = translate_handle(dev.image_views, pCreateInfo->pAttachments[i]);
+        }
+    }
+    translated.pAttachments = real_attachments.data();
+
+    VkFramebuffer real_fb = VK_NULL_HANDLE;
+    VkResult res = dev.dispatch.CreateFramebuffer(wdev->real, &translated, pAllocator, &real_fb);
+    if (res == VK_SUCCESS && pFramebuffer) {
+        VkFramebuffer vh = alloc_virtual_handle<VkFramebuffer>();
+        FramebufferRecord rec{};
+        rec.app_handle = vh;
+        rec.real_handle = real_fb;
+        rec.flags = pCreateInfo->flags;
+        rec.render_pass = pCreateInfo->renderPass;
+        if (pCreateInfo->pAttachments) {
+            rec.attachments.assign(
+                pCreateInfo->pAttachments, pCreateInfo->pAttachments + pCreateInfo->attachmentCount);
+        }
+        rec.width = pCreateInfo->width;
+        rec.height = pCreateInfo->height;
+        rec.layers = pCreateInfo->layers;
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        dev.framebuffers[vh] = std::move(rec);
+        *pFramebuffer = vh;
+    }
+    return res;
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkDestroyFramebuffer(
+    VkDevice device, VkFramebuffer framebuffer, const VkAllocationCallbacks* pAllocator) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkFramebuffer real_h = framebuffer;
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        auto it = dev.framebuffers.find(framebuffer);
+        if (it != dev.framebuffers.end()) {
+            real_h = it->second.real_handle;
+            dev.framebuffers.erase(it);
+        }
+    }
+    if (!dev.torn_down_for_freeze) {
+        dev.dispatch.DestroyFramebuffer(wdev->real, real_h, pAllocator);
+    }
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateDescriptorSetLayout(
+    VkDevice device, const VkDescriptorSetLayoutCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkDescriptorSetLayout* pSetLayout) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkDescriptorSetLayoutCreateInfo translated = *pCreateInfo;
+    std::vector<VkDescriptorSetLayoutBinding> bindings(pCreateInfo->bindingCount);
+    std::vector<std::vector<VkSampler>> real_samplers(pCreateInfo->bindingCount);
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        for (uint32_t i = 0; i < pCreateInfo->bindingCount; ++i) {
+            bindings[i] = pCreateInfo->pBindings[i];
+            if (bindings[i].pImmutableSamplers && bindings[i].descriptorCount > 0) {
+                real_samplers[i].resize(bindings[i].descriptorCount);
+                for (uint32_t j = 0; j < bindings[i].descriptorCount; ++j) {
+                    real_samplers[i][j] = translate_handle(dev.samplers, bindings[i].pImmutableSamplers[j]);
+                }
+                bindings[i].pImmutableSamplers = real_samplers[i].data();
+            }
+        }
+    }
+    translated.pBindings = bindings.data();
+
+    VkDescriptorSetLayout real_dsl = VK_NULL_HANDLE;
+    VkResult res = dev.dispatch.CreateDescriptorSetLayout(wdev->real, &translated, pAllocator, &real_dsl);
+    if (res == VK_SUCCESS && pSetLayout) {
+        VkDescriptorSetLayout vh = alloc_virtual_handle<VkDescriptorSetLayout>();
+        DescriptorSetLayoutRecord rec{};
+        rec.app_handle = vh;
+        rec.real_handle = real_dsl;
+        rec.flags = pCreateInfo->flags;
+        for (uint32_t i = 0; i < pCreateInfo->bindingCount; ++i) {
+            DescriptorSetLayoutBindingRecord brec{};
+            brec.binding = pCreateInfo->pBindings[i];
+            if (pCreateInfo->pBindings[i].pImmutableSamplers && pCreateInfo->pBindings[i].descriptorCount > 0) {
+                brec.immutable_samplers.assign(
+                    pCreateInfo->pBindings[i].pImmutableSamplers,
+                    pCreateInfo->pBindings[i].pImmutableSamplers + pCreateInfo->pBindings[i].descriptorCount);
+            }
+            brec.binding.pImmutableSamplers = nullptr;
+            rec.bindings.push_back(std::move(brec));
+        }
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        dev.descriptor_set_layouts[vh] = std::move(rec);
+        *pSetLayout = vh;
+    }
+    return res;
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkDestroyDescriptorSetLayout(
+    VkDevice device, VkDescriptorSetLayout descriptorSetLayout, const VkAllocationCallbacks* pAllocator) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkDescriptorSetLayout real_h = descriptorSetLayout;
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        auto it = dev.descriptor_set_layouts.find(descriptorSetLayout);
+        if (it != dev.descriptor_set_layouts.end()) {
+            real_h = it->second.real_handle;
+            dev.descriptor_set_layouts.erase(it);
+        }
+    }
+    if (!dev.torn_down_for_freeze) {
+        dev.dispatch.DestroyDescriptorSetLayout(wdev->real, real_h, pAllocator);
+    }
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreatePipelineLayout(
+    VkDevice device, const VkPipelineLayoutCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkPipelineLayout* pPipelineLayout) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkPipelineLayoutCreateInfo translated = *pCreateInfo;
+    std::vector<VkDescriptorSetLayout> real_layouts(pCreateInfo->setLayoutCount);
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        for (uint32_t i = 0; i < pCreateInfo->setLayoutCount; ++i) {
+            real_layouts[i] = translate_handle(dev.descriptor_set_layouts, pCreateInfo->pSetLayouts[i]);
+        }
+    }
+    translated.pSetLayouts = real_layouts.data();
+
+    VkPipelineLayout real_pl = VK_NULL_HANDLE;
+    VkResult res = dev.dispatch.CreatePipelineLayout(wdev->real, &translated, pAllocator, &real_pl);
+    if (res == VK_SUCCESS && pPipelineLayout) {
+        VkPipelineLayout vh = alloc_virtual_handle<VkPipelineLayout>();
+        PipelineLayoutRecord rec{};
+        rec.app_handle = vh;
+        rec.real_handle = real_pl;
+        rec.flags = pCreateInfo->flags;
+        if (pCreateInfo->pSetLayouts) {
+            rec.set_layouts.assign(
+                pCreateInfo->pSetLayouts, pCreateInfo->pSetLayouts + pCreateInfo->setLayoutCount);
+        }
+        if (pCreateInfo->pPushConstantRanges) {
+            rec.push_constant_ranges.assign(
+                pCreateInfo->pPushConstantRanges,
+                pCreateInfo->pPushConstantRanges + pCreateInfo->pushConstantRangeCount);
+        }
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        dev.pipeline_layouts[vh] = std::move(rec);
+        *pPipelineLayout = vh;
+    }
+    return res;
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkDestroyPipelineLayout(
+    VkDevice device, VkPipelineLayout pipelineLayout, const VkAllocationCallbacks* pAllocator) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkPipelineLayout real_h = pipelineLayout;
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        auto it = dev.pipeline_layouts.find(pipelineLayout);
+        if (it != dev.pipeline_layouts.end()) {
+            real_h = it->second.real_handle;
+            dev.pipeline_layouts.erase(it);
+        }
+    }
+    if (!dev.torn_down_for_freeze) {
+        dev.dispatch.DestroyPipelineLayout(wdev->real, real_h, pAllocator);
+    }
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreatePipelineCache(
+    VkDevice device, const VkPipelineCacheCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkPipelineCache* pPipelineCache) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkPipelineCache real_pc = VK_NULL_HANDLE;
+    VkResult res = dev.dispatch.CreatePipelineCache(wdev->real, pCreateInfo, pAllocator, &real_pc);
+    if (res == VK_SUCCESS && pCreateInfo && pPipelineCache) {
+        VkPipelineCache vh = alloc_virtual_handle<VkPipelineCache>();
+        PipelineCacheRecord rec{};
+        rec.app_handle = vh;
+        rec.real_handle = real_pc;
+        rec.flags = pCreateInfo->flags;
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        dev.pipeline_caches[vh] = rec;
+        *pPipelineCache = vh;
+    }
+    return res;
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkDestroyPipelineCache(
+    VkDevice device, VkPipelineCache pipelineCache, const VkAllocationCallbacks* pAllocator) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkPipelineCache real_h = pipelineCache;
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        auto it = dev.pipeline_caches.find(pipelineCache);
+        if (it != dev.pipeline_caches.end()) {
+            real_h = it->second.real_handle;
+            dev.pipeline_caches.erase(it);
+        }
+    }
+    if (!dev.torn_down_for_freeze) {
+        dev.dispatch.DestroyPipelineCache(wdev->real, real_h, pAllocator);
+    }
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateGraphicsPipelines(
+    VkDevice device, VkPipelineCache pipelineCache, uint32_t createInfoCount,
+    const VkGraphicsPipelineCreateInfo* pCreateInfos, const VkAllocationCallbacks* pAllocator,
+    VkPipeline* pPipelines) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkPipelineCache real_cache = VK_NULL_HANDLE;
+    std::vector<VkGraphicsPipelineCreateInfo> translated(createInfoCount);
+    std::vector<std::vector<VkPipelineShaderStageCreateInfo>> stages_vec(createInfoCount);
+    std::vector<VkPipelineLibraryCreateInfoKHR> lib_infos(createInfoCount);
+    std::vector<std::vector<VkPipeline>> lib_pipes(createInfoCount);
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        real_cache = translate_handle(dev.pipeline_caches, pipelineCache);
+        for (uint32_t i = 0; i < createInfoCount; ++i) {
+            translated[i] = pCreateInfos[i];
+            translated[i].layout = translate_handle(dev.pipeline_layouts, pCreateInfos[i].layout);
+            translated[i].renderPass = translate_handle(dev.render_passes, pCreateInfos[i].renderPass);
+            if (pCreateInfos[i].basePipelineHandle != VK_NULL_HANDLE) {
+                translated[i].basePipelineHandle =
+                    translate_handle(dev.pipelines, pCreateInfos[i].basePipelineHandle);
+            }
+            if (pCreateInfos[i].pStages && pCreateInfos[i].stageCount > 0) {
+                stages_vec[i].assign(
+                    pCreateInfos[i].pStages, pCreateInfos[i].pStages + pCreateInfos[i].stageCount);
+                for (auto& st : stages_vec[i]) {
+                    st.module = translate_handle(dev.shader_modules, st.module);
+                }
+                translated[i].pStages = stages_vec[i].data();
+            } else {
+                translated[i].pStages = nullptr;
+            }
+            // Translate VkPipelineLibraryCreateInfoKHR::pLibraries if present at head of pNext
+            if (pCreateInfos[i].pNext &&
+                static_cast<const VkBaseInStructure*>(pCreateInfos[i].pNext)->sType ==
+                    VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR) {
+                const auto* pl = static_cast<const VkPipelineLibraryCreateInfoKHR*>(pCreateInfos[i].pNext);
+                lib_infos[i] = *pl;
+                if (pl->pLibraries && pl->libraryCount > 0) {
+                    lib_pipes[i].resize(pl->libraryCount);
+                    for (uint32_t l = 0; l < pl->libraryCount; ++l) {
+                        lib_pipes[i][l] = translate_handle(dev.pipelines, pl->pLibraries[l]);
+                    }
+                    lib_infos[i].pLibraries = lib_pipes[i].data();
+                }
+                translated[i].pNext = &lib_infos[i];
+            }
+        }
+    }
+
+    std::vector<VkPipeline> real_pipes(createInfoCount, VK_NULL_HANDLE);
+    VkResult res = dev.dispatch.CreateGraphicsPipelines(
+        wdev->real, real_cache, createInfoCount, translated.data(), pAllocator, real_pipes.data());
+
+    if (pPipelines) {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        for (uint32_t i = 0; i < createInfoCount; ++i) {
+            if (real_pipes[i] == VK_NULL_HANDLE) {
+                pPipelines[i] = VK_NULL_HANDLE;
+                continue;
+            }
+            VkPipeline vh = alloc_virtual_handle<VkPipeline>();
+            const auto& ci = pCreateInfos[i];
+            PipelineRecord rec{};
+            rec.app_handle = vh;
+            rec.real_handle = real_pipes[i];
+            rec.is_compute = false;
+            rec.cache = pipelineCache;
+            rec.flags = ci.flags;
+            rec.layout = ci.layout;
+            rec.render_pass = ci.renderPass;
+            rec.subpass = ci.subpass;
+
+            for (uint32_t s = 0; s < ci.stageCount; ++s) {
+                const auto& st = ci.pStages[s];
+                ShaderStageRecord srec{};
+                srec.flags = st.flags;
+                srec.stage = st.stage;
+                srec.module = st.module;
+                auto sm_it = dev.shader_modules.find(st.module);
+                if (sm_it != dev.shader_modules.end()) {
+                    srec.spirv_code = sm_it->second.code;
+                } else if (st.pNext) {
+                    const auto* snext = static_cast<const VkBaseInStructure*>(st.pNext);
+                    while (snext) {
+                        if (snext->sType == VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO) {
+                            const auto* smci = reinterpret_cast<const VkShaderModuleCreateInfo*>(snext);
+                            if (smci->pCode && smci->codeSize >= sizeof(uint32_t)) {
+                                srec.spirv_code.assign(
+                                    smci->pCode, smci->pCode + (smci->codeSize / sizeof(uint32_t)));
+                            }
+                            break;
+                        }
+                        snext = snext->pNext;
+                    }
+                }
+                srec.entry_name = st.pName ? st.pName : "main";
+                if (st.pSpecializationInfo) {
+                    srec.has_specialization = true;
+                    const auto* sp = st.pSpecializationInfo;
+                    if (sp->pMapEntries) {
+                        srec.spec_entries.assign(sp->pMapEntries, sp->pMapEntries + sp->mapEntryCount);
+                    }
+                    if (sp->pData && sp->dataSize > 0) {
+                        const auto* bytes = static_cast<const uint8_t*>(sp->pData);
+                        srec.spec_data.assign(bytes, bytes + sp->dataSize);
+                    }
+                }
+                rec.stages.push_back(std::move(srec));
+            }
+
+            if (ci.pVertexInputState) {
+                rec.has_vertex_input = true;
+                rec.vi_flags = ci.pVertexInputState->flags;
+                if (ci.pVertexInputState->pVertexBindingDescriptions) {
+                    rec.vi_bindings.assign(
+                        ci.pVertexInputState->pVertexBindingDescriptions,
+                        ci.pVertexInputState->pVertexBindingDescriptions +
+                            ci.pVertexInputState->vertexBindingDescriptionCount);
+                }
+                if (ci.pVertexInputState->pVertexAttributeDescriptions) {
+                    rec.vi_attributes.assign(
+                        ci.pVertexInputState->pVertexAttributeDescriptions,
+                        ci.pVertexInputState->pVertexAttributeDescriptions +
+                            ci.pVertexInputState->vertexAttributeDescriptionCount);
+                }
+            }
+            if (ci.pInputAssemblyState) {
+                rec.has_input_assembly = true;
+                rec.input_assembly = *ci.pInputAssemblyState;
+                rec.input_assembly.pNext = nullptr;
+            }
+            if (ci.pTessellationState) {
+                rec.has_tessellation = true;
+                rec.tessellation = *ci.pTessellationState;
+                rec.tessellation.pNext = nullptr;
+            }
+            if (ci.pViewportState) {
+                rec.has_viewport = true;
+                rec.vp_flags = ci.pViewportState->flags;
+                rec.viewport_count = ci.pViewportState->viewportCount;
+                rec.scissor_count = ci.pViewportState->scissorCount;
+                if (ci.pViewportState->pViewports) {
+                    rec.viewports.assign(
+                        ci.pViewportState->pViewports,
+                        ci.pViewportState->pViewports + ci.pViewportState->viewportCount);
+                }
+                if (ci.pViewportState->pScissors) {
+                    rec.scissors.assign(
+                        ci.pViewportState->pScissors,
+                        ci.pViewportState->pScissors + ci.pViewportState->scissorCount);
+                }
+            }
+            if (ci.pRasterizationState) {
+                rec.has_rasterization = true;
+                rec.rasterization = *ci.pRasterizationState;
+                rec.rasterization.pNext = nullptr;
+            }
+            if (ci.pMultisampleState) {
+                rec.has_multisample = true;
+                rec.multisample = *ci.pMultisampleState;
+                rec.multisample.pNext = nullptr;
+                rec.multisample.pSampleMask = nullptr;
+                if (ci.pMultisampleState->pSampleMask) {
+                    uint32_t words = (static_cast<uint32_t>(ci.pMultisampleState->rasterizationSamples) + 31u) / 32u;
+                    rec.sample_masks.assign(
+                        ci.pMultisampleState->pSampleMask, ci.pMultisampleState->pSampleMask + words);
+                }
+            }
+            if (ci.pDepthStencilState) {
+                rec.has_depth_stencil = true;
+                rec.depth_stencil = *ci.pDepthStencilState;
+                rec.depth_stencil.pNext = nullptr;
+            }
+            if (ci.pColorBlendState) {
+                rec.has_color_blend = true;
+                rec.color_blend = *ci.pColorBlendState;
+                rec.color_blend.pNext = nullptr;
+                rec.color_blend.pAttachments = nullptr;
+                if (ci.pColorBlendState->pAttachments) {
+                    rec.color_blend_attachments.assign(
+                        ci.pColorBlendState->pAttachments,
+                        ci.pColorBlendState->pAttachments + ci.pColorBlendState->attachmentCount);
+                }
+            }
+            if (ci.pDynamicState) {
+                rec.has_dynamic_state = true;
+                rec.dynamic_flags = ci.pDynamicState->flags;
+                if (ci.pDynamicState->pDynamicStates) {
+                    rec.dynamic_states.assign(
+                        ci.pDynamicState->pDynamicStates,
+                        ci.pDynamicState->pDynamicStates + ci.pDynamicState->dynamicStateCount);
+                }
+            }
+            // Capture dynamic rendering, GPL, flags2, and rasterization pNext structs
+            {
+                const VkPipelineRenderingCreateInfo* pending_rend_info = nullptr;
+                const auto* cur = static_cast<const VkBaseInStructure*>(ci.pNext);
+                while (cur) {
+                    if (cur->sType == VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO) {
+                        pending_rend_info = reinterpret_cast<const VkPipelineRenderingCreateInfo*>(cur);
+                    } else if (cur->sType == VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT) {
+                        const auto* gpl = reinterpret_cast<const VkGraphicsPipelineLibraryCreateInfoEXT*>(cur);
+                        rec.has_gpl_info = true;
+                        rec.gpl_flags = gpl->flags;
+                    } else if (cur->sType == VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR) {
+                        const auto* pl = reinterpret_cast<const VkPipelineLibraryCreateInfoKHR*>(cur);
+                        if (pl->pLibraries && pl->libraryCount > 0) {
+                            rec.library_pipelines.assign(pl->pLibraries, pl->pLibraries + pl->libraryCount);
+                        }
+                    } else if (cur->sType == VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR) {
+                        const auto* f2 = reinterpret_cast<const VkPipelineCreateFlags2CreateInfoKHR*>(cur);
+                        rec.has_flags2 = true;
+                        rec.flags2 = f2->flags;
+                    }
+                    cur = cur->pNext;
+                }
+                // Per Vulkan spec, VkPipelineRenderingCreateInfo is only valid when renderPass == VK_NULL_HANDLE
+                // and (not a GPL library, or the library includes FRAGMENT_OUTPUT_INTERFACE_BIT_EXT).
+                const bool rend_info_valid =
+                    pending_rend_info != nullptr &&
+                    ci.renderPass == VK_NULL_HANDLE &&
+                    (!rec.has_gpl_info ||
+                     (rec.gpl_flags & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT) != 0);
+                if (rend_info_valid) {
+                    rec.has_rendering_info = true;
+                    rec.rendering_info = *pending_rend_info;
+                    rec.rendering_info.pNext = nullptr;
+                    if (pending_rend_info->pColorAttachmentFormats &&
+                        pending_rend_info->colorAttachmentCount > 0 &&
+                        pending_rend_info->colorAttachmentCount <= 32) {
+                        rec.rendering_color_formats.assign(
+                            pending_rend_info->pColorAttachmentFormats,
+                            pending_rend_info->pColorAttachmentFormats +
+                                pending_rend_info->colorAttachmentCount);
+                    }
+                }
+                if (ci.pRasterizationState && ci.pRasterizationState->pNext) {
+                    const auto* rcur = static_cast<const VkBaseInStructure*>(ci.pRasterizationState->pNext);
+                    while (rcur) {
+                        if (rcur->sType == VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT) {
+                            rec.has_depth_clip = true;
+                            rec.depth_clip =
+                                *reinterpret_cast<const VkPipelineRasterizationDepthClipStateCreateInfoEXT*>(rcur);
+                            rec.depth_clip.pNext = nullptr;
+                        } else if (rcur->sType ==
+                                   VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT) {
+                            rec.has_provoking_vertex = true;
+                            rec.provoking_vertex =
+                                *reinterpret_cast<const VkPipelineRasterizationProvokingVertexStateCreateInfoEXT*>(
+                                    rcur);
+                            rec.provoking_vertex.pNext = nullptr;
+                        } else if (rcur->sType ==
+                                   VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_LINE_STATE_CREATE_INFO_EXT) {
+                            rec.has_line_state = true;
+                            rec.line_state =
+                                *reinterpret_cast<const VkPipelineRasterizationLineStateCreateInfoEXT*>(rcur);
+                            rec.line_state.pNext = nullptr;
+                        }
+                        rcur = rcur->pNext;
+                    }
+                }
+            }
+
+            dev.pipelines[vh] = std::move(rec);
+            pPipelines[i] = vh;
+        }
+    }
+    return res;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateComputePipelines(
+    VkDevice device, VkPipelineCache pipelineCache, uint32_t createInfoCount,
+    const VkComputePipelineCreateInfo* pCreateInfos, const VkAllocationCallbacks* pAllocator,
+    VkPipeline* pPipelines) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkPipelineCache real_cache = VK_NULL_HANDLE;
+    std::vector<VkComputePipelineCreateInfo> translated(createInfoCount);
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        real_cache = translate_handle(dev.pipeline_caches, pipelineCache);
+        for (uint32_t i = 0; i < createInfoCount; ++i) {
+            translated[i] = pCreateInfos[i];
+            translated[i].layout = translate_handle(dev.pipeline_layouts, pCreateInfos[i].layout);
+            translated[i].stage.module = translate_handle(dev.shader_modules, pCreateInfos[i].stage.module);
+        }
+    }
+    std::vector<VkPipeline> real_pipes(createInfoCount, VK_NULL_HANDLE);
+    VkResult res = dev.dispatch.CreateComputePipelines(
+        wdev->real, real_cache, createInfoCount, translated.data(), pAllocator, real_pipes.data());
+
+    if (pPipelines) {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        for (uint32_t i = 0; i < createInfoCount; ++i) {
+            if (real_pipes[i] == VK_NULL_HANDLE) {
+                pPipelines[i] = VK_NULL_HANDLE;
+                continue;
+            }
+            VkPipeline vh = alloc_virtual_handle<VkPipeline>();
+            const auto& ci = pCreateInfos[i];
+            PipelineRecord rec{};
+            rec.app_handle = vh;
+            rec.real_handle = real_pipes[i];
+            rec.cache = pipelineCache;
+            rec.is_compute = true;
+            rec.flags = ci.flags;
+            rec.layout = ci.layout;
+
+            ShaderStageRecord srec{};
+            srec.flags = ci.stage.flags;
+            srec.stage = ci.stage.stage;
+            srec.module = ci.stage.module;
+            auto sm_it = dev.shader_modules.find(ci.stage.module);
+            if (sm_it != dev.shader_modules.end()) {
+                srec.spirv_code = sm_it->second.code;
+            }
+            srec.entry_name = ci.stage.pName ? ci.stage.pName : "main";
+            if (ci.stage.pSpecializationInfo) {
+                srec.has_specialization = true;
+                const auto* sp = ci.stage.pSpecializationInfo;
+                if (sp->pMapEntries) {
+                    srec.spec_entries.assign(sp->pMapEntries, sp->pMapEntries + sp->mapEntryCount);
+                }
+                if (sp->pData && sp->dataSize > 0) {
+                    const auto* bytes = static_cast<const uint8_t*>(sp->pData);
+                    srec.spec_data.assign(bytes, bytes + sp->dataSize);
+                }
+            }
+            rec.stages.push_back(std::move(srec));
+            dev.pipelines[vh] = std::move(rec);
+            pPipelines[i] = vh;
+        }
+    }
+    return res;
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkDestroyPipeline(
+    VkDevice device, VkPipeline pipeline, const VkAllocationCallbacks* pAllocator) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkPipeline real_h = pipeline;
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        auto it = dev.pipelines.find(pipeline);
+        if (it != dev.pipelines.end()) {
+            real_h = it->second.real_handle;
+            dev.pipelines.erase(it);
+        }
+    }
+    if (!dev.torn_down_for_freeze) {
+        dev.dispatch.DestroyPipeline(wdev->real, real_h, pAllocator);
+    }
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateDescriptorPool(
+    VkDevice device, const VkDescriptorPoolCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkDescriptorPool* pDescriptorPool) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkDescriptorPool real_dp = VK_NULL_HANDLE;
+    VkResult res = dev.dispatch.CreateDescriptorPool(wdev->real, pCreateInfo, pAllocator, &real_dp);
+    if (res == VK_SUCCESS && pCreateInfo && pDescriptorPool) {
+        VkDescriptorPool vh = alloc_virtual_handle<VkDescriptorPool>();
+        DescriptorPoolRecord rec{};
+        rec.app_handle = vh;
+        rec.real_handle = real_dp;
+        rec.flags = pCreateInfo->flags;
+        rec.max_sets = pCreateInfo->maxSets;
+        if (pCreateInfo->pPoolSizes) {
+            rec.pool_sizes.assign(
+                pCreateInfo->pPoolSizes, pCreateInfo->pPoolSizes + pCreateInfo->poolSizeCount);
+        }
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        dev.descriptor_pools[vh] = std::move(rec);
+        *pDescriptorPool = vh;
+    }
+    return res;
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkDestroyDescriptorPool(
+    VkDevice device, VkDescriptorPool descriptorPool, const VkAllocationCallbacks* pAllocator) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkDescriptorPool real_h = descriptorPool;
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        auto it = dev.descriptor_pools.find(descriptorPool);
+        if (it != dev.descriptor_pools.end()) {
+            real_h = it->second.real_handle;
+            dev.descriptor_pools.erase(it);
+        }
+        for (auto sit = dev.descriptor_sets.begin(); sit != dev.descriptor_sets.end();) {
+            if (sit->second.pool == descriptorPool) {
+                sit = dev.descriptor_sets.erase(sit);
+            } else {
+                ++sit;
+            }
+        }
+    }
+    if (!dev.torn_down_for_freeze) {
+        dev.dispatch.DestroyDescriptorPool(wdev->real, real_h, pAllocator);
+    }
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkAllocateDescriptorSets(
+    VkDevice device, const VkDescriptorSetAllocateInfo* pAllocateInfo, VkDescriptorSet* pDescriptorSets) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkDescriptorSetAllocateInfo translated = *pAllocateInfo;
+    std::vector<VkDescriptorSetLayout> real_layouts(pAllocateInfo->descriptorSetCount);
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        translated.descriptorPool = translate_handle(dev.descriptor_pools, pAllocateInfo->descriptorPool);
+        for (uint32_t i = 0; i < pAllocateInfo->descriptorSetCount; ++i) {
+            real_layouts[i] = translate_handle(dev.descriptor_set_layouts, pAllocateInfo->pSetLayouts[i]);
+        }
+    }
+    translated.pSetLayouts = real_layouts.data();
+
+    std::vector<VkDescriptorSet> real_sets(pAllocateInfo->descriptorSetCount, VK_NULL_HANDLE);
+    VkResult res = dev.dispatch.AllocateDescriptorSets(wdev->real, &translated, real_sets.data());
+    if (res == VK_SUCCESS && pDescriptorSets) {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        for (uint32_t i = 0; i < pAllocateInfo->descriptorSetCount; ++i) {
+            VkDescriptorSet vh = alloc_virtual_handle<VkDescriptorSet>();
+            DescriptorSetRecord rec{};
+            rec.app_handle = vh;
+            rec.real_handle = real_sets[i];
+            rec.pool = pAllocateInfo->descriptorPool;
+            rec.layout = pAllocateInfo->pSetLayouts[i];
+            dev.descriptor_sets[vh] = std::move(rec);
+            pDescriptorSets[i] = vh;
+        }
+    }
+    return res;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkFreeDescriptorSets(
+    VkDevice device, VkDescriptorPool descriptorPool, uint32_t descriptorSetCount,
+    const VkDescriptorSet* pDescriptorSets) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkDescriptorPool real_pool = descriptorPool;
+    std::vector<VkDescriptorSet> real_sets(descriptorSetCount);
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        real_pool = translate_handle(dev.descriptor_pools, descriptorPool);
+        for (uint32_t i = 0; i < descriptorSetCount; ++i) {
+            real_sets[i] = translate_handle(dev.descriptor_sets, pDescriptorSets[i]);
+            dev.descriptor_sets.erase(pDescriptorSets[i]);
+        }
+    }
+    if (dev.torn_down_for_freeze) {
+        return VK_SUCCESS;
+    }
+    return dev.dispatch.FreeDescriptorSets(wdev->real, real_pool, descriptorSetCount, real_sets.data());
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkUpdateDescriptorSets(
+    VkDevice device, uint32_t descriptorWriteCount, const VkWriteDescriptorSet* pDescriptorWrites,
+    uint32_t descriptorCopyCount, const VkCopyDescriptorSet* pDescriptorCopies) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    std::vector<VkWriteDescriptorSet> writes(descriptorWriteCount);
+    std::vector<std::vector<VkDescriptorImageInfo>> img_infos(descriptorWriteCount);
+    std::vector<std::vector<VkDescriptorBufferInfo>> buf_infos(descriptorWriteCount);
+    std::vector<VkCopyDescriptorSet> copies(descriptorCopyCount);
+
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        for (uint32_t i = 0; i < descriptorWriteCount; ++i) {
+            const auto& w = pDescriptorWrites[i];
+            writes[i] = w;
+            writes[i].dstSet = translate_handle(dev.descriptor_sets, w.dstSet);
+
+            // Save app-facing write record for replay on THAW
+            DescriptorWriteRecord wrec{};
+            wrec.dst_set = w.dstSet;
+            wrec.dst_binding = w.dstBinding;
+            wrec.dst_array_element = w.dstArrayElement;
+            wrec.descriptor_type = w.descriptorType;
+
+            if (w.pImageInfo && w.descriptorCount > 0) {
+                wrec.image_infos.assign(w.pImageInfo, w.pImageInfo + w.descriptorCount);
+                img_infos[i] = wrec.image_infos;
+                for (auto& ii : img_infos[i]) {
+                    ii.sampler = translate_handle(dev.samplers, ii.sampler);
+                    ii.imageView = translate_handle(dev.image_views, ii.imageView);
+                }
+                writes[i].pImageInfo = img_infos[i].data();
+            }
+            if (w.pBufferInfo && w.descriptorCount > 0) {
+                wrec.buffer_infos.assign(w.pBufferInfo, w.pBufferInfo + w.descriptorCount);
+                buf_infos[i] = wrec.buffer_infos;
+                for (auto& bi : buf_infos[i]) {
+                    bi.buffer = translate_handle(dev.buffers, bi.buffer);
+                }
+                writes[i].pBufferInfo = buf_infos[i].data();
+            }
+
+            auto sit = dev.descriptor_sets.find(w.dstSet);
+            if (sit != dev.descriptor_sets.end()) {
+                sit->second.writes.push_back(std::move(wrec));
+            }
+        }
+
+        for (uint32_t i = 0; i < descriptorCopyCount; ++i) {
+            copies[i] = pDescriptorCopies[i];
+            copies[i].srcSet = translate_handle(dev.descriptor_sets, copies[i].srcSet);
+            copies[i].dstSet = translate_handle(dev.descriptor_sets, copies[i].dstSet);
+        }
+    }
+
+    dev.dispatch.UpdateDescriptorSets(
+        wdev->real, descriptorWriteCount, writes.data(), descriptorCopyCount, copies.data());
+}
+
+// ---------------------------------------------------------------------------
+// Command Pool & Command Buffer Hooks
+// ---------------------------------------------------------------------------
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateCommandPool(
+    VkDevice device, const VkCommandPoolCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkCommandPool* pCommandPool) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkCommandPool real_cp = VK_NULL_HANDLE;
+    VkResult res = dev.dispatch.CreateCommandPool(wdev->real, pCreateInfo, pAllocator, &real_cp);
+    if (res == VK_SUCCESS && pCreateInfo && pCommandPool) {
+        VkCommandPool vh = alloc_virtual_handle<VkCommandPool>();
+        CommandPoolRecord rec{};
+        rec.app_handle = vh;
+        rec.real_handle = real_cp;
+        rec.create_info = *pCreateInfo;
+        rec.create_info.pNext = nullptr;
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        dev.command_pools[vh] = rec;
+        *pCommandPool = vh;
+    }
+    return res;
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkDestroyCommandPool(
+    VkDevice device, VkCommandPool commandPool, const VkAllocationCallbacks* pAllocator) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkCommandPool real_h = commandPool;
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        auto it = dev.command_pools.find(commandPool);
+        if (it != dev.command_pools.end()) {
+            real_h = it->second.real_handle;
+            dev.command_pools.erase(it);
+        }
+        dev.command_buffers.erase(
+            std::remove_if(dev.command_buffers.begin(), dev.command_buffers.end(),
+                           [commandPool](const std::unique_ptr<WrappedCommandBuffer>& cb) {
+                               return cb->app_pool == commandPool;
+                           }),
+            dev.command_buffers.end());
+    }
+    if (!dev.torn_down_for_freeze) {
+        dev.dispatch.DestroyCommandPool(wdev->real, real_h, pAllocator);
+    }
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkResetCommandPool(
+    VkDevice device, VkCommandPool commandPool, VkCommandPoolResetFlags flags) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkCommandPool real_h = commandPool;
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        real_h = translate_handle(dev.command_pools, commandPool);
+        for (auto& cb : dev.command_buffers) {
+            if (cb->app_pool == commandPool) {
+                cb->is_recording = false;
+                cb->has_recorded_stream = false;
+                cb->recorded_cmds.clear();
+                cb->replay_ops.clear();
+            }
+        }
+    }
+    return dev.dispatch.ResetCommandPool(wdev->real, real_h, flags);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkAllocateCommandBuffers(
+    VkDevice device, const VkCommandBufferAllocateInfo* pAllocateInfo, VkCommandBuffer* pCommandBuffers) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkCommandBufferAllocateInfo translated = *pAllocateInfo;
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        translated.commandPool = translate_handle(dev.command_pools, pAllocateInfo->commandPool);
+    }
+
+    std::vector<VkCommandBuffer> real_cbs(pAllocateInfo->commandBufferCount);
+    VkResult res = dev.dispatch.AllocateCommandBuffers(wdev->real, &translated, real_cbs.data());
+    if (res != VK_SUCCESS) {
+        return res;
+    }
+
+    std::lock_guard<std::mutex> lock(dev.state_mutex);
+    for (uint32_t i = 0; i < pAllocateInfo->commandBufferCount; ++i) {
+        auto wcb = std::make_unique<WrappedCommandBuffer>();
+        wcb->real = real_cbs[i];
+        wcb->app_pool = pAllocateInfo->commandPool;
+        wcb->level = pAllocateInfo->level;
+        wcb->device_data = wdev->device_data;
+        stamp_device_loader_data(dev, wcb.get());
+        pCommandBuffers[i] = reinterpret_cast<VkCommandBuffer>(wcb.get());
+        dev.command_buffers.push_back(std::move(wcb));
+    }
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkFreeCommandBuffers(
+    VkDevice device, VkCommandPool commandPool, uint32_t commandBufferCount,
+    const VkCommandBuffer* pCommandBuffers) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkCommandPool real_pool = commandPool;
+    std::vector<VkCommandBuffer> real_cbs;
+    real_cbs.reserve(commandBufferCount);
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        real_pool = translate_handle(dev.command_pools, commandPool);
+        for (uint32_t i = 0; i < commandBufferCount; ++i) {
+            if (pCommandBuffers[i] == VK_NULL_HANDLE) {
+                continue;
+            }
+            auto* wcb = unwrap_cmd(pCommandBuffers[i]);
+            real_cbs.push_back(wcb->real);
+            dev.command_buffers.erase(
+                std::remove_if(dev.command_buffers.begin(), dev.command_buffers.end(),
+                               [wcb](const std::unique_ptr<WrappedCommandBuffer>& p) { return p.get() == wcb; }),
+                dev.command_buffers.end());
+        }
+    }
+
+    if (!dev.torn_down_for_freeze && !real_cbs.empty()) {
+        dev.dispatch.FreeCommandBuffers(
+            wdev->real, real_pool, static_cast<uint32_t>(real_cbs.size()), real_cbs.data());
+    }
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkResetCommandBuffer(
+    VkCommandBuffer commandBuffer, VkCommandBufferResetFlags flags) {
+    auto* wcb = unwrap_cmd(commandBuffer);
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+    wcb->is_recording = false;
+    wcb->has_recorded_stream = false;
+    wcb->recorded_cmds.clear();
+    wcb->replay_ops.clear();
+    return wcb->device_data->dispatch.ResetCommandBuffer(wcb->real, flags);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkBeginCommandBuffer(
+    VkCommandBuffer commandBuffer, const VkCommandBufferBeginInfo* pBeginInfo) {
+    auto* wcb = unwrap_cmd(commandBuffer);
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+    wcb->is_recording = true;
+    wcb->has_recorded_stream = false;
+    wcb->recorded_cmds.clear();
+    wcb->replay_ops.clear();
+    wcb->begin_flags = pBeginInfo ? pBeginInfo->flags : 0;
+    return wcb->device_data->dispatch.BeginCommandBuffer(wcb->real, pBeginInfo);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkEndCommandBuffer(VkCommandBuffer commandBuffer) {
+    auto* wcb = unwrap_cmd(commandBuffer);
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+    wcb->is_recording = false;
+    VkResult res = wcb->device_data->dispatch.EndCommandBuffer(wcb->real);
+    if (res == VK_SUCCESS) {
+        wcb->has_recorded_stream = true;
+    }
+    return res;
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkCmdBeginRenderPass(
+    VkCommandBuffer commandBuffer, const VkRenderPassBeginInfo* pRenderPassBegin, VkSubpassContents contents) {
+    auto* wcb = unwrap_cmd(commandBuffer);
+    auto& dev = *wcb->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkRenderPass app_rp = pRenderPassBegin->renderPass;
+    VkFramebuffer app_fb = pRenderPassBegin->framebuffer;
+    VkRect2D render_area = pRenderPassBegin->renderArea;
+    std::vector<VkClearValue> clears;
+    if (pRenderPassBegin->pClearValues && pRenderPassBegin->clearValueCount > 0) {
+        clears.assign(
+            pRenderPassBegin->pClearValues, pRenderPassBegin->pClearValues + pRenderPassBegin->clearValueCount);
+    }
+    wcb->replay_ops.push_back(
+        [app_rp, app_fb, render_area, clears = std::move(clears), contents](DeviceData& d, VkCommandBuffer cb) {
+            VkRenderPassBeginInfo rpbi{};
+            rpbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+            rpbi.renderPass = translate_handle(d.render_passes, app_rp);
+            rpbi.framebuffer = translate_handle(d.framebuffers, app_fb);
+            rpbi.renderArea = render_area;
+            rpbi.clearValueCount = static_cast<uint32_t>(clears.size());
+            rpbi.pClearValues = clears.empty() ? nullptr : clears.data();
+            d.dispatch.CmdBeginRenderPass(cb, &rpbi, contents);
+        });
+
+    VkRenderPassBeginInfo translated = *pRenderPassBegin;
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        translated.renderPass = translate_handle(dev.render_passes, pRenderPassBegin->renderPass);
+        translated.framebuffer = translate_handle(dev.framebuffers, pRenderPassBegin->framebuffer);
+    }
+    dev.dispatch.CmdBeginRenderPass(wcb->real, &translated, contents);
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkCmdEndRenderPass(VkCommandBuffer commandBuffer) {
+    auto* wcb = unwrap_cmd(commandBuffer);
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    wcb->replay_ops.push_back([](DeviceData& d, VkCommandBuffer cb) {
+        d.dispatch.CmdEndRenderPass(cb);
+    });
+
+    wcb->device_data->dispatch.CmdEndRenderPass(wcb->real);
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkCmdBindPipeline(
+    VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint, VkPipeline pipeline) {
+    auto* wcb = unwrap_cmd(commandBuffer);
+    auto& dev = *wcb->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    wcb->replay_ops.push_back([pipelineBindPoint, pipeline](DeviceData& d, VkCommandBuffer cb) {
+        d.dispatch.CmdBindPipeline(cb, pipelineBindPoint, translate_handle(d.pipelines, pipeline));
+    });
+
+    VkPipeline real_pipe = pipeline;
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        real_pipe = translate_handle(dev.pipelines, pipeline);
+    }
+    dev.dispatch.CmdBindPipeline(wcb->real, pipelineBindPoint, real_pipe);
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkCmdBindDescriptorSets(
+    VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint, VkPipelineLayout layout,
+    uint32_t firstSet, uint32_t descriptorSetCount, const VkDescriptorSet* pDescriptorSets,
+    uint32_t dynamicOffsetCount, const uint32_t* pDynamicOffsets) {
+    auto* wcb = unwrap_cmd(commandBuffer);
+    auto& dev = *wcb->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    std::vector<VkDescriptorSet> saved_sets;
+    if (pDescriptorSets && descriptorSetCount > 0) {
+        saved_sets.assign(pDescriptorSets, pDescriptorSets + descriptorSetCount);
+    }
+    std::vector<uint32_t> saved_offsets;
+    if (pDynamicOffsets && dynamicOffsetCount > 0) {
+        saved_offsets.assign(pDynamicOffsets, pDynamicOffsets + dynamicOffsetCount);
+    }
+    wcb->replay_ops.push_back(
+        [pipelineBindPoint, layout, firstSet, saved_sets = std::move(saved_sets),
+         saved_offsets = std::move(saved_offsets)](DeviceData& d, VkCommandBuffer cb) {
+            std::vector<VkDescriptorSet> rsets(saved_sets.size());
+            for (size_t i = 0; i < saved_sets.size(); ++i) {
+                rsets[i] = translate_handle(d.descriptor_sets, saved_sets[i]);
+            }
+            d.dispatch.CmdBindDescriptorSets(
+                cb, pipelineBindPoint, translate_handle(d.pipeline_layouts, layout), firstSet,
+                static_cast<uint32_t>(rsets.size()), rsets.empty() ? nullptr : rsets.data(),
+                static_cast<uint32_t>(saved_offsets.size()), saved_offsets.empty() ? nullptr : saved_offsets.data());
+        });
+
+    VkPipelineLayout real_layout = layout;
+    std::vector<VkDescriptorSet> real_sets(descriptorSetCount);
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        real_layout = translate_handle(dev.pipeline_layouts, layout);
+        for (uint32_t i = 0; i < descriptorSetCount; ++i) {
+            real_sets[i] = translate_handle(dev.descriptor_sets, pDescriptorSets[i]);
+        }
+    }
+    dev.dispatch.CmdBindDescriptorSets(
+        wcb->real, pipelineBindPoint, real_layout, firstSet, descriptorSetCount,
+        real_sets.data(), dynamicOffsetCount, pDynamicOffsets);
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkCmdSetViewport(
+    VkCommandBuffer commandBuffer, uint32_t firstViewport, uint32_t viewportCount, const VkViewport* pViewports) {
+    auto* wcb = unwrap_cmd(commandBuffer);
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    std::vector<VkViewport> vps;
+    if (pViewports && viewportCount > 0) {
+        vps.assign(pViewports, pViewports + viewportCount);
+    }
+    wcb->replay_ops.push_back([firstViewport, vps = std::move(vps)](DeviceData& d, VkCommandBuffer cb) {
+        d.dispatch.CmdSetViewport(cb, firstViewport, static_cast<uint32_t>(vps.size()), vps.data());
+    });
+
+    wcb->device_data->dispatch.CmdSetViewport(wcb->real, firstViewport, viewportCount, pViewports);
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkCmdSetScissor(
+    VkCommandBuffer commandBuffer, uint32_t firstScissor, uint32_t scissorCount, const VkRect2D* pScissors) {
+    auto* wcb = unwrap_cmd(commandBuffer);
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    std::vector<VkRect2D> scs;
+    if (pScissors && scissorCount > 0) {
+        scs.assign(pScissors, pScissors + scissorCount);
+    }
+    wcb->replay_ops.push_back([firstScissor, scs = std::move(scs)](DeviceData& d, VkCommandBuffer cb) {
+        d.dispatch.CmdSetScissor(cb, firstScissor, static_cast<uint32_t>(scs.size()), scs.data());
+    });
+
+    wcb->device_data->dispatch.CmdSetScissor(wcb->real, firstScissor, scissorCount, pScissors);
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkCmdDraw(
+    VkCommandBuffer commandBuffer, uint32_t vertexCount, uint32_t instanceCount,
+    uint32_t firstVertex, uint32_t firstInstance) {
+    auto* wcb = unwrap_cmd(commandBuffer);
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    wcb->replay_ops.push_back(
+        [vertexCount, instanceCount, firstVertex, firstInstance](DeviceData& d, VkCommandBuffer cb) {
+            d.dispatch.CmdDraw(cb, vertexCount, instanceCount, firstVertex, firstInstance);
+        });
+
+    wcb->device_data->dispatch.CmdDraw(wcb->real, vertexCount, instanceCount, firstVertex, firstInstance);
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkCmdPipelineBarrier(
+    VkCommandBuffer commandBuffer, VkPipelineStageFlags srcStageMask, VkPipelineStageFlags dstStageMask,
+    VkDependencyFlags dependencyFlags, uint32_t memoryBarrierCount, const VkMemoryBarrier* pMemoryBarriers,
+    uint32_t bufferMemoryBarrierCount, const VkBufferMemoryBarrier* pBufferMemoryBarriers,
+    uint32_t imageMemoryBarrierCount, const VkImageMemoryBarrier* pImageMemoryBarriers) {
+    auto* wcb = unwrap_cmd(commandBuffer);
+    auto& dev = *wcb->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    std::vector<VkMemoryBarrier> saved_mb;
+    std::vector<VkBufferMemoryBarrier> saved_bb;
+    std::vector<VkImageMemoryBarrier> saved_ib;
+    if (pMemoryBarriers && memoryBarrierCount > 0) {
+        saved_mb.assign(pMemoryBarriers, pMemoryBarriers + memoryBarrierCount);
+        for (auto& m : saved_mb) m.pNext = nullptr;
+    }
+    if (pBufferMemoryBarriers && bufferMemoryBarrierCount > 0) {
+        saved_bb.assign(pBufferMemoryBarriers, pBufferMemoryBarriers + bufferMemoryBarrierCount);
+        for (auto& b : saved_bb) b.pNext = nullptr;
+    }
+    if (pImageMemoryBarriers && imageMemoryBarrierCount > 0) {
+        saved_ib.assign(pImageMemoryBarriers, pImageMemoryBarriers + imageMemoryBarrierCount);
+        for (auto& im : saved_ib) im.pNext = nullptr;
+    }
+    wcb->replay_ops.push_back(
+        [srcStageMask, dstStageMask, dependencyFlags, saved_mb = std::move(saved_mb),
+         saved_bb = std::move(saved_bb), saved_ib = std::move(saved_ib)](DeviceData& d, VkCommandBuffer cb) {
+            auto bb = saved_bb;
+            for (auto& b : bb) b.buffer = translate_handle(d.buffers, b.buffer);
+            auto ib = saved_ib;
+            for (auto& im : ib) im.image = translate_handle(d.images, im.image);
+            d.dispatch.CmdPipelineBarrier(
+                cb, srcStageMask, dstStageMask, dependencyFlags,
+                static_cast<uint32_t>(saved_mb.size()), saved_mb.empty() ? nullptr : saved_mb.data(),
+                static_cast<uint32_t>(bb.size()), bb.empty() ? nullptr : bb.data(),
+                static_cast<uint32_t>(ib.size()), ib.empty() ? nullptr : ib.data());
+        });
+
+    std::vector<VkBufferMemoryBarrier> real_bb(
+        pBufferMemoryBarriers, pBufferMemoryBarriers + bufferMemoryBarrierCount);
+    std::vector<VkImageMemoryBarrier> real_ib(
+        pImageMemoryBarriers, pImageMemoryBarriers + imageMemoryBarrierCount);
+
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        for (auto& b : real_bb) {
+            b.buffer = translate_handle(dev.buffers, b.buffer);
+        }
+        for (auto& im : real_ib) {
+            auto it = dev.images.find(im.image);
+            if (it != dev.images.end()) {
+                it->second.last_known_layout = im.newLayout;
+                im.image = it->second.real_handle;
+            }
+        }
+    }
+
+    dev.dispatch.CmdPipelineBarrier(
+        wcb->real, srcStageMask, dstStageMask, dependencyFlags,
+        memoryBarrierCount, pMemoryBarriers,
+        bufferMemoryBarrierCount, real_bb.empty() ? nullptr : real_bb.data(),
+        imageMemoryBarrierCount, real_ib.empty() ? nullptr : real_ib.data());
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkCmdCopyBuffer(
+    VkCommandBuffer commandBuffer, VkBuffer srcBuffer, VkBuffer dstBuffer,
+    uint32_t regionCount, const VkBufferCopy* pRegions) {
+    auto* wcb = unwrap_cmd(commandBuffer);
+    auto& dev = *wcb->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    std::vector<VkBufferCopy> regions;
+    if (pRegions && regionCount > 0) {
+        regions.assign(pRegions, pRegions + regionCount);
+    }
+    wcb->replay_ops.push_back(
+        [srcBuffer, dstBuffer, regions = std::move(regions)](DeviceData& d, VkCommandBuffer cb) {
+            d.dispatch.CmdCopyBuffer(
+                cb, translate_handle(d.buffers, srcBuffer), translate_handle(d.buffers, dstBuffer),
+                static_cast<uint32_t>(regions.size()), regions.empty() ? nullptr : regions.data());
+        });
+
+    VkBuffer real_src = srcBuffer;
+    VkBuffer real_dst = dstBuffer;
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        real_src = translate_handle(dev.buffers, srcBuffer);
+        real_dst = translate_handle(dev.buffers, dstBuffer);
+    }
+    dev.dispatch.CmdCopyBuffer(wcb->real, real_src, real_dst, regionCount, pRegions);
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkCmdCopyBufferToImage(
+    VkCommandBuffer commandBuffer, VkBuffer srcBuffer, VkImage dstImage,
+    VkImageLayout dstImageLayout, uint32_t regionCount, const VkBufferImageCopy* pRegions) {
+    auto* wcb = unwrap_cmd(commandBuffer);
+    auto& dev = *wcb->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    std::vector<VkBufferImageCopy> regions;
+    if (pRegions && regionCount > 0) {
+        regions.assign(pRegions, pRegions + regionCount);
+    }
+    wcb->replay_ops.push_back(
+        [srcBuffer, dstImage, dstImageLayout, regions = std::move(regions)](DeviceData& d, VkCommandBuffer cb) {
+            d.dispatch.CmdCopyBufferToImage(
+                cb, translate_handle(d.buffers, srcBuffer), translate_handle(d.images, dstImage),
+                dstImageLayout, static_cast<uint32_t>(regions.size()), regions.empty() ? nullptr : regions.data());
+        });
+
+    VkBuffer real_src = srcBuffer;
+    VkImage real_dst = dstImage;
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        real_src = translate_handle(dev.buffers, srcBuffer);
+        real_dst = translate_handle(dev.images, dstImage);
+    }
+    dev.dispatch.CmdCopyBufferToImage(wcb->real, real_src, real_dst, dstImageLayout, regionCount, pRegions);
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkCmdBeginDebugUtilsLabelEXT(
+    VkCommandBuffer commandBuffer, const VkDebugUtilsLabelEXT* pLabelInfo) {
+    auto* wcb = unwrap_cmd(commandBuffer);
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+    if (wcb->device_data->dispatch.CmdBeginDebugUtilsLabelEXT) {
+        wcb->device_data->dispatch.CmdBeginDebugUtilsLabelEXT(wcb->real, pLabelInfo);
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkCmdEndDebugUtilsLabelEXT(VkCommandBuffer commandBuffer) {
+    auto* wcb = unwrap_cmd(commandBuffer);
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+    if (wcb->device_data->dispatch.CmdEndDebugUtilsLabelEXT) {
+        wcb->device_data->dispatch.CmdEndDebugUtilsLabelEXT(wcb->real);
+    }
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkSetDebugUtilsObjectNameEXT(
+    VkDevice device, const VkDebugUtilsObjectNameInfoEXT* pNameInfo) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+    if (!dev.dispatch.SetDebugUtilsObjectNameEXT) {
+        return VK_SUCCESS;
+    }
+    (void)pNameInfo;
+    return VK_SUCCESS;
+}
+
+// ---------------------------------------------------------------------------
+// Fence & Semaphore Hooks
+// ---------------------------------------------------------------------------
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateFence(
+    VkDevice device, const VkFenceCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkFence* pFence) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkFence real_f = VK_NULL_HANDLE;
+    VkResult res = dev.dispatch.CreateFence(wdev->real, pCreateInfo, pAllocator, &real_f);
+    if (res == VK_SUCCESS && pCreateInfo && pFence) {
+        VkFence vh = alloc_virtual_handle<VkFence>();
+        FenceRecord rec{};
+        rec.app_handle = vh;
+        rec.real_handle = real_f;
+        rec.create_flags = pCreateInfo->flags;
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        dev.fences[vh] = rec;
+        *pFence = vh;
+    }
+    return res;
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkDestroyFence(
+    VkDevice device, VkFence fence, const VkAllocationCallbacks* pAllocator) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkFence real_h = fence;
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        auto it = dev.fences.find(fence);
+        if (it != dev.fences.end()) {
+            real_h = it->second.real_handle;
+            dev.fences.erase(it);
+        }
+    }
+    if (!dev.torn_down_for_freeze) {
+        dev.dispatch.DestroyFence(wdev->real, real_h, pAllocator);
+    }
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkResetFences(
+    VkDevice device, uint32_t fenceCount, const VkFence* pFences) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    std::vector<VkFence> real_fences(fenceCount);
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        for (uint32_t i = 0; i < fenceCount; ++i) {
+            real_fences[i] = translate_handle(dev.fences, pFences[i]);
+        }
+    }
+    return dev.dispatch.ResetFences(wdev->real, fenceCount, real_fences.data());
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkWaitForFences(
+    VkDevice device, uint32_t fenceCount, const VkFence* pFences, VkBool32 waitAll, uint64_t timeout) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    std::vector<VkFence> real_fences(fenceCount);
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        for (uint32_t i = 0; i < fenceCount; ++i) {
+            real_fences[i] = translate_handle(dev.fences, pFences[i]);
+        }
+    }
+    VkResult res = dev.dispatch.WaitForFences(wdev->real, fenceCount, real_fences.data(), waitAll, timeout);
+    if (res == VK_SUCCESS) {
+        sync_gpu_to_shadow_mappings(dev);
+    }
+    return res;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkGetFenceStatus(VkDevice device, VkFence fence) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkFence real_h = fence;
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        real_h = translate_handle(dev.fences, fence);
+    }
+    return dev.dispatch.GetFenceStatus(wdev->real, real_h);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateSemaphore(
+    VkDevice device, const VkSemaphoreCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkSemaphore* pSemaphore) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkSemaphore real_sem = VK_NULL_HANDLE;
+    VkResult res = dev.dispatch.CreateSemaphore(wdev->real, pCreateInfo, pAllocator, &real_sem);
+    if (res == VK_SUCCESS && pCreateInfo && pSemaphore) {
+        VkSemaphore vh = alloc_virtual_handle<VkSemaphore>();
+        SemaphoreRecord rec{};
+        rec.app_handle = vh;
+        rec.real_handle = real_sem;
+        rec.create_flags = pCreateInfo->flags;
+        {
+            const auto* cur = static_cast<const VkBaseInStructure*>(pCreateInfo->pNext);
+            while (cur) {
+                if (cur->sType == VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO) {
+                    const auto* stci = reinterpret_cast<const VkSemaphoreTypeCreateInfo*>(cur);
+                    rec.semaphore_type = stci->semaphoreType;
+                    rec.timeline_value = stci->initialValue;
+                }
+                cur = cur->pNext;
+            }
+        }
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        dev.semaphores[vh] = rec;
+        *pSemaphore = vh;
+    }
+    return res;
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkDestroySemaphore(
+    VkDevice device, VkSemaphore semaphore, const VkAllocationCallbacks* pAllocator) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkSemaphore real_h = semaphore;
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        auto it = dev.semaphores.find(semaphore);
+        if (it != dev.semaphores.end()) {
+            real_h = it->second.real_handle;
+            dev.semaphores.erase(it);
+        }
+    }
+    if (!dev.torn_down_for_freeze) {
+        dev.dispatch.DestroySemaphore(wdev->real, real_h, pAllocator);
+    }
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateQueryPool(
+    VkDevice device, const VkQueryPoolCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkQueryPool* pQueryPool) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkQueryPool real_qp = VK_NULL_HANDLE;
+    VkResult res = dev.dispatch.CreateQueryPool(wdev->real, pCreateInfo, pAllocator, &real_qp);
+    if (res == VK_SUCCESS && pCreateInfo && pQueryPool) {
+        VkQueryPool vh = alloc_virtual_handle<VkQueryPool>();
+        QueryPoolRecord rec{};
+        rec.app_handle = vh;
+        rec.real_handle = real_qp;
+        rec.create_info = *pCreateInfo;
+        rec.create_info.pNext = nullptr;
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        dev.query_pools[vh] = rec;
+        *pQueryPool = vh;
+    }
+    return res;
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkDestroyQueryPool(
+    VkDevice device, VkQueryPool queryPool, const VkAllocationCallbacks* pAllocator) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkQueryPool real_h = queryPool;
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        auto it = dev.query_pools.find(queryPool);
+        if (it != dev.query_pools.end()) {
+            real_h = it->second.real_handle;
+            dev.query_pools.erase(it);
+        }
+    }
+    if (!dev.torn_down_for_freeze && dev.dispatch.DestroyQueryPool) {
+        dev.dispatch.DestroyQueryPool(wdev->real, real_h, pAllocator);
+    }
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateEvent(
+    VkDevice device, const VkEventCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkEvent* pEvent) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkEvent real_ev = VK_NULL_HANDLE;
+    VkResult res = dev.dispatch.CreateEvent(wdev->real, pCreateInfo, pAllocator, &real_ev);
+    if (res == VK_SUCCESS && pCreateInfo && pEvent) {
+        VkEvent vh = alloc_virtual_handle<VkEvent>();
+        EventRecord rec{};
+        rec.app_handle = vh;
+        rec.real_handle = real_ev;
+        rec.create_info = *pCreateInfo;
+        rec.create_info.pNext = nullptr;
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        dev.events[vh] = rec;
+        *pEvent = vh;
+    }
+    return res;
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkDestroyEvent(
+    VkDevice device, VkEvent event, const VkAllocationCallbacks* pAllocator) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkEvent real_h = event;
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        auto it = dev.events.find(event);
+        if (it != dev.events.end()) {
+            real_h = it->second.real_handle;
+            dev.events.erase(it);
+        }
+    }
+    if (!dev.torn_down_for_freeze && dev.dispatch.DestroyEvent) {
+        dev.dispatch.DestroyEvent(wdev->real, real_h, pAllocator);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Swapchain Hooks
+// ---------------------------------------------------------------------------
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateSwapchainKHR(
+    VkDevice device, const VkSwapchainCreateInfoKHR* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkSwapchainKHR* pSwapchain) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkSwapchainCreateInfoKHR translated = *pCreateInfo;
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        if (dev.instance_data) {
+            std::lock_guard<std::mutex> ilock(dev.instance_data->state_mutex);
+            translated.surface = translate_handle(dev.instance_data->surfaces, pCreateInfo->surface);
+        }
+        translated.oldSwapchain = translate_handle(dev.swapchains, pCreateInfo->oldSwapchain);
+    }
+
+    VkSwapchainKHR real_sc = VK_NULL_HANDLE;
+    VkResult res = dev.dispatch.CreateSwapchainKHR(wdev->real, &translated, pAllocator, &real_sc);
+    if (res == VK_SUCCESS && pCreateInfo && pSwapchain) {
+        VkSwapchainKHR vh = alloc_virtual_handle<VkSwapchainKHR>();
+        SwapchainRecord rec{};
+        rec.app_handle = vh;
+        rec.real_handle = real_sc;
+        rec.create_info = *pCreateInfo;
+        rec.create_info.pNext = nullptr;
+        rec.create_info.oldSwapchain = VK_NULL_HANDLE;
+        if (pCreateInfo->pQueueFamilyIndices && pCreateInfo->queueFamilyIndexCount > 0) {
+            rec.queue_family_indices.assign(
+                pCreateInfo->pQueueFamilyIndices,
+                pCreateInfo->pQueueFamilyIndices + pCreateInfo->queueFamilyIndexCount);
+        }
+        {
+            const auto* cur = static_cast<const VkBaseInStructure*>(pCreateInfo->pNext);
+            while (cur) {
+                if (cur->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO) {
+                    const auto* fl = reinterpret_cast<const VkImageFormatListCreateInfo*>(cur);
+                    if (fl->pViewFormats && fl->viewFormatCount > 0) {
+                        rec.view_formats.assign(fl->pViewFormats, fl->pViewFormats + fl->viewFormatCount);
+                    }
+                } else if (cur->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODES_CREATE_INFO_EXT) {
+                    const auto* pm = reinterpret_cast<const VkSwapchainPresentModesCreateInfoEXT*>(cur);
+                    if (pm->pPresentModes && pm->presentModeCount > 0) {
+                        rec.present_modes.assign(pm->pPresentModes, pm->pPresentModes + pm->presentModeCount);
+                    }
+                }
+                cur = cur->pNext;
+            }
+        }
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        dev.swapchains[vh] = std::move(rec);
+        *pSwapchain = vh;
+
+        SQR_LOG_INFO("Tracked VkSwapchainKHR %p (real=%p, %ux%u, minImages=%u)",
+                     static_cast<void*>(vh),
+                     static_cast<void*>(real_sc),
+                     pCreateInfo->imageExtent.width,
+                     pCreateInfo->imageExtent.height,
+                     pCreateInfo->minImageCount);
+    }
+    return res;
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkDestroySwapchainKHR(
+    VkDevice device, VkSwapchainKHR swapchain, const VkAllocationCallbacks* pAllocator) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkSwapchainKHR real_h = swapchain;
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        auto it = dev.swapchains.find(swapchain);
+        if (it != dev.swapchains.end()) {
+            real_h = it->second.real_handle;
+            for (VkImage img : it->second.app_images) {
+                dev.images.erase(img);
+            }
+            dev.swapchains.erase(it);
+        }
+    }
+    if (!dev.torn_down_for_freeze) {
+        dev.dispatch.DestroySwapchainKHR(wdev->real, real_h, pAllocator);
+    }
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkGetSwapchainImagesKHR(
+    VkDevice device, VkSwapchainKHR swapchain, uint32_t* pSwapchainImageCount, VkImage* pSwapchainImages) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkSwapchainKHR real_sc = swapchain;
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        real_sc = translate_handle(dev.swapchains, swapchain);
+    }
+
+    if (!pSwapchainImages) {
+        return dev.dispatch.GetSwapchainImagesKHR(wdev->real, real_sc, pSwapchainImageCount, nullptr);
+    }
+
+    uint32_t req = pSwapchainImageCount ? *pSwapchainImageCount : 0;
+    std::vector<VkImage> real_imgs(req, VK_NULL_HANDLE);
+    VkResult res = dev.dispatch.GetSwapchainImagesKHR(wdev->real, real_sc, pSwapchainImageCount, real_imgs.data());
+    if ((res == VK_SUCCESS || res == VK_INCOMPLETE) && pSwapchainImageCount) {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        auto sc_it = dev.swapchains.find(swapchain);
+        uint32_t count = *pSwapchainImageCount;
+        if (sc_it != dev.swapchains.end()) {
+            // Return cached virtual swapchain image handles if already queried, else allocate new unique handles.
+            if (sc_it->second.app_images.size() < count) {
+                sc_it->second.app_images.reserve(count);
+                for (uint32_t i = static_cast<uint32_t>(sc_it->second.app_images.size()); i < count; ++i) {
+                    VkImage vh = alloc_virtual_handle<VkImage>();
+                    ImageRecord irec{};
+                    irec.app_handle = vh;
+                    irec.real_handle = real_imgs[i];
+                    irec.is_swapchain_image = true;
+                    dev.images[vh] = irec;
+                    sc_it->second.app_images.push_back(vh);
+                }
+            }
+            for (uint32_t i = 0; i < count; ++i) {
+                VkImage vh = sc_it->second.app_images[i];
+                dev.images[vh].real_handle = real_imgs[i];
+                pSwapchainImages[i] = vh;
+            }
+        } else {
+            for (uint32_t i = 0; i < count; ++i) {
+                pSwapchainImages[i] = real_imgs[i];
+            }
+        }
+    }
+    return res;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkAcquireNextImageKHR(
+    VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout,
+    VkSemaphore semaphore, VkFence fence, uint32_t* pImageIndex) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkSwapchainKHR real_sc = swapchain;
+    VkSemaphore real_sem = semaphore;
+    VkFence real_fence = fence;
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        real_sc = translate_handle(dev.swapchains, swapchain);
+        real_sem = translate_handle(dev.semaphores, semaphore);
+        real_fence = translate_handle(dev.fences, fence);
+        auto sit = dev.semaphores.find(semaphore);
+        if (sit != dev.semaphores.end()) {
+            sit->second.acquired_pending = false;
+        }
+    }
+    VkResult res = dev.dispatch.AcquireNextImageKHR(wdev->real, real_sc, timeout, real_sem, real_fence, pImageIndex);
+    if (res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR) {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        auto sc_it = dev.swapchains.find(swapchain);
+        if (sc_it != dev.swapchains.end()) {
+            sc_it->second.frame_acquired_in_flight = true;
+            sc_it->second.last_acquire_semaphore = semaphore;
+        }
+    }
+    return res;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(
+    VkQueue queue, const VkPresentInfoKHR* pPresentInfo) {
+    auto* wq = unwrap_queue(queue);
+    auto& dev = *wq->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkPresentInfoKHR translated = *pPresentInfo;
+    std::vector<VkSemaphore> real_sems(pPresentInfo->waitSemaphoreCount);
+    std::vector<VkSwapchainKHR> real_scs(pPresentInfo->swapchainCount);
+    bool force_out_of_date = false;
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        for (uint32_t i = 0; i < pPresentInfo->waitSemaphoreCount; ++i) {
+            real_sems[i] = translate_handle(dev.semaphores, pPresentInfo->pWaitSemaphores[i]);
+        }
+        for (uint32_t i = 0; i < pPresentInfo->swapchainCount; ++i) {
+            VkSwapchainKHR app_sc = pPresentInfo->pSwapchains[i];
+            auto it = dev.swapchains.find(app_sc);
+            if (it != dev.swapchains.end()) {
+                real_scs[i] = it->second.real_handle;
+                it->second.frame_acquired_in_flight = false;
+                it->second.last_acquire_semaphore = VK_NULL_HANDLE;
+                if (it->second.trigger_out_of_date_once) {
+                    it->second.trigger_out_of_date_once = false;
+                    force_out_of_date = true;
+                }
+            } else {
+                real_scs[i] = app_sc;
+            }
+        }
+    }
+    translated.pWaitSemaphores = real_sems.empty() ? nullptr : real_sems.data();
+    translated.pSwapchains = real_scs.empty() ? nullptr : real_scs.data();
+
+    if (force_out_of_date) {
+        LayerRuntime::instance().increment_present_count();
+        return VK_ERROR_OUT_OF_DATE_KHR;
+    }
+
+    VkResult res = dev.dispatch.QueuePresentKHR(wq->real, &translated);
+    if (res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR) {
+        LayerRuntime::instance().increment_present_count();
+    }
+    return res;
+}
+
+} // namespace sqr

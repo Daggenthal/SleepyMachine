@@ -1,0 +1,726 @@
+#pragma once
+
+#include "handle_table.hpp"
+#include "ipc_protocol.h"
+
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <shared_mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace sqr {
+
+// Standard Vulkan loader dispatch key stored in the first pointer word of dispatchable handles.
+inline void* dispatch_key(const void* dispatchable_handle) {
+    return *reinterpret_cast<void* const*>(dispatchable_handle);
+}
+
+struct InstanceDispatchTable {
+    PFN_vkGetInstanceProcAddr GetInstanceProcAddr = nullptr;
+    PFN_vkDestroyInstance DestroyInstance = nullptr;
+    PFN_vkCreateDevice CreateDevice = nullptr;
+    PFN_vkEnumeratePhysicalDevices EnumeratePhysicalDevices = nullptr;
+    PFN_vkGetPhysicalDeviceProperties GetPhysicalDeviceProperties = nullptr;
+    PFN_vkGetPhysicalDeviceFeatures GetPhysicalDeviceFeatures = nullptr;
+    PFN_vkGetPhysicalDeviceFormatProperties GetPhysicalDeviceFormatProperties = nullptr;
+    PFN_vkGetPhysicalDeviceMemoryProperties GetPhysicalDeviceMemoryProperties = nullptr;
+    PFN_vkGetPhysicalDeviceQueueFamilyProperties GetPhysicalDeviceQueueFamilyProperties = nullptr;
+    PFN_vkEnumerateDeviceExtensionProperties EnumerateDeviceExtensionProperties = nullptr;
+    PFN_vkEnumerateDeviceLayerProperties EnumerateDeviceLayerProperties = nullptr;
+
+    // WSI surface hooks
+    PFN_vkCreateWaylandSurfaceKHR CreateWaylandSurfaceKHR = nullptr;
+    PFN_vkCreateXcbSurfaceKHR CreateXcbSurfaceKHR = nullptr;
+    PFN_vkCreateXlibSurfaceKHR CreateXlibSurfaceKHR = nullptr;
+    PFN_vkDestroySurfaceKHR DestroySurfaceKHR = nullptr;
+    PFN_vkGetPhysicalDeviceSurfaceSupportKHR GetPhysicalDeviceSurfaceSupportKHR = nullptr;
+    PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR GetPhysicalDeviceSurfaceCapabilitiesKHR = nullptr;
+    PFN_vkGetPhysicalDeviceSurfaceFormatsKHR GetPhysicalDeviceSurfaceFormatsKHR = nullptr;
+    PFN_vkGetPhysicalDeviceSurfacePresentModesKHR GetPhysicalDeviceSurfacePresentModesKHR = nullptr;
+
+    // Debug utils (optional)
+    PFN_vkCreateDebugUtilsMessengerEXT CreateDebugUtilsMessengerEXT = nullptr;
+    PFN_vkDestroyDebugUtilsMessengerEXT DestroyDebugUtilsMessengerEXT = nullptr;
+};
+
+struct DeviceDispatchTable {
+    PFN_vkGetDeviceProcAddr GetDeviceProcAddr = nullptr;
+    PFN_vkDestroyDevice DestroyDevice = nullptr;
+    PFN_vkDeviceWaitIdle DeviceWaitIdle = nullptr;
+    PFN_vkGetDeviceQueue GetDeviceQueue = nullptr;
+    PFN_vkGetDeviceQueue2 GetDeviceQueue2 = nullptr;
+    PFN_vkAllocateMemory AllocateMemory = nullptr;
+    PFN_vkFreeMemory FreeMemory = nullptr;
+    PFN_vkMapMemory MapMemory = nullptr;
+    PFN_vkUnmapMemory UnmapMemory = nullptr;
+    PFN_vkFlushMappedMemoryRanges FlushMappedMemoryRanges = nullptr;
+    PFN_vkInvalidateMappedMemoryRanges InvalidateMappedMemoryRanges = nullptr;
+    PFN_vkQueueSubmit QueueSubmit = nullptr;
+    PFN_vkQueueSubmit2 QueueSubmit2 = nullptr;
+    PFN_vkQueueWaitIdle QueueWaitIdle = nullptr;
+
+    // Resource lifecycle & binding
+    PFN_vkCreateBuffer CreateBuffer = nullptr;
+    PFN_vkDestroyBuffer DestroyBuffer = nullptr;
+    PFN_vkGetBufferMemoryRequirements GetBufferMemoryRequirements = nullptr;
+    PFN_vkBindBufferMemory BindBufferMemory = nullptr;
+    PFN_vkBindBufferMemory2 BindBufferMemory2 = nullptr;
+    PFN_vkCreateBufferView CreateBufferView = nullptr;
+    PFN_vkDestroyBufferView DestroyBufferView = nullptr;
+    PFN_vkCreateImage CreateImage = nullptr;
+    PFN_vkDestroyImage DestroyImage = nullptr;
+    PFN_vkGetImageMemoryRequirements GetImageMemoryRequirements = nullptr;
+    PFN_vkGetImageSubresourceLayout GetImageSubresourceLayout = nullptr;
+    PFN_vkBindImageMemory BindImageMemory = nullptr;
+    PFN_vkBindImageMemory2 BindImageMemory2 = nullptr;
+    PFN_vkCreateImageView CreateImageView = nullptr;
+    PFN_vkDestroyImageView DestroyImageView = nullptr;
+    PFN_vkCreateSampler CreateSampler = nullptr;
+    PFN_vkDestroySampler DestroySampler = nullptr;
+    PFN_vkCreateFramebuffer CreateFramebuffer = nullptr;
+    PFN_vkDestroyFramebuffer DestroyFramebuffer = nullptr;
+    PFN_vkCreateRenderPass CreateRenderPass = nullptr;
+    PFN_vkDestroyRenderPass DestroyRenderPass = nullptr;
+    PFN_vkCreateShaderModule CreateShaderModule = nullptr;
+    PFN_vkDestroyShaderModule DestroyShaderModule = nullptr;
+    PFN_vkCreatePipelineCache CreatePipelineCache = nullptr;
+    PFN_vkDestroyPipelineCache DestroyPipelineCache = nullptr;
+    PFN_vkCreatePipelineLayout CreatePipelineLayout = nullptr;
+    PFN_vkDestroyPipelineLayout DestroyPipelineLayout = nullptr;
+    PFN_vkCreateGraphicsPipelines CreateGraphicsPipelines = nullptr;
+    PFN_vkCreateComputePipelines CreateComputePipelines = nullptr;
+    PFN_vkDestroyPipeline DestroyPipeline = nullptr;
+    PFN_vkCreateDescriptorSetLayout CreateDescriptorSetLayout = nullptr;
+    PFN_vkDestroyDescriptorSetLayout DestroyDescriptorSetLayout = nullptr;
+    PFN_vkCreateDescriptorPool CreateDescriptorPool = nullptr;
+    PFN_vkDestroyDescriptorPool DestroyDescriptorPool = nullptr;
+    PFN_vkAllocateDescriptorSets AllocateDescriptorSets = nullptr;
+    PFN_vkFreeDescriptorSets FreeDescriptorSets = nullptr;
+    PFN_vkUpdateDescriptorSets UpdateDescriptorSets = nullptr;
+
+    // Command pools & command buffers
+    PFN_vkCreateCommandPool CreateCommandPool = nullptr;
+    PFN_vkDestroyCommandPool DestroyCommandPool = nullptr;
+    PFN_vkResetCommandPool ResetCommandPool = nullptr;
+    PFN_vkAllocateCommandBuffers AllocateCommandBuffers = nullptr;
+    PFN_vkFreeCommandBuffers FreeCommandBuffers = nullptr;
+    PFN_vkResetCommandBuffer ResetCommandBuffer = nullptr;
+    PFN_vkBeginCommandBuffer BeginCommandBuffer = nullptr;
+    PFN_vkEndCommandBuffer EndCommandBuffer = nullptr;
+    PFN_vkCmdBeginRenderPass CmdBeginRenderPass = nullptr;
+    PFN_vkCmdEndRenderPass CmdEndRenderPass = nullptr;
+    PFN_vkCmdBindPipeline CmdBindPipeline = nullptr;
+    PFN_vkCmdBindDescriptorSets CmdBindDescriptorSets = nullptr;
+    PFN_vkCmdSetViewport CmdSetViewport = nullptr;
+    PFN_vkCmdSetScissor CmdSetScissor = nullptr;
+    PFN_vkCmdDraw CmdDraw = nullptr;
+    PFN_vkCmdPipelineBarrier CmdPipelineBarrier = nullptr;
+    PFN_vkCmdCopyBuffer CmdCopyBuffer = nullptr;
+    PFN_vkCmdCopyBufferToImage CmdCopyBufferToImage = nullptr;
+    PFN_vkCmdBeginDebugUtilsLabelEXT CmdBeginDebugUtilsLabelEXT = nullptr;
+    PFN_vkCmdEndDebugUtilsLabelEXT CmdEndDebugUtilsLabelEXT = nullptr;
+    PFN_vkSetDebugUtilsObjectNameEXT SetDebugUtilsObjectNameEXT = nullptr;
+
+    // Synchronization
+    PFN_vkCreateFence CreateFence = nullptr;
+    PFN_vkDestroyFence DestroyFence = nullptr;
+    PFN_vkResetFences ResetFences = nullptr;
+    PFN_vkWaitForFences WaitForFences = nullptr;
+    PFN_vkGetFenceStatus GetFenceStatus = nullptr;
+    PFN_vkCreateSemaphore CreateSemaphore = nullptr;
+    PFN_vkDestroySemaphore DestroySemaphore = nullptr;
+    PFN_vkCreateQueryPool CreateQueryPool = nullptr;
+    PFN_vkDestroyQueryPool DestroyQueryPool = nullptr;
+    PFN_vkCreateEvent CreateEvent = nullptr;
+    PFN_vkDestroyEvent DestroyEvent = nullptr;
+
+    // KHR Swapchain
+    PFN_vkCreateSwapchainKHR CreateSwapchainKHR = nullptr;
+    PFN_vkDestroySwapchainKHR DestroySwapchainKHR = nullptr;
+    PFN_vkGetSwapchainImagesKHR GetSwapchainImagesKHR = nullptr;
+    PFN_vkAcquireNextImageKHR AcquireNextImageKHR = nullptr;
+    PFN_vkQueuePresentKHR QueuePresentKHR = nullptr;
+};
+
+enum class SurfacePlatform : uint32_t {
+    Unknown = 0,
+    Wayland = 1,
+    Xcb     = 2,
+    Xlib    = 3,
+};
+
+struct SurfaceRecord {
+    VkSurfaceKHR app_handle = VK_NULL_HANDLE;
+    VkSurfaceKHR real_handle = VK_NULL_HANDLE;
+    SurfacePlatform platform = SurfacePlatform::Unknown;
+    void* wayland_display = nullptr;
+    void* wayland_surface = nullptr;
+    void* xcb_connection = nullptr;
+    uint32_t xcb_window = 0;
+    void* xlib_dpy = nullptr;
+    unsigned long xlib_window = 0;
+};
+
+struct InstanceCreateSnapshot {
+    std::string app_name;
+    uint32_t app_version = 0;
+    std::string engine_name;
+    uint32_t engine_version = 0;
+    uint32_t api_version = VK_API_VERSION_1_0;
+    std::vector<std::string> enabled_extensions;
+    std::vector<std::string> enabled_layers;
+};
+
+struct InstanceData {
+    VkInstance app_instance = VK_NULL_HANDLE;
+    VkInstance real_instance = VK_NULL_HANDLE;
+    PFN_vkSetInstanceLoaderData set_instance_loader_data = nullptr;
+    InstanceDispatchTable dispatch{};
+    InstanceCreateSnapshot create_snapshot{};
+
+    std::mutex state_mutex;
+    std::unordered_map<VkPhysicalDevice, PhysicalDeviceRecord> physical_devices;
+    std::unordered_map<VkSurfaceKHR, SurfaceRecord> surfaces;
+    std::mutex fn_cache_mutex;
+    std::unordered_map<std::string, PFN_vkVoidFunction> ext_fn_cache;
+    bool torn_down_for_freeze = false;
+    bool recreated_via_loader = false;
+};
+
+struct MemoryAllocationRecord {
+    VkDeviceMemory app_handle = VK_NULL_HANDLE;
+    VkDeviceMemory real_handle = VK_NULL_HANDLE;
+    VkDeviceSize size = 0;
+    uint32_t memory_type_index = 0;
+    VkMemoryPropertyFlags property_flags = 0;
+    VkMemoryAllocateFlags allocate_flags = 0;
+    uint64_t opaque_capture_address = 0;
+    bool is_device_local = false;
+    bool is_host_visible = false;
+    bool is_host_coherent = false;
+
+    // Shadow host-RAM buffer for vkMapMemory so persistent application pointers
+    // remain valid at the exact same virtual address across FREEZE -> THAW.
+    bool is_mapped = false;
+    void* real_mapped_ptr = nullptr;
+    void* shadow_ptr = nullptr;
+    bool shadow_is_mmap = false;
+    size_t shadow_mmap_len = 0;
+    VkDeviceSize mapped_offset = 0;
+    VkDeviceSize mapped_size = 0;
+
+    // Host RAM backup populated during FREEZE and uploaded during THAW
+    std::vector<uint8_t> host_backup;
+    bool evicted = false;
+};
+
+struct SwapchainRecord {
+    VkSwapchainKHR app_handle = VK_NULL_HANDLE;
+    VkSwapchainKHR real_handle = VK_NULL_HANDLE;
+    VkSwapchainCreateInfoKHR create_info{};
+    std::vector<uint32_t> queue_family_indices;
+    std::vector<VkFormat> view_formats;
+    std::vector<VkPresentModeKHR> present_modes;
+    std::vector<VkImage> app_images;
+    bool frame_acquired_in_flight = false;
+    VkSemaphore last_acquire_semaphore = VK_NULL_HANDLE;
+    bool trigger_out_of_date_once = false;
+};
+
+struct DeviceCreateSnapshot {
+    std::vector<std::string> enabled_extensions;
+    std::vector<uint32_t> queue_family_indices;
+    std::vector<std::vector<float>> queue_priorities;
+    bool has_enabled_features = false;
+    VkPhysicalDeviceFeatures enabled_features{};
+
+    // Vulkan 1.1/1.2/1.3 & DXVK/VKD3D-Proton pNext feature structs preserved across THAW
+    bool has_features2 = false;
+    VkPhysicalDeviceFeatures2 features2{};
+    bool has_vk11_features = false;
+    VkPhysicalDeviceVulkan11Features vk11_features{};
+    bool has_vk12_features = false;
+    VkPhysicalDeviceVulkan12Features vk12_features{};
+    bool has_vk13_features = false;
+    VkPhysicalDeviceVulkan13Features vk13_features{};
+    bool has_dynamic_rendering = false;
+    VkPhysicalDeviceDynamicRenderingFeatures dynamic_rendering{};
+    bool has_sync2 = false;
+    VkPhysicalDeviceSynchronization2Features sync2{};
+    bool has_timeline_sem = false;
+    VkPhysicalDeviceTimelineSemaphoreFeatures timeline_sem{};
+    bool has_bda = false;
+    VkPhysicalDeviceBufferDeviceAddressFeatures bda{};
+
+    // Generic POD pNext feature/config structs captured via vk.xml-generated size table
+    std::vector<std::vector<uint8_t>> pnext_blobs;
+};
+
+struct DeviceData {
+    WrappedDevice* wrapped_device = nullptr; // owned by DeviceData lifecycle until vkDestroyDevice
+    VkDevice real_device = VK_NULL_HANDLE;
+    VkPhysicalDevice app_phys_device = VK_NULL_HANDLE;
+    std::shared_ptr<InstanceData> instance_data;
+    PFN_vkSetDeviceLoaderData set_device_loader_data = nullptr;
+    DeviceDispatchTable dispatch{};
+    VkPhysicalDeviceMemoryProperties memory_properties{};
+    DeviceCreateSnapshot create_snapshot{};
+
+    // GPU VA & descriptor-buffer capture/replay state (preserves exact 64-bit GPU VAs across THAW)
+    bool bda_capture_replay_enabled = false;
+    bool desc_buf_capture_replay_enabled = false;
+    size_t buf_capture_data_size = 0;
+    size_t img_capture_data_size = 0;
+    size_t img_view_capture_data_size = 0;
+    size_t sampler_capture_data_size = 0;
+
+    std::mutex state_mutex;
+    std::unordered_map<VkDeviceMemory, MemoryAllocationRecord> allocations;
+    std::vector<std::unique_ptr<WrappedQueue>> queues;
+    std::unordered_map<VkSwapchainKHR, SwapchainRecord> swapchains;
+
+    std::unordered_map<VkCommandPool, CommandPoolRecord> command_pools;
+    std::vector<std::unique_ptr<WrappedCommandBuffer>> command_buffers;
+    std::unordered_map<VkDescriptorPool, DescriptorPoolRecord> descriptor_pools;
+    std::unordered_map<VkDescriptorSet, DescriptorSetRecord> descriptor_sets;
+    std::unordered_map<VkDescriptorSetLayout, DescriptorSetLayoutRecord> descriptor_set_layouts;
+    std::unordered_map<VkPipeline, PipelineRecord> pipelines;
+    std::unordered_map<VkPipelineLayout, PipelineLayoutRecord> pipeline_layouts;
+    std::unordered_map<VkPipelineCache, PipelineCacheRecord> pipeline_caches;
+    std::unordered_map<VkShaderModule, ShaderModuleRecord> shader_modules;
+    std::unordered_map<VkRenderPass, RenderPassRecord> render_passes;
+    std::unordered_map<VkFramebuffer, FramebufferRecord> framebuffers;
+    std::unordered_map<VkImageView, ImageViewRecord> image_views;
+    std::unordered_map<VkImage, ImageRecord> images;
+    std::unordered_map<VkBuffer, BufferRecord> buffers;
+    std::unordered_map<VkBufferView, BufferViewRecord> buffer_views;
+    std::unordered_map<VkSampler, SamplerRecord> samplers;
+    std::unordered_map<VkFence, FenceRecord> fences;
+    std::unordered_map<VkSemaphore, SemaphoreRecord> semaphores;
+    std::unordered_map<VkQueryPool, QueryPoolRecord> query_pools;
+    std::unordered_map<VkEvent, EventRecord> events;
+
+    std::mutex fn_cache_mutex;
+    std::unordered_map<std::string, PFN_vkVoidFunction> ext_fn_cache;
+
+    // Owned copy of the Vulkan Loader's device dispatch table (VkLayerDispatchTable)
+    // snapshotted before FREEZE teardown so loader trampolines remain 100% valid
+    // even if terminator_DestroyDevice / terminator_DestroyInstance frees loader_device.
+    alignas(16) uint8_t preserved_loader_dispatch[8192]{};
+    bool has_preserved_loader_dispatch = false;
+
+    bool torn_down_for_freeze = false;
+};
+
+class IpcServer;
+
+class LayerRuntime {
+public:
+    static LayerRuntime& instance();
+
+    void register_instance(void* key, std::shared_ptr<InstanceData> data);
+    void unregister_instance(void* key);
+    std::shared_ptr<InstanceData> find_instance(void* key);
+    std::vector<std::shared_ptr<InstanceData>> snapshot_all_instances();
+
+    void register_physical_device(VkPhysicalDevice app_phys, std::shared_ptr<InstanceData> inst);
+    std::shared_ptr<InstanceData> find_instance_by_phys(VkPhysicalDevice app_phys);
+    VkPhysicalDevice translate_physical_device(VkPhysicalDevice app_phys);
+
+    void register_device(WrappedDevice* wrapped, std::shared_ptr<DeviceData> data);
+    void unregister_device(WrappedDevice* wrapped);
+    std::vector<std::shared_ptr<DeviceData>> snapshot_all_devices();
+
+    std::shared_mutex& freeze_gate() { return freeze_gate_; }
+
+    sqr_layer_lifecycle_state_t lifecycle_state() const {
+        return static_cast<sqr_layer_lifecycle_state_t>(lifecycle_state_.load(std::memory_order_acquire));
+    }
+    void set_lifecycle_state(sqr_layer_lifecycle_state_t state) {
+        lifecycle_state_.store(static_cast<uint32_t>(state), std::memory_order_release);
+    }
+
+    void increment_present_count() {
+        present_count_.fetch_add(1, std::memory_order_relaxed);
+    }
+    uint64_t present_count() const {
+        return present_count_.load(std::memory_order_relaxed);
+    }
+
+    void ensure_ipc_started();
+    void stop_ipc_if_no_instances();
+
+    sqr_ipc_status_payload_t build_status_payload();
+
+    static uint32_t count_open_drm_render_fds();
+    static uint32_t count_drm_render_vmas();
+
+    // Populate dispatch tables from a live VkInstance / VkDevice GIPA/GDPA
+    static void populate_instance_dispatch(
+        InstanceDispatchTable& dt,
+        PFN_vkGetInstanceProcAddr gipa,
+        VkInstance real_inst);
+    static void populate_device_dispatch(
+        DeviceDispatchTable& dt,
+        PFN_vkGetDeviceProcAddr gdpa,
+        VkDevice real_dev);
+
+private:
+    LayerRuntime();
+    ~LayerRuntime();
+
+    LayerRuntime(const LayerRuntime&) = delete;
+    LayerRuntime& operator=(const LayerRuntime&) = delete;
+
+    std::mutex registry_mutex_;
+    std::unordered_map<void*, std::shared_ptr<InstanceData>> instances_;
+    std::unordered_map<VkPhysicalDevice, std::shared_ptr<InstanceData>> phys_to_instance_;
+    std::unordered_map<WrappedDevice*, std::shared_ptr<DeviceData>> devices_;
+
+    std::shared_mutex freeze_gate_;
+    std::atomic<uint32_t> lifecycle_state_{SQR_STATE_RUNNING};
+    std::atomic<uint64_t> present_count_{0};
+
+    std::mutex ipc_mutex_;
+    std::unique_ptr<IpcServer> ipc_server_;
+};
+
+// Unwrap helpers for our wrapped dispatchable handles
+inline WrappedDevice* unwrap_dev(VkDevice h) {
+    return reinterpret_cast<WrappedDevice*>(h);
+}
+inline WrappedQueue* unwrap_queue(VkQueue h) {
+    return reinterpret_cast<WrappedQueue*>(h);
+}
+inline WrappedCommandBuffer* unwrap_cmd(VkCommandBuffer h) {
+    return reinterpret_cast<WrappedCommandBuffer*>(h);
+}
+
+// Dynamic downstream PFN lookup caches for auto-generated Vulkan 1.0-1.3 wrappers
+template <typename PfnT>
+inline PfnT resolve_instance_fn(InstanceData& inst, const char* name) {
+    {
+        std::lock_guard<std::mutex> lock(inst.fn_cache_mutex);
+        auto it = inst.ext_fn_cache.find(name);
+        if (it != inst.ext_fn_cache.end()) {
+            return reinterpret_cast<PfnT>(it->second);
+        }
+    }
+    PFN_vkVoidFunction fn =
+        inst.dispatch.GetInstanceProcAddr ? inst.dispatch.GetInstanceProcAddr(inst.real_instance, name) : nullptr;
+    {
+        std::lock_guard<std::mutex> lock(inst.fn_cache_mutex);
+        inst.ext_fn_cache[name] = fn;
+    }
+    return reinterpret_cast<PfnT>(fn);
+}
+
+template <typename PfnT>
+inline PfnT resolve_device_fn(DeviceData& dev, const char* name) {
+    {
+        std::lock_guard<std::mutex> lock(dev.fn_cache_mutex);
+        auto it = dev.ext_fn_cache.find(name);
+        if (it != dev.ext_fn_cache.end()) {
+            return reinterpret_cast<PfnT>(it->second);
+        }
+    }
+    PFN_vkVoidFunction fn =
+        dev.dispatch.GetDeviceProcAddr ? dev.dispatch.GetDeviceProcAddr(dev.real_device, name) : nullptr;
+    {
+        std::lock_guard<std::mutex> lock(dev.fn_cache_mutex);
+        dev.ext_fn_cache[name] = fn;
+    }
+    return reinterpret_cast<PfnT>(fn);
+}
+
+// Sync shadow-mapped host-visible allocations between host RAM and real GPU memory
+void sync_shadow_mappings_to_gpu(DeviceData& dev);
+void sync_gpu_to_shadow_mappings(DeviceData& dev);
+
+// ---------------------------------------------------------------------------
+// Instance & PhysicalDevice Hooks
+// ---------------------------------------------------------------------------
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateInstance(
+    const VkInstanceCreateInfo* pCreateInfo, const VkAllocationCallbacks* pAllocator, VkInstance* pInstance);
+VKAPI_ATTR void VKAPI_CALL hook_vkDestroyInstance(
+    VkInstance instance, const VkAllocationCallbacks* pAllocator);
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkEnumeratePhysicalDevices(
+    VkInstance instance, uint32_t* pPhysicalDeviceCount, VkPhysicalDevice* pPhysicalDevices);
+VKAPI_ATTR void VKAPI_CALL hook_vkGetPhysicalDeviceProperties(
+    VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties* pProperties);
+VKAPI_ATTR void VKAPI_CALL hook_vkGetPhysicalDeviceFeatures(
+    VkPhysicalDevice physicalDevice, VkPhysicalDeviceFeatures* pFeatures);
+VKAPI_ATTR void VKAPI_CALL hook_vkGetPhysicalDeviceFormatProperties(
+    VkPhysicalDevice physicalDevice, VkFormat format, VkFormatProperties* pFormatProperties);
+VKAPI_ATTR void VKAPI_CALL hook_vkGetPhysicalDeviceMemoryProperties(
+    VkPhysicalDevice physicalDevice, VkPhysicalDeviceMemoryProperties* pMemoryProperties);
+VKAPI_ATTR void VKAPI_CALL hook_vkGetPhysicalDeviceQueueFamilyProperties(
+    VkPhysicalDevice physicalDevice, uint32_t* pQueueFamilyPropertyCount, VkQueueFamilyProperties* pQueueFamilyProperties);
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkEnumerateDeviceExtensionProperties(
+    VkPhysicalDevice physicalDevice, const char* pLayerName, uint32_t* pPropertyCount, VkExtensionProperties* pProperties);
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkEnumerateDeviceLayerProperties(
+    VkPhysicalDevice physicalDevice, uint32_t* pPropertyCount, VkLayerProperties* pProperties);
+
+// WSI Surface Hooks
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateWaylandSurfaceKHR(
+    VkInstance instance, const VkWaylandSurfaceCreateInfoKHR* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkSurfaceKHR* pSurface);
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateXcbSurfaceKHR(
+    VkInstance instance, const VkXcbSurfaceCreateInfoKHR* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkSurfaceKHR* pSurface);
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateXlibSurfaceKHR(
+    VkInstance instance, const VkXlibSurfaceCreateInfoKHR* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkSurfaceKHR* pSurface);
+VKAPI_ATTR void VKAPI_CALL hook_vkDestroySurfaceKHR(
+    VkInstance instance, VkSurfaceKHR surface, const VkAllocationCallbacks* pAllocator);
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkGetPhysicalDeviceSurfaceSupportKHR(
+    VkPhysicalDevice physicalDevice, uint32_t queueFamilyIndex, VkSurfaceKHR surface, VkBool32* pSupported);
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkGetPhysicalDeviceSurfaceCapabilitiesKHR(
+    VkPhysicalDevice physicalDevice, VkSurfaceKHR surface, VkSurfaceCapabilitiesKHR* pSurfaceCapabilities);
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkGetPhysicalDeviceSurfaceFormatsKHR(
+    VkPhysicalDevice physicalDevice, VkSurfaceKHR surface, uint32_t* pSurfaceFormatCount, VkSurfaceFormatKHR* pSurfaceFormats);
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkGetPhysicalDeviceSurfacePresentModesKHR(
+    VkPhysicalDevice physicalDevice, VkSurfaceKHR surface, uint32_t* pPresentModeCount, VkPresentModeKHR* pPresentModes);
+
+// Device & Queue Hooks
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateDevice(
+    VkPhysicalDevice physicalDevice, const VkDeviceCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkDevice* pDevice);
+VKAPI_ATTR void VKAPI_CALL hook_vkDestroyDevice(
+    VkDevice device, const VkAllocationCallbacks* pAllocator);
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkDeviceWaitIdle(VkDevice device);
+VKAPI_ATTR void VKAPI_CALL hook_vkGetDeviceQueue(
+    VkDevice device, uint32_t queueFamilyIndex, uint32_t queueIndex, VkQueue* pQueue);
+VKAPI_ATTR void VKAPI_CALL hook_vkGetDeviceQueue2(
+    VkDevice device, const VkDeviceQueueInfo2* pQueueInfo, VkQueue* pQueue);
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueueWaitIdle(VkQueue queue);
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueueSubmit(
+    VkQueue queue, uint32_t submitCount, const VkSubmitInfo* pSubmits, VkFence fence);
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueueSubmit2(
+    VkQueue queue, uint32_t submitCount, const VkSubmitInfo2* pSubmits, VkFence fence);
+
+// Memory Hooks
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkAllocateMemory(
+    VkDevice device, const VkMemoryAllocateInfo* pAllocateInfo,
+    const VkAllocationCallbacks* pAllocator, VkDeviceMemory* pMemory);
+VKAPI_ATTR void VKAPI_CALL hook_vkFreeMemory(
+    VkDevice device, VkDeviceMemory memory, const VkAllocationCallbacks* pAllocator);
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkMapMemory(
+    VkDevice device, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize size,
+    VkMemoryMapFlags flags, void** ppData);
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkMapMemory2(
+    VkDevice device, const VkMemoryMapInfoKHR* pMemoryMapInfo, void** ppData);
+VKAPI_ATTR void VKAPI_CALL hook_vkUnmapMemory(VkDevice device, VkDeviceMemory memory);
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkUnmapMemory2(
+    VkDevice device, const VkMemoryUnmapInfoKHR* pMemoryUnmapInfo);
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkFlushMappedMemoryRanges(
+    VkDevice device, uint32_t memoryRangeCount, const VkMappedMemoryRange* pMemoryRanges);
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkInvalidateMappedMemoryRanges(
+    VkDevice device, uint32_t memoryRangeCount, const VkMappedMemoryRange* pMemoryRanges);
+
+// Buffer & Image Hooks
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateBuffer(
+    VkDevice device, const VkBufferCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkBuffer* pBuffer);
+VKAPI_ATTR void VKAPI_CALL hook_vkDestroyBuffer(
+    VkDevice device, VkBuffer buffer, const VkAllocationCallbacks* pAllocator);
+VKAPI_ATTR void VKAPI_CALL hook_vkGetBufferMemoryRequirements(
+    VkDevice device, VkBuffer buffer, VkMemoryRequirements* pMemoryRequirements);
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkBindBufferMemory(
+    VkDevice device, VkBuffer buffer, VkDeviceMemory memory, VkDeviceSize memoryOffset);
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkBindBufferMemory2(
+    VkDevice device, uint32_t bindInfoCount, const VkBindBufferMemoryInfo* pBindInfos);
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateBufferView(
+    VkDevice device, const VkBufferViewCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkBufferView* pView);
+VKAPI_ATTR void VKAPI_CALL hook_vkDestroyBufferView(
+    VkDevice device, VkBufferView bufferView, const VkAllocationCallbacks* pAllocator);
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateImage(
+    VkDevice device, const VkImageCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkImage* pImage);
+VKAPI_ATTR void VKAPI_CALL hook_vkDestroyImage(
+    VkDevice device, VkImage image, const VkAllocationCallbacks* pAllocator);
+VKAPI_ATTR void VKAPI_CALL hook_vkGetImageMemoryRequirements(
+    VkDevice device, VkImage image, VkMemoryRequirements* pMemoryRequirements);
+VKAPI_ATTR void VKAPI_CALL hook_vkGetImageSubresourceLayout(
+    VkDevice device, VkImage image, const VkImageSubresource* pSubresource, VkSubresourceLayout* pLayout);
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkBindImageMemory(
+    VkDevice device, VkImage image, VkDeviceMemory memory, VkDeviceSize memoryOffset);
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkBindImageMemory2(
+    VkDevice device, uint32_t bindInfoCount, const VkBindImageMemoryInfo* pBindInfos);
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateImageView(
+    VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkImageView* pView);
+VKAPI_ATTR void VKAPI_CALL hook_vkDestroyImageView(
+    VkDevice device, VkImageView imageView, const VkAllocationCallbacks* pAllocator);
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateSampler(
+    VkDevice device, const VkSamplerCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkSampler* pSampler);
+VKAPI_ATTR void VKAPI_CALL hook_vkDestroySampler(
+    VkDevice device, VkSampler sampler, const VkAllocationCallbacks* pAllocator);
+
+// Pipeline / RenderPass / Framebuffer / Shader / Descriptor Hooks
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateShaderModule(
+    VkDevice device, const VkShaderModuleCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkShaderModule* pShaderModule);
+VKAPI_ATTR void VKAPI_CALL hook_vkDestroyShaderModule(
+    VkDevice device, VkShaderModule shaderModule, const VkAllocationCallbacks* pAllocator);
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateRenderPass(
+    VkDevice device, const VkRenderPassCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkRenderPass* pRenderPass);
+VKAPI_ATTR void VKAPI_CALL hook_vkDestroyRenderPass(
+    VkDevice device, VkRenderPass renderPass, const VkAllocationCallbacks* pAllocator);
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateFramebuffer(
+    VkDevice device, const VkFramebufferCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkFramebuffer* pFramebuffer);
+VKAPI_ATTR void VKAPI_CALL hook_vkDestroyFramebuffer(
+    VkDevice device, VkFramebuffer framebuffer, const VkAllocationCallbacks* pAllocator);
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateDescriptorSetLayout(
+    VkDevice device, const VkDescriptorSetLayoutCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkDescriptorSetLayout* pSetLayout);
+VKAPI_ATTR void VKAPI_CALL hook_vkDestroyDescriptorSetLayout(
+    VkDevice device, VkDescriptorSetLayout descriptorSetLayout, const VkAllocationCallbacks* pAllocator);
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreatePipelineLayout(
+    VkDevice device, const VkPipelineLayoutCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkPipelineLayout* pPipelineLayout);
+VKAPI_ATTR void VKAPI_CALL hook_vkDestroyPipelineLayout(
+    VkDevice device, VkPipelineLayout pipelineLayout, const VkAllocationCallbacks* pAllocator);
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreatePipelineCache(
+    VkDevice device, const VkPipelineCacheCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkPipelineCache* pPipelineCache);
+VKAPI_ATTR void VKAPI_CALL hook_vkDestroyPipelineCache(
+    VkDevice device, VkPipelineCache pipelineCache, const VkAllocationCallbacks* pAllocator);
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateGraphicsPipelines(
+    VkDevice device, VkPipelineCache pipelineCache, uint32_t createInfoCount,
+    const VkGraphicsPipelineCreateInfo* pCreateInfos, const VkAllocationCallbacks* pAllocator,
+    VkPipeline* pPipelines);
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateComputePipelines(
+    VkDevice device, VkPipelineCache pipelineCache, uint32_t createInfoCount,
+    const VkComputePipelineCreateInfo* pCreateInfos, const VkAllocationCallbacks* pAllocator,
+    VkPipeline* pPipelines);
+VKAPI_ATTR void VKAPI_CALL hook_vkDestroyPipeline(
+    VkDevice device, VkPipeline pipeline, const VkAllocationCallbacks* pAllocator);
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateDescriptorPool(
+    VkDevice device, const VkDescriptorPoolCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkDescriptorPool* pDescriptorPool);
+VKAPI_ATTR void VKAPI_CALL hook_vkDestroyDescriptorPool(
+    VkDevice device, VkDescriptorPool descriptorPool, const VkAllocationCallbacks* pAllocator);
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkAllocateDescriptorSets(
+    VkDevice device, const VkDescriptorSetAllocateInfo* pAllocateInfo, VkDescriptorSet* pDescriptorSets);
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkFreeDescriptorSets(
+    VkDevice device, VkDescriptorPool descriptorPool, uint32_t descriptorSetCount,
+    const VkDescriptorSet* pDescriptorSets);
+VKAPI_ATTR void VKAPI_CALL hook_vkUpdateDescriptorSets(
+    VkDevice device, uint32_t descriptorWriteCount, const VkWriteDescriptorSet* pDescriptorWrites,
+    uint32_t descriptorCopyCount, const VkCopyDescriptorSet* pDescriptorCopies);
+
+// Command Pool & Command Buffer Hooks
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateCommandPool(
+    VkDevice device, const VkCommandPoolCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkCommandPool* pCommandPool);
+VKAPI_ATTR void VKAPI_CALL hook_vkDestroyCommandPool(
+    VkDevice device, VkCommandPool commandPool, const VkAllocationCallbacks* pAllocator);
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkResetCommandPool(
+    VkDevice device, VkCommandPool commandPool, VkCommandPoolResetFlags flags);
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkAllocateCommandBuffers(
+    VkDevice device, const VkCommandBufferAllocateInfo* pAllocateInfo, VkCommandBuffer* pCommandBuffers);
+VKAPI_ATTR void VKAPI_CALL hook_vkFreeCommandBuffers(
+    VkDevice device, VkCommandPool commandPool, uint32_t commandBufferCount,
+    const VkCommandBuffer* pCommandBuffers);
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkResetCommandBuffer(
+    VkCommandBuffer commandBuffer, VkCommandBufferResetFlags flags);
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkBeginCommandBuffer(
+    VkCommandBuffer commandBuffer, const VkCommandBufferBeginInfo* pBeginInfo);
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkEndCommandBuffer(VkCommandBuffer commandBuffer);
+VKAPI_ATTR void VKAPI_CALL hook_vkCmdBeginRenderPass(
+    VkCommandBuffer commandBuffer, const VkRenderPassBeginInfo* pRenderPassBegin, VkSubpassContents contents);
+VKAPI_ATTR void VKAPI_CALL hook_vkCmdEndRenderPass(VkCommandBuffer commandBuffer);
+VKAPI_ATTR void VKAPI_CALL hook_vkCmdBindPipeline(
+    VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint, VkPipeline pipeline);
+VKAPI_ATTR void VKAPI_CALL hook_vkCmdBindDescriptorSets(
+    VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint, VkPipelineLayout layout,
+    uint32_t firstSet, uint32_t descriptorSetCount, const VkDescriptorSet* pDescriptorSets,
+    uint32_t dynamicOffsetCount, const uint32_t* pDynamicOffsets);
+VKAPI_ATTR void VKAPI_CALL hook_vkCmdSetViewport(
+    VkCommandBuffer commandBuffer, uint32_t firstViewport, uint32_t viewportCount, const VkViewport* pViewports);
+VKAPI_ATTR void VKAPI_CALL hook_vkCmdSetScissor(
+    VkCommandBuffer commandBuffer, uint32_t firstScissor, uint32_t scissorCount, const VkRect2D* pScissors);
+VKAPI_ATTR void VKAPI_CALL hook_vkCmdDraw(
+    VkCommandBuffer commandBuffer, uint32_t vertexCount, uint32_t instanceCount,
+    uint32_t firstVertex, uint32_t firstInstance);
+VKAPI_ATTR void VKAPI_CALL hook_vkCmdPipelineBarrier(
+    VkCommandBuffer commandBuffer, VkPipelineStageFlags srcStageMask, VkPipelineStageFlags dstStageMask,
+    VkDependencyFlags dependencyFlags, uint32_t memoryBarrierCount, const VkMemoryBarrier* pMemoryBarriers,
+    uint32_t bufferMemoryBarrierCount, const VkBufferMemoryBarrier* pBufferMemoryBarriers,
+    uint32_t imageMemoryBarrierCount, const VkImageMemoryBarrier* pImageMemoryBarriers);
+VKAPI_ATTR void VKAPI_CALL hook_vkCmdCopyBuffer(
+    VkCommandBuffer commandBuffer, VkBuffer srcBuffer, VkBuffer dstBuffer,
+    uint32_t regionCount, const VkBufferCopy* pRegions);
+VKAPI_ATTR void VKAPI_CALL hook_vkCmdCopyBufferToImage(
+    VkCommandBuffer commandBuffer, VkBuffer srcBuffer, VkImage dstImage,
+    VkImageLayout dstImageLayout, uint32_t regionCount, const VkBufferImageCopy* pRegions);
+VKAPI_ATTR void VKAPI_CALL hook_vkCmdBeginDebugUtilsLabelEXT(
+    VkCommandBuffer commandBuffer, const VkDebugUtilsLabelEXT* pLabelInfo);
+VKAPI_ATTR void VKAPI_CALL hook_vkCmdEndDebugUtilsLabelEXT(VkCommandBuffer commandBuffer);
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkSetDebugUtilsObjectNameEXT(
+    VkDevice device, const VkDebugUtilsObjectNameInfoEXT* pNameInfo);
+
+// Fence & Semaphore Hooks
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateFence(
+    VkDevice device, const VkFenceCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkFence* pFence);
+VKAPI_ATTR void VKAPI_CALL hook_vkDestroyFence(
+    VkDevice device, VkFence fence, const VkAllocationCallbacks* pAllocator);
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkResetFences(
+    VkDevice device, uint32_t fenceCount, const VkFence* pFences);
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkWaitForFences(
+    VkDevice device, uint32_t fenceCount, const VkFence* pFences, VkBool32 waitAll, uint64_t timeout);
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkGetFenceStatus(VkDevice device, VkFence fence);
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateSemaphore(
+    VkDevice device, const VkSemaphoreCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkSemaphore* pSemaphore);
+VKAPI_ATTR void VKAPI_CALL hook_vkDestroySemaphore(
+    VkDevice device, VkSemaphore semaphore, const VkAllocationCallbacks* pAllocator);
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateQueryPool(
+    VkDevice device, const VkQueryPoolCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkQueryPool* pQueryPool);
+VKAPI_ATTR void VKAPI_CALL hook_vkDestroyQueryPool(
+    VkDevice device, VkQueryPool queryPool, const VkAllocationCallbacks* pAllocator);
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateEvent(
+    VkDevice device, const VkEventCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkEvent* pEvent);
+VKAPI_ATTR void VKAPI_CALL hook_vkDestroyEvent(
+    VkDevice device, VkEvent event, const VkAllocationCallbacks* pAllocator);
+
+// Swapchain Hooks
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateSwapchainKHR(
+    VkDevice device, const VkSwapchainCreateInfoKHR* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkSwapchainKHR* pSwapchain);
+VKAPI_ATTR void VKAPI_CALL hook_vkDestroySwapchainKHR(
+    VkDevice device, VkSwapchainKHR swapchain, const VkAllocationCallbacks* pAllocator);
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkGetSwapchainImagesKHR(
+    VkDevice device, VkSwapchainKHR swapchain, uint32_t* pSwapchainImageCount, VkImage* pSwapchainImages);
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkAcquireNextImageKHR(
+    VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout, VkSemaphore semaphore,
+    VkFence fence, uint32_t* pImageIndex);
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(
+    VkQueue queue, const VkPresentInfoKHR* pPresentInfo);
+
+} // namespace sqr

@@ -1,0 +1,22 @@
+# Build artifacts & dependencies
+vk_layer/build/
+decky_plugin/node_modules/
+decky_plugin/dist/
+*.so
+*.o
+*.a
+
+# Python caches & virtualenvs
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# Temporary runtime/snapshot/debug files
+*.sock
+*.tar.zst
+*.tar.lz4
+/tmp/
+.DS_Store

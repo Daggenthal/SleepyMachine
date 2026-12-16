@@ -1,0 +1,2070 @@
+#include "vram_eviction.hpp"
+#include "layer_log.hpp"
+
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <dlfcn.h>
+#include <limits>
+#include <new>
+#include <sys/mman.h>
+#include <unistd.h>
+
+namespace sqr {
+
+namespace {
+
+constexpr VkDeviceSize kMaxStagingChunkBytes = 32ull * 1024ull * 1024ull; // 32 MiB chunk window
+
+// RAII guard that sets STEAM_QUICK_RESUME_DISABLE=1 while THAW calls into libvulkan.so.1
+// so the newly created RADV VkInstance bypasses VK_LAYER_STEAM_QUICK_RESUME completely.
+class ScopedDisableLayerEnv {
+public:
+    ScopedDisableLayerEnv() {
+        const char* prev = std::getenv("STEAM_QUICK_RESUME_DISABLE");
+        if (prev) {
+            had_prev_ = true;
+            prev_val_ = prev;
+        }
+        setenv("STEAM_QUICK_RESUME_DISABLE", "1", 1);
+    }
+
+    ~ScopedDisableLayerEnv() {
+        if (had_prev_) {
+            setenv("STEAM_QUICK_RESUME_DISABLE", prev_val_.c_str(), 1);
+        } else {
+            unsetenv("STEAM_QUICK_RESUME_DISABLE");
+        }
+    }
+
+private:
+    bool had_prev_ = false;
+    std::string prev_val_;
+};
+
+bool find_memory_type(
+    const VkPhysicalDeviceMemoryProperties& props,
+    uint32_t type_filter,
+    VkMemoryPropertyFlags required_flags,
+    VkMemoryPropertyFlags preferred_flags,
+    uint32_t& out_index,
+    VkMemoryPropertyFlags& out_flags) {
+    uint32_t fallback_idx = UINT32_MAX;
+    VkMemoryPropertyFlags fallback_flags = 0;
+
+    for (uint32_t i = 0; i < props.memoryTypeCount; ++i) {
+        if ((type_filter & (1u << i)) == 0) {
+            continue;
+        }
+        VkMemoryPropertyFlags flags = props.memoryTypes[i].propertyFlags;
+        if ((flags & required_flags) != required_flags) {
+            continue;
+        }
+        if ((flags & preferred_flags) == preferred_flags) {
+            out_index = i;
+            out_flags = flags;
+            return true;
+        }
+        if (fallback_idx == UINT32_MAX) {
+            fallback_idx = i;
+            fallback_flags = flags;
+        }
+    }
+
+    if (fallback_idx != UINT32_MAX) {
+        out_index = fallback_idx;
+        out_flags = fallback_flags;
+        return true;
+    }
+    return false;
+}
+
+bool pick_transfer_queue(DeviceData& dev, VkQueue& out_queue, uint32_t& out_family) {
+    if (!dev.queues.empty()) {
+        out_queue = dev.queues[0]->real;
+        out_family = dev.queues[0]->family_index;
+        return out_queue != VK_NULL_HANDLE;
+    }
+
+    if (!dev.create_snapshot.queue_family_indices.empty() && dev.dispatch.GetDeviceQueue) {
+        uint32_t family = dev.create_snapshot.queue_family_indices[0];
+        VkQueue q = VK_NULL_HANDLE;
+        dev.dispatch.GetDeviceQueue(dev.real_device, family, 0, &q);
+        if (q != VK_NULL_HANDLE) {
+            out_queue = q;
+            out_family = family;
+            return true;
+        }
+    }
+
+    return false;
+}
+
+} // namespace
+
+VramEvictionController& VramEvictionController::instance() {
+    static VramEvictionController ctrl;
+    return ctrl;
+}
+
+bool VramEvictionController::init_staging_context(
+    DeviceData& dev,
+    VkDeviceSize requested_size,
+    StagingContext& ctx) {
+    if (!dev.dispatch.CreateBuffer || !dev.dispatch.GetBufferMemoryRequirements ||
+        !dev.dispatch.AllocateMemory || !dev.dispatch.BindBufferMemory ||
+        !dev.dispatch.MapMemory || !dev.dispatch.CreateCommandPool ||
+        !dev.dispatch.AllocateCommandBuffers || !dev.dispatch.BeginCommandBuffer ||
+        !dev.dispatch.EndCommandBuffer || !dev.dispatch.CmdCopyBuffer ||
+        !dev.dispatch.CreateFence || !dev.dispatch.WaitForFences ||
+        !dev.dispatch.QueueSubmit) {
+        SQR_LOG_ERROR("Missing Vulkan transfer dispatch pointers for staging context");
+        return false;
+    }
+
+    if (!pick_transfer_queue(dev, ctx.queue, ctx.queue_family_index)) {
+        SQR_LOG_ERROR("No VkQueue available on device %p for VRAM staging",
+                      static_cast<void*>(dev.real_device));
+        return false;
+    }
+
+    ctx.staging_size = std::min(std::max<VkDeviceSize>(requested_size, 4096), kMaxStagingChunkBytes);
+
+    VkBufferCreateInfo buf_ci{};
+    buf_ci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    buf_ci.size = ctx.staging_size;
+    buf_ci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    buf_ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+    VkResult res = dev.dispatch.CreateBuffer(dev.real_device, &buf_ci, nullptr, &ctx.staging_buf);
+    if (res != VK_SUCCESS) {
+        SQR_LOG_ERROR("vkCreateBuffer(staging) failed (VkResult=%d)", static_cast<int>(res));
+        return false;
+    }
+
+    VkMemoryRequirements mem_reqs{};
+    dev.dispatch.GetBufferMemoryRequirements(dev.real_device, ctx.staging_buf, &mem_reqs);
+
+    uint32_t mem_type_idx = 0;
+    VkMemoryPropertyFlags mem_flags = 0;
+    if (!find_memory_type(
+            dev.memory_properties,
+            mem_reqs.memoryTypeBits,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            mem_type_idx,
+            mem_flags)) {
+        SQR_LOG_ERROR("No HOST_VISIBLE memory type available for VRAM staging buffer");
+        destroy_staging_context(dev, ctx);
+        return false;
+    }
+
+    ctx.is_host_coherent = (mem_flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+
+    VkMemoryAllocateInfo alloc_ci{};
+    alloc_ci.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    alloc_ci.allocationSize = mem_reqs.size;
+    alloc_ci.memoryTypeIndex = mem_type_idx;
+
+    res = dev.dispatch.AllocateMemory(dev.real_device, &alloc_ci, nullptr, &ctx.staging_mem);
+    if (res != VK_SUCCESS) {
+        SQR_LOG_ERROR("vkAllocateMemory(staging, %llu bytes) failed (VkResult=%d)",
+                      static_cast<unsigned long long>(mem_reqs.size), static_cast<int>(res));
+        destroy_staging_context(dev, ctx);
+        return false;
+    }
+
+    res = dev.dispatch.BindBufferMemory(dev.real_device, ctx.staging_buf, ctx.staging_mem, 0);
+    if (res != VK_SUCCESS) {
+        SQR_LOG_ERROR("vkBindBufferMemory(staging) failed (VkResult=%d)", static_cast<int>(res));
+        destroy_staging_context(dev, ctx);
+        return false;
+    }
+
+    res = dev.dispatch.MapMemory(dev.real_device, ctx.staging_mem, 0, mem_reqs.size, 0, &ctx.mapped_ptr);
+    if (res != VK_SUCCESS || !ctx.mapped_ptr) {
+        SQR_LOG_ERROR("vkMapMemory(staging) failed (VkResult=%d)", static_cast<int>(res));
+        destroy_staging_context(dev, ctx);
+        return false;
+    }
+
+    VkCommandPoolCreateInfo pool_ci{};
+    pool_ci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    pool_ci.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT | VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    pool_ci.queueFamilyIndex = ctx.queue_family_index;
+
+    res = dev.dispatch.CreateCommandPool(dev.real_device, &pool_ci, nullptr, &ctx.cmd_pool);
+    if (res != VK_SUCCESS) {
+        SQR_LOG_ERROR("vkCreateCommandPool(staging) failed (VkResult=%d)", static_cast<int>(res));
+        destroy_staging_context(dev, ctx);
+        return false;
+    }
+
+    VkCommandBufferAllocateInfo cb_ai{};
+    cb_ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cb_ai.commandPool = ctx.cmd_pool;
+    cb_ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cb_ai.commandBufferCount = 1;
+
+    res = dev.dispatch.AllocateCommandBuffers(dev.real_device, &cb_ai, &ctx.cmd_buf);
+    if (res != VK_SUCCESS) {
+        SQR_LOG_ERROR("vkAllocateCommandBuffers(staging) failed (VkResult=%d)", static_cast<int>(res));
+        destroy_staging_context(dev, ctx);
+        return false;
+    }
+
+    VkFenceCreateInfo fence_ci{};
+    fence_ci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    res = dev.dispatch.CreateFence(dev.real_device, &fence_ci, nullptr, &ctx.fence);
+    if (res != VK_SUCCESS) {
+        SQR_LOG_ERROR("vkCreateFence(staging) failed (VkResult=%d)", static_cast<int>(res));
+        destroy_staging_context(dev, ctx);
+        return false;
+    }
+
+    return true;
+}
+
+void VramEvictionController::destroy_staging_context(DeviceData& dev, StagingContext& ctx) {
+    if (ctx.fence != VK_NULL_HANDLE && dev.dispatch.DestroyFence) {
+        dev.dispatch.DestroyFence(dev.real_device, ctx.fence, nullptr);
+        ctx.fence = VK_NULL_HANDLE;
+    }
+    if (ctx.cmd_pool != VK_NULL_HANDLE && dev.dispatch.DestroyCommandPool) {
+        dev.dispatch.DestroyCommandPool(dev.real_device, ctx.cmd_pool, nullptr);
+        ctx.cmd_pool = VK_NULL_HANDLE;
+        ctx.cmd_buf = VK_NULL_HANDLE;
+    }
+    if (ctx.mapped_ptr && ctx.staging_mem != VK_NULL_HANDLE && dev.dispatch.UnmapMemory) {
+        dev.dispatch.UnmapMemory(dev.real_device, ctx.staging_mem);
+        ctx.mapped_ptr = nullptr;
+    }
+    if (ctx.staging_buf != VK_NULL_HANDLE && dev.dispatch.DestroyBuffer) {
+        dev.dispatch.DestroyBuffer(dev.real_device, ctx.staging_buf, nullptr);
+        ctx.staging_buf = VK_NULL_HANDLE;
+    }
+    if (ctx.staging_mem != VK_NULL_HANDLE && dev.dispatch.FreeMemory) {
+        dev.dispatch.FreeMemory(dev.real_device, ctx.staging_mem, nullptr);
+        ctx.staging_mem = VK_NULL_HANDLE;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FREEZE (Milestone 2)
+// ---------------------------------------------------------------------------
+
+sqr_ipc_status_t VramEvictionController::freeze(LayerRuntime& runtime) {
+    if (runtime.lifecycle_state() != SQR_STATE_RUNNING) {
+        SQR_LOG_WARN("FREEZE rejected: current state=%u", static_cast<unsigned>(runtime.lifecycle_state()));
+        return SQR_STATUS_ERR_INVALID_STATE;
+    }
+
+    SQR_LOG_INFO("FREEZE started: acquiring freeze gate to pause GPU submissions...");
+    runtime.set_lifecycle_state(SQR_STATE_FREEZING);
+
+    active_freeze_lock_ = std::unique_lock<std::shared_mutex>(runtime.freeze_gate());
+
+    auto devices = runtime.snapshot_all_devices();
+    SQR_LOG_INFO("FREEZE gate acquired. Active VkDevices: %zu", devices.size());
+
+    for (const auto& dev : devices) {
+        if (dev->dispatch.DeviceWaitIdle) {
+            VkResult idle_res = dev->dispatch.DeviceWaitIdle(dev->real_device);
+            if (idle_res != VK_SUCCESS) {
+                SQR_LOG_ERROR("vkDeviceWaitIdle failed on device %p (VkResult=%d)",
+                              static_cast<void*>(dev->real_device), static_cast<int>(idle_res));
+                runtime.set_lifecycle_state(SQR_STATE_ERROR);
+                return SQR_STATUS_ERR_VULKAN;
+            }
+        }
+
+        // Snapshot fence signaled states and mid-flight swapchain acquire state before teardown.
+        {
+            std::lock_guard<std::mutex> lock(dev->state_mutex);
+            if (dev->dispatch.GetFenceStatus) {
+                for (auto& [_, frec] : dev->fences) {
+                    frec.signaled_at_freeze =
+                        (dev->dispatch.GetFenceStatus(dev->real_device, frec.real_handle) == VK_SUCCESS);
+                }
+            }
+            for (auto& [_, srec] : dev->swapchains) {
+                if (srec.frame_acquired_in_flight) {
+                    srec.trigger_out_of_date_once = true;
+                    auto sem_it = dev->semaphores.find(srec.last_acquire_semaphore);
+                    if (sem_it != dev->semaphores.end()) {
+                        sem_it->second.acquired_pending = true;
+                    }
+                }
+            }
+        }
+
+        sqr_ipc_status_t evict_status = evict_device_memory(*dev);
+        if (evict_status != SQR_STATUS_OK) {
+            SQR_LOG_ERROR("VRAM eviction failed on device %p (status=%u)",
+                          static_cast<void*>(dev->real_device), static_cast<unsigned>(evict_status));
+            runtime.set_lifecycle_state(SQR_STATE_ERROR);
+            return evict_status;
+        }
+
+        teardown_device_for_criu(*dev);
+    }
+
+    auto instances = runtime.snapshot_all_instances();
+    for (const auto& inst : instances) {
+        teardown_instance_for_criu(*inst);
+    }
+
+    uint32_t open_drm = LayerRuntime::count_open_drm_render_fds();
+    uint32_t drm_vmas = LayerRuntime::count_drm_render_vmas();
+    SQR_LOG_INFO("FREEZE complete. Remaining open /dev/dri/renderD* fds: %u, VMAs: %u",
+                 open_drm, drm_vmas);
+
+    runtime.set_lifecycle_state(SQR_STATE_FROZEN);
+    if (open_drm > 0 || drm_vmas > 0) {
+        SQR_LOG_WARN("DRM render resources still present (fds=%u, vmas=%u) after teardown",
+                     open_drm, drm_vmas);
+        return SQR_STATUS_ERR_DRM_STILL_OPEN;
+    }
+
+    return SQR_STATUS_OK;
+}
+
+sqr_ipc_status_t VramEvictionController::evict_device_memory(DeviceData& dev) {
+    std::lock_guard<std::mutex> lock(dev.state_mutex);
+
+    VkDeviceSize max_device_local_size = 0;
+    for (const auto& [_, rec] : dev.allocations) {
+        if (!rec.is_host_visible && rec.size > max_device_local_size) {
+            max_device_local_size = rec.size;
+        }
+    }
+
+    StagingContext staging{};
+    bool has_staging = false;
+    if (max_device_local_size > 0) {
+        has_staging = init_staging_context(dev, max_device_local_size, staging);
+        if (!has_staging) {
+            return SQR_STATUS_ERR_VULKAN;
+        }
+    }
+
+    uint64_t total_evicted = 0;
+    uint32_t host_vis_count = 0;
+    uint32_t dev_local_count = 0;
+    sqr_ipc_status_t final_status = SQR_STATUS_OK;
+
+    for (auto& [_, rec] : dev.allocations) {
+        if (rec.size == 0) {
+            continue;
+        }
+
+        sqr_ipc_status_t status = SQR_STATUS_OK;
+        if (rec.is_host_visible) {
+            status = evict_host_visible_allocation(dev, rec);
+            if (status == SQR_STATUS_OK) ++host_vis_count;
+        } else {
+            status = evict_device_local_allocation(dev, staging, rec);
+            if (status == SQR_STATUS_OK) ++dev_local_count;
+        }
+
+        if (status != SQR_STATUS_OK) {
+            final_status = status;
+            break;
+        }
+        total_evicted += static_cast<uint64_t>(rec.host_backup.size());
+    }
+
+    if (has_staging) {
+        destroy_staging_context(dev, staging);
+    }
+
+    if (final_status == SQR_STATUS_OK) {
+        SQR_LOG_INFO("Evicted %zu allocations (%u host-visible, %u device-local; %llu bytes backed up) for device %p",
+                     dev.allocations.size(),
+                     host_vis_count,
+                     dev_local_count,
+                     static_cast<unsigned long long>(total_evicted),
+                     static_cast<void*>(dev.real_device));
+    }
+    return final_status;
+}
+
+sqr_ipc_status_t VramEvictionController::evict_host_visible_allocation(
+    DeviceData& dev,
+    MemoryAllocationRecord& rec) {
+    try {
+        rec.host_backup.resize(static_cast<size_t>(rec.size));
+    } catch (const std::bad_alloc&) {
+        return SQR_STATUS_ERR_OOM;
+    }
+
+    // If the app has a shadow mapping currently active, shadow_ptr holds the latest CPU writes.
+    if (rec.is_mapped && rec.shadow_ptr) {
+        std::memcpy(rec.host_backup.data(), rec.shadow_ptr, static_cast<size_t>(rec.size));
+        rec.evicted = true;
+        return SQR_STATUS_OK;
+    }
+
+    void* ptr = rec.real_mapped_ptr;
+    bool temp_mapped = false;
+    if (!ptr) {
+        if (!dev.dispatch.MapMemory) {
+            return SQR_STATUS_ERR_VULKAN;
+        }
+        VkResult res = dev.dispatch.MapMemory(dev.real_device, rec.real_handle, 0, rec.size, 0, &ptr);
+        if (res != VK_SUCCESS || !ptr) {
+            SQR_LOG_ERROR("vkMapMemory failed during eviction (handle=%p, VkResult=%d)",
+                          static_cast<void*>(rec.real_handle), static_cast<int>(res));
+            return SQR_STATUS_ERR_VULKAN;
+        }
+        temp_mapped = true;
+    }
+
+    if (!rec.is_host_coherent && dev.dispatch.InvalidateMappedMemoryRanges) {
+        VkMappedMemoryRange range{};
+        range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+        range.memory = rec.real_handle;
+        range.offset = 0;
+        range.size = VK_WHOLE_SIZE;
+        dev.dispatch.InvalidateMappedMemoryRanges(dev.real_device, 1, &range);
+    }
+
+    std::memcpy(rec.host_backup.data(), ptr, static_cast<size_t>(rec.size));
+
+    if (temp_mapped && dev.dispatch.UnmapMemory) {
+        dev.dispatch.UnmapMemory(dev.real_device, rec.real_handle);
+    }
+
+    rec.evicted = true;
+    return SQR_STATUS_OK;
+}
+
+sqr_ipc_status_t VramEvictionController::evict_device_local_allocation(
+    DeviceData& dev,
+    StagingContext& staging,
+    MemoryAllocationRecord& rec) {
+    VkBufferCreateInfo alias_ci{};
+    alias_ci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    alias_ci.size = rec.size;
+    alias_ci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    alias_ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+    VkBuffer alias_buf = VK_NULL_HANDLE;
+    VkResult res = dev.dispatch.CreateBuffer(dev.real_device, &alias_ci, nullptr, &alias_buf);
+    if (res != VK_SUCCESS) {
+        return SQR_STATUS_ERR_VULKAN;
+    }
+
+    VkMemoryRequirements reqs{};
+    dev.dispatch.GetBufferMemoryRequirements(dev.real_device, alias_buf, &reqs);
+
+    if ((reqs.memoryTypeBits & (1u << rec.memory_type_index)) == 0) {
+        dev.dispatch.DestroyBuffer(dev.real_device, alias_buf, nullptr);
+        return SQR_STATUS_OK;
+    }
+
+    VkDeviceSize copy_total = rec.size;
+    if (reqs.size > rec.size) {
+        VkDeviceSize align = (reqs.alignment > 0) ? reqs.alignment : 1;
+        copy_total = (rec.size / align) * align;
+        dev.dispatch.DestroyBuffer(dev.real_device, alias_buf, nullptr);
+        if (copy_total == 0) {
+            return SQR_STATUS_OK;
+        }
+        alias_ci.size = copy_total;
+        res = dev.dispatch.CreateBuffer(dev.real_device, &alias_ci, nullptr, &alias_buf);
+        if (res != VK_SUCCESS) {
+            return SQR_STATUS_ERR_VULKAN;
+        }
+    }
+
+    res = dev.dispatch.BindBufferMemory(dev.real_device, alias_buf, rec.real_handle, 0);
+    if (res != VK_SUCCESS) {
+        dev.dispatch.DestroyBuffer(dev.real_device, alias_buf, nullptr);
+        return SQR_STATUS_ERR_VULKAN;
+    }
+
+    try {
+        rec.host_backup.resize(static_cast<size_t>(copy_total));
+    } catch (const std::bad_alloc&) {
+        dev.dispatch.DestroyBuffer(dev.real_device, alias_buf, nullptr);
+        return SQR_STATUS_ERR_OOM;
+    }
+
+    VkDeviceSize offset = 0;
+    while (offset < copy_total) {
+        VkDeviceSize chunk = std::min(copy_total - offset, staging.staging_size);
+
+        if (dev.dispatch.ResetCommandPool) {
+            dev.dispatch.ResetCommandPool(dev.real_device, staging.cmd_pool, 0);
+        }
+
+        VkCommandBufferBeginInfo begin_info{};
+        begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        res = dev.dispatch.BeginCommandBuffer(staging.cmd_buf, &begin_info);
+        if (res != VK_SUCCESS) {
+            dev.dispatch.DestroyBuffer(dev.real_device, alias_buf, nullptr);
+            return SQR_STATUS_ERR_VULKAN;
+        }
+
+        VkBufferCopy region{};
+        region.srcOffset = offset;
+        region.dstOffset = 0;
+        region.size = chunk;
+        dev.dispatch.CmdCopyBuffer(staging.cmd_buf, alias_buf, staging.staging_buf, 1, &region);
+
+        res = dev.dispatch.EndCommandBuffer(staging.cmd_buf);
+        if (res != VK_SUCCESS) {
+            dev.dispatch.DestroyBuffer(dev.real_device, alias_buf, nullptr);
+            return SQR_STATUS_ERR_VULKAN;
+        }
+
+        if (dev.dispatch.ResetFences) {
+            dev.dispatch.ResetFences(dev.real_device, 1, &staging.fence);
+        }
+
+        VkSubmitInfo submit_info{};
+        submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        submit_info.commandBufferCount = 1;
+        submit_info.pCommandBuffers = &staging.cmd_buf;
+
+        res = dev.dispatch.QueueSubmit(staging.queue, 1, &submit_info, staging.fence);
+        if (res != VK_SUCCESS) {
+            dev.dispatch.DestroyBuffer(dev.real_device, alias_buf, nullptr);
+            return SQR_STATUS_ERR_VULKAN;
+        }
+
+        res = dev.dispatch.WaitForFences(
+            dev.real_device, 1, &staging.fence, VK_TRUE, std::numeric_limits<uint64_t>::max());
+        if (res != VK_SUCCESS) {
+            dev.dispatch.DestroyBuffer(dev.real_device, alias_buf, nullptr);
+            return SQR_STATUS_ERR_VULKAN;
+        }
+
+        if (!staging.is_host_coherent && dev.dispatch.InvalidateMappedMemoryRanges) {
+            VkMappedMemoryRange range{};
+            range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+            range.memory = staging.staging_mem;
+            range.offset = 0;
+            range.size = VK_WHOLE_SIZE;
+            dev.dispatch.InvalidateMappedMemoryRanges(dev.real_device, 1, &range);
+        }
+
+        std::memcpy(rec.host_backup.data() + offset, staging.mapped_ptr, static_cast<size_t>(chunk));
+        offset += chunk;
+    }
+
+    dev.dispatch.DestroyBuffer(dev.real_device, alias_buf, nullptr);
+    rec.evicted = true;
+    return SQR_STATUS_OK;
+}
+
+void VramEvictionController::teardown_device_for_criu(DeviceData& dev) {
+    std::lock_guard<std::mutex> lock(dev.state_mutex);
+
+    // Snapshot the Vulkan Loader's device dispatch table before terminator_DestroyDevice
+    // frees loader_device, and point all wrapped dispatchable handles at our owned copy.
+    if (!dev.has_preserved_loader_dispatch && dev.wrapped_device != nullptr) {
+        void* loader_disp = *reinterpret_cast<void**>(dev.wrapped_device);
+        if (loader_disp && reinterpret_cast<uintptr_t>(loader_disp) != ICD_LOADER_MAGIC) {
+            std::memcpy(dev.preserved_loader_dispatch, loader_disp, sizeof(dev.preserved_loader_dispatch));
+            dev.has_preserved_loader_dispatch = true;
+            void* owned_disp = dev.preserved_loader_dispatch;
+            *reinterpret_cast<void**>(dev.wrapped_device) = owned_disp;
+            for (auto& wq : dev.queues) {
+                *reinterpret_cast<void**>(wq.get()) = owned_disp;
+            }
+            for (auto& wcb : dev.command_buffers) {
+                *reinterpret_cast<void**>(wcb.get()) = owned_disp;
+            }
+        }
+    }
+
+    // Snapshot GPU virtual addresses & descriptor-buffer capture/replay blobs before teardown
+    if (dev.dispatch.GetDeviceProcAddr) {
+        uint32_t pinned_mems = 0, pinned_bufs = 0, pinned_imgs = 0, pinned_ivs = 0, pinned_samps = 0;
+        if (dev.bda_capture_replay_enabled) {
+            auto get_mem_addr = reinterpret_cast<PFN_vkGetDeviceMemoryOpaqueCaptureAddress>(
+                dev.dispatch.GetDeviceProcAddr(dev.real_device, "vkGetDeviceMemoryOpaqueCaptureAddress"));
+            if (!get_mem_addr) {
+                get_mem_addr = reinterpret_cast<PFN_vkGetDeviceMemoryOpaqueCaptureAddress>(
+                    dev.dispatch.GetDeviceProcAddr(dev.real_device, "vkGetDeviceMemoryOpaqueCaptureAddressKHR"));
+            }
+            if (get_mem_addr) {
+                for (auto& [_, rec] : dev.allocations) {
+                    if ((rec.allocate_flags & VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT) &&
+                        rec.real_handle != VK_NULL_HANDLE) {
+                        VkDeviceMemoryOpaqueCaptureAddressInfo info{};
+                        info.sType = VK_STRUCTURE_TYPE_DEVICE_MEMORY_OPAQUE_CAPTURE_ADDRESS_INFO;
+                        info.memory = rec.real_handle;
+                        rec.opaque_capture_address = get_mem_addr(dev.real_device, &info);
+                        if (rec.opaque_capture_address != 0) {
+                            ++pinned_mems;
+                        }
+                    }
+                }
+            }
+            auto get_buf_addr = reinterpret_cast<PFN_vkGetBufferOpaqueCaptureAddress>(
+                dev.dispatch.GetDeviceProcAddr(dev.real_device, "vkGetBufferOpaqueCaptureAddress"));
+            if (!get_buf_addr) {
+                get_buf_addr = reinterpret_cast<PFN_vkGetBufferOpaqueCaptureAddress>(
+                    dev.dispatch.GetDeviceProcAddr(dev.real_device, "vkGetBufferOpaqueCaptureAddressKHR"));
+            }
+            if (get_buf_addr) {
+                for (auto& [_, brec] : dev.buffers) {
+                    if ((brec.create_info.flags & VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT) &&
+                        brec.bound && brec.real_handle != VK_NULL_HANDLE) {
+                        VkBufferDeviceAddressInfo info{};
+                        info.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+                        info.buffer = brec.real_handle;
+                        brec.opaque_capture_address = get_buf_addr(dev.real_device, &info);
+                        if (brec.opaque_capture_address != 0) ++pinned_bufs;
+                    }
+                }
+            }
+        }
+        if (dev.desc_buf_capture_replay_enabled) {
+            auto get_buf_dd = reinterpret_cast<PFN_vkGetBufferOpaqueCaptureDescriptorDataEXT>(
+                dev.dispatch.GetDeviceProcAddr(dev.real_device, "vkGetBufferOpaqueCaptureDescriptorDataEXT"));
+            auto get_img_dd = reinterpret_cast<PFN_vkGetImageOpaqueCaptureDescriptorDataEXT>(
+                dev.dispatch.GetDeviceProcAddr(dev.real_device, "vkGetImageOpaqueCaptureDescriptorDataEXT"));
+            auto get_iv_dd = reinterpret_cast<PFN_vkGetImageViewOpaqueCaptureDescriptorDataEXT>(
+                dev.dispatch.GetDeviceProcAddr(dev.real_device, "vkGetImageViewOpaqueCaptureDescriptorDataEXT"));
+            auto get_samp_dd = reinterpret_cast<PFN_vkGetSamplerOpaqueCaptureDescriptorDataEXT>(
+                dev.dispatch.GetDeviceProcAddr(dev.real_device, "vkGetSamplerOpaqueCaptureDescriptorDataEXT"));
+            if (get_buf_dd && dev.buf_capture_data_size > 0) {
+                for (auto& [_, brec] : dev.buffers) {
+                    if ((brec.create_info.flags & VK_BUFFER_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT) &&
+                        brec.bound && brec.real_handle != VK_NULL_HANDLE) {
+                        brec.capture_descriptor_data.resize(dev.buf_capture_data_size);
+                        VkBufferCaptureDescriptorDataInfoEXT info{};
+                        info.sType = VK_STRUCTURE_TYPE_BUFFER_CAPTURE_DESCRIPTOR_DATA_INFO_EXT;
+                        info.buffer = brec.real_handle;
+                        if (get_buf_dd(dev.real_device, &info, brec.capture_descriptor_data.data()) != VK_SUCCESS) {
+                            brec.capture_descriptor_data.clear();
+                        }
+                    }
+                }
+            }
+            if (get_img_dd && dev.img_capture_data_size > 0) {
+                for (auto& [_, irec] : dev.images) {
+                    if (!irec.is_swapchain_image && irec.bound &&
+                        (irec.create_info.flags & VK_IMAGE_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT) &&
+                        irec.real_handle != VK_NULL_HANDLE) {
+                        irec.capture_descriptor_data.resize(dev.img_capture_data_size);
+                        VkImageCaptureDescriptorDataInfoEXT info{};
+                        info.sType = VK_STRUCTURE_TYPE_IMAGE_CAPTURE_DESCRIPTOR_DATA_INFO_EXT;
+                        info.image = irec.real_handle;
+                        if (get_img_dd(dev.real_device, &info, irec.capture_descriptor_data.data()) == VK_SUCCESS) {
+                            ++pinned_imgs;
+                        } else {
+                            irec.capture_descriptor_data.clear();
+                        }
+                    }
+                }
+            }
+            if (get_iv_dd && dev.img_view_capture_data_size > 0) {
+                for (auto& [_, ivrec] : dev.image_views) {
+                    if ((ivrec.create_info.flags & VK_IMAGE_VIEW_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT) &&
+                        ivrec.real_handle != VK_NULL_HANDLE) {
+                        ivrec.capture_descriptor_data.resize(dev.img_view_capture_data_size);
+                        VkImageViewCaptureDescriptorDataInfoEXT info{};
+                        info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CAPTURE_DESCRIPTOR_DATA_INFO_EXT;
+                        info.imageView = ivrec.real_handle;
+                        if (get_iv_dd(dev.real_device, &info, ivrec.capture_descriptor_data.data()) == VK_SUCCESS) {
+                            ++pinned_ivs;
+                        } else {
+                            ivrec.capture_descriptor_data.clear();
+                        }
+                    }
+                }
+            }
+            if (get_samp_dd && dev.sampler_capture_data_size > 0) {
+                for (auto& [_, srec] : dev.samplers) {
+                    if ((srec.create_info.flags & VK_SAMPLER_CREATE_DESCRIPTOR_BUFFER_CAPTURE_REPLAY_BIT_EXT) &&
+                        srec.real_handle != VK_NULL_HANDLE) {
+                        srec.capture_descriptor_data.resize(dev.sampler_capture_data_size);
+                        VkSamplerCaptureDescriptorDataInfoEXT info{};
+                        info.sType = VK_STRUCTURE_TYPE_SAMPLER_CAPTURE_DESCRIPTOR_DATA_INFO_EXT;
+                        info.sampler = srec.real_handle;
+                        if (get_samp_dd(dev.real_device, &info, srec.capture_descriptor_data.data()) == VK_SUCCESS) {
+                            ++pinned_samps;
+                        } else {
+                            srec.capture_descriptor_data.clear();
+                        }
+                    }
+                }
+            }
+        }
+        if (pinned_mems || pinned_bufs || pinned_imgs || pinned_ivs || pinned_samps) {
+            SQR_LOG_INFO("FREEZE: pinned GPU VA/descriptor capture state (mems=%u, bufs=%u, imgs=%u, views=%u, samps=%u)",
+                         pinned_mems, pinned_bufs, pinned_imgs, pinned_ivs, pinned_samps);
+        }
+        uint32_t cbs_recording = 0, cbs_recorded = 0;
+        for (const auto& wcb : dev.command_buffers) {
+            if (wcb->is_recording) ++cbs_recording;
+            if (wcb->has_recorded_stream) ++cbs_recorded;
+        }
+        SQR_LOG_INFO("FREEZE: cmdbufs total=%zu recording=%u recorded=%u | dsets=%zu dpools=%zu",
+                     dev.command_buffers.size(), cbs_recording, cbs_recorded,
+                     dev.descriptor_sets.size(), dev.descriptor_pools.size());
+    }
+
+    // Snapshot timeline semaphore counter values before destroying them
+    PFN_vkGetSemaphoreCounterValue get_sem_val = nullptr;
+    if (dev.dispatch.GetDeviceProcAddr) {
+        get_sem_val = reinterpret_cast<PFN_vkGetSemaphoreCounterValue>(
+            dev.dispatch.GetDeviceProcAddr(dev.real_device, "vkGetSemaphoreCounterValue"));
+        if (!get_sem_val) {
+            get_sem_val = reinterpret_cast<PFN_vkGetSemaphoreCounterValue>(
+                dev.dispatch.GetDeviceProcAddr(dev.real_device, "vkGetSemaphoreCounterValueKHR"));
+        }
+    }
+    uint32_t timeline_sems_saved = 0;
+    for (auto& [_, srec] : dev.semaphores) {
+        if (srec.semaphore_type == VK_SEMAPHORE_TYPE_TIMELINE && get_sem_val && srec.real_handle != VK_NULL_HANDLE) {
+            uint64_t val = srec.timeline_value;
+            if (get_sem_val(dev.real_device, srec.real_handle, &val) == VK_SUCCESS) {
+                srec.timeline_value = val;
+                ++timeline_sems_saved;
+            }
+        }
+    }
+    if (timeline_sems_saved > 0) {
+        SQR_LOG_INFO("FREEZE: snapshotted %u timeline semaphore counters", timeline_sems_saved);
+    }
+
+    if (dev.dispatch.DestroySwapchainKHR) {
+        for (const auto& [_, rec] : dev.swapchains) {
+            dev.dispatch.DestroySwapchainKHR(dev.real_device, rec.real_handle, nullptr);
+        }
+    }
+
+    if (dev.dispatch.DestroyFramebuffer) {
+        for (const auto& [_, rec] : dev.framebuffers)
+            dev.dispatch.DestroyFramebuffer(dev.real_device, rec.real_handle, nullptr);
+    }
+    if (dev.dispatch.DestroyPipeline) {
+        for (const auto& [_, rec] : dev.pipelines)
+            dev.dispatch.DestroyPipeline(dev.real_device, rec.real_handle, nullptr);
+    }
+    if (dev.dispatch.DestroyPipelineLayout) {
+        for (const auto& [_, rec] : dev.pipeline_layouts)
+            dev.dispatch.DestroyPipelineLayout(dev.real_device, rec.real_handle, nullptr);
+    }
+    if (dev.dispatch.DestroyPipelineCache) {
+        for (const auto& [_, rec] : dev.pipeline_caches)
+            dev.dispatch.DestroyPipelineCache(dev.real_device, rec.real_handle, nullptr);
+    }
+    if (dev.dispatch.DestroyRenderPass) {
+        for (const auto& [_, rec] : dev.render_passes)
+            dev.dispatch.DestroyRenderPass(dev.real_device, rec.real_handle, nullptr);
+    }
+    if (dev.dispatch.DestroyShaderModule) {
+        for (const auto& [_, rec] : dev.shader_modules)
+            dev.dispatch.DestroyShaderModule(dev.real_device, rec.real_handle, nullptr);
+    }
+    if (dev.dispatch.DestroyDescriptorPool) {
+        for (const auto& [_, rec] : dev.descriptor_pools)
+            dev.dispatch.DestroyDescriptorPool(dev.real_device, rec.real_handle, nullptr);
+    }
+    if (dev.dispatch.DestroyDescriptorSetLayout) {
+        for (const auto& [_, rec] : dev.descriptor_set_layouts)
+            dev.dispatch.DestroyDescriptorSetLayout(dev.real_device, rec.real_handle, nullptr);
+    }
+    if (dev.dispatch.DestroyCommandPool) {
+        for (const auto& [_, rec] : dev.command_pools)
+            dev.dispatch.DestroyCommandPool(dev.real_device, rec.real_handle, nullptr);
+    }
+    if (dev.dispatch.DestroyImageView) {
+        for (const auto& [_, rec] : dev.image_views)
+            dev.dispatch.DestroyImageView(dev.real_device, rec.real_handle, nullptr);
+    }
+    if (dev.dispatch.DestroyImage) {
+        for (const auto& [_, rec] : dev.images) {
+            if (!rec.is_swapchain_image) {
+                dev.dispatch.DestroyImage(dev.real_device, rec.real_handle, nullptr);
+            }
+        }
+    }
+    if (dev.dispatch.DestroyBufferView) {
+        for (const auto& [_, rec] : dev.buffer_views)
+            dev.dispatch.DestroyBufferView(dev.real_device, rec.real_handle, nullptr);
+    }
+    if (dev.dispatch.DestroyBuffer) {
+        for (const auto& [_, rec] : dev.buffers)
+            dev.dispatch.DestroyBuffer(dev.real_device, rec.real_handle, nullptr);
+    }
+    if (dev.dispatch.DestroySampler) {
+        for (const auto& [_, rec] : dev.samplers)
+            dev.dispatch.DestroySampler(dev.real_device, rec.real_handle, nullptr);
+    }
+    if (dev.dispatch.DestroyQueryPool) {
+        for (const auto& [_, rec] : dev.query_pools)
+            dev.dispatch.DestroyQueryPool(dev.real_device, rec.real_handle, nullptr);
+    }
+    if (dev.dispatch.DestroyEvent) {
+        for (const auto& [_, rec] : dev.events)
+            dev.dispatch.DestroyEvent(dev.real_device, rec.real_handle, nullptr);
+    }
+    if (dev.dispatch.DestroyFence) {
+        for (const auto& [_, rec] : dev.fences)
+            dev.dispatch.DestroyFence(dev.real_device, rec.real_handle, nullptr);
+    }
+    if (dev.dispatch.DestroySemaphore) {
+        for (const auto& [_, rec] : dev.semaphores)
+            dev.dispatch.DestroySemaphore(dev.real_device, rec.real_handle, nullptr);
+    }
+
+    struct PendingPin {
+        MemoryAllocationRecord* rec;
+        void* app_va;
+        size_t mmap_len;
+    };
+    std::vector<PendingPin> pins;
+    const size_t page_sz = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+
+    if (dev.dispatch.FreeMemory) {
+        for (auto& [_, rec] : dev.allocations) {
+            if (rec.is_mapped && !rec.shadow_ptr && rec.real_mapped_ptr && rec.size > 0) {
+                uintptr_t addr = reinterpret_cast<uintptr_t>(rec.real_mapped_ptr);
+                if ((addr % page_sz) == 0) {
+                    size_t aligned = ((static_cast<size_t>(rec.size) + page_sz - 1) / page_sz) * page_sz;
+                    pins.push_back({&rec, rec.real_mapped_ptr, aligned});
+                }
+            }
+            if (rec.real_mapped_ptr && dev.dispatch.UnmapMemory) {
+                dev.dispatch.UnmapMemory(dev.real_device, rec.real_handle);
+                rec.real_mapped_ptr = nullptr;
+            }
+            dev.dispatch.FreeMemory(dev.real_device, rec.real_handle, nullptr);
+        }
+    }
+
+    if (dev.dispatch.DestroyDevice && !dev.torn_down_for_freeze) {
+        dev.dispatch.DestroyDevice(dev.real_device, nullptr);
+        dev.torn_down_for_freeze = true;
+    }
+
+    // Re-claim exact virtual addresses of persistently mapped buffers as anonymous host RAM
+    // so cached application pointers remain valid during CRIU checkpoint and across THAW.
+    uint32_t pinned_va_count = 0;
+    for (const auto& p : pins) {
+        void* mapped = mmap(
+            p.app_va,
+            p.mmap_len,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+            -1,
+            0);
+        if (mapped == p.app_va) {
+            if (!p.rec->host_backup.empty()) {
+                std::memcpy(mapped, p.rec->host_backup.data(), std::min(p.rec->host_backup.size(), p.mmap_len));
+            }
+            p.rec->shadow_ptr = mapped;
+            p.rec->shadow_is_mmap = true;
+            p.rec->shadow_mmap_len = p.mmap_len;
+            ++pinned_va_count;
+        } else {
+            SQR_LOG_WARN("FREEZE: failed to MAP_FIXED host shadow at %p (len=%zu)", p.app_va, p.mmap_len);
+        }
+    }
+    if (pinned_va_count > 0) {
+        SQR_LOG_INFO("FREEZE: converted %u persistent GPU mappings to host RAM at identical VAs", pinned_va_count);
+    }
+
+    SQR_LOG_INFO("Torn down VkDevice %p for CRIU checkpoint", static_cast<void*>(dev.real_device));
+}
+
+void VramEvictionController::teardown_instance_for_criu(InstanceData& inst) {
+    std::lock_guard<std::mutex> lock(inst.state_mutex);
+
+    if (inst.dispatch.DestroySurfaceKHR) {
+        for (const auto& [_, rec] : inst.surfaces) {
+            inst.dispatch.DestroySurfaceKHR(inst.real_instance, rec.real_handle, nullptr);
+        }
+    }
+
+    if (inst.dispatch.DestroyInstance && !inst.torn_down_for_freeze) {
+        inst.dispatch.DestroyInstance(inst.real_instance, nullptr);
+        inst.torn_down_for_freeze = true;
+    }
+
+    // Flush all pending Wayland teardown requests to the compositor and drain all
+    // incoming replies (including wl_display.delete_id) out of the kernel socket
+    // buffers into libwayland-client user-space memory before CRIU dump.
+    void* wl_lib = dlopen("libwayland-client.so.0", RTLD_LAZY | RTLD_NOLOAD);
+    if (wl_lib) {
+        using PfnCreateQueue = void* (*)(void*);
+        using PfnRoundtripQueue = int (*)(void*, void*);
+        using PfnDestroyQueue = void (*)(void*);
+        auto wl_create_q = reinterpret_cast<PfnCreateQueue>(dlsym(wl_lib, "wl_display_create_queue"));
+        auto wl_rt_q = reinterpret_cast<PfnRoundtripQueue>(dlsym(wl_lib, "wl_display_roundtrip_queue"));
+        auto wl_destroy_q = reinterpret_cast<PfnDestroyQueue>(dlsym(wl_lib, "wl_event_queue_destroy"));
+        if (wl_create_q && wl_rt_q && wl_destroy_q) {
+            std::vector<void*> synced_displays;
+            for (const auto& [_, rec] : inst.surfaces) {
+                if (rec.platform == SurfacePlatform::Wayland && rec.wayland_display) {
+                    if (std::find(synced_displays.begin(), synced_displays.end(), rec.wayland_display) ==
+                        synced_displays.end()) {
+                        synced_displays.push_back(rec.wayland_display);
+                        void* q = wl_create_q(rec.wayland_display);
+                        if (q) {
+                            int rc = wl_rt_q(rec.wayland_display, q);
+                            wl_destroy_q(q);
+                            SQR_LOG_INFO("Drained Wayland display %p via roundtrip_queue (rc=%d)",
+                                         rec.wayland_display, rc);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    SQR_LOG_INFO("Torn down VkInstance %p for CRIU checkpoint", static_cast<void*>(inst.real_instance));
+}
+
+// ---------------------------------------------------------------------------
+// THAW (Milestone 3)
+// ---------------------------------------------------------------------------
+
+sqr_ipc_status_t VramEvictionController::thaw(LayerRuntime& runtime) {
+    if (runtime.lifecycle_state() != SQR_STATE_FROZEN) {
+        SQR_LOG_WARN("THAW rejected: current state=%u", static_cast<unsigned>(runtime.lifecycle_state()));
+        return SQR_STATUS_ERR_INVALID_STATE;
+    }
+
+    runtime.set_lifecycle_state(SQR_STATE_THAWING);
+    SQR_LOG_INFO("THAW started: reconstructing Vulkan stack and uploading evicted VRAM...");
+
+    void* vk_lib = dlopen("libvulkan.so.1", RTLD_LAZY | RTLD_NOLOAD);
+    if (!vk_lib) {
+        vk_lib = dlopen("libvulkan.so.1", RTLD_LAZY);
+    }
+    if (!vk_lib) {
+        SQR_LOG_ERROR("THAW failed: unable to open libvulkan.so.1: %s", dlerror());
+        runtime.set_lifecycle_state(SQR_STATE_ERROR);
+        return SQR_STATUS_ERR_VULKAN;
+    }
+
+    auto loader_create_instance =
+        reinterpret_cast<PFN_vkCreateInstance>(dlsym(vk_lib, "vkCreateInstance"));
+    auto loader_gipa =
+        reinterpret_cast<PFN_vkGetInstanceProcAddr>(dlsym(vk_lib, "vkGetInstanceProcAddr"));
+    auto loader_gdpa =
+        reinterpret_cast<PFN_vkGetDeviceProcAddr>(dlsym(vk_lib, "vkGetDeviceProcAddr"));
+    if (!loader_create_instance || !loader_gipa || !loader_gdpa) {
+        SQR_LOG_ERROR("THAW failed: missing Vulkan loader entry points");
+        runtime.set_lifecycle_state(SQR_STATE_ERROR);
+        return SQR_STATUS_ERR_VULKAN;
+    }
+
+    {
+        // Prevent the fresh VkInstance created inside THAW from loading VK_LAYER_STEAM_QUICK_RESUME again
+        ScopedDisableLayerEnv disable_layer_guard;
+
+        auto instances = runtime.snapshot_all_instances();
+        for (const auto& inst : instances) {
+            sqr_ipc_status_t st = restore_instance(*inst, loader_create_instance, loader_gipa);
+            if (st != SQR_STATUS_OK) {
+                runtime.set_lifecycle_state(SQR_STATE_ERROR);
+                return st;
+            }
+        }
+
+        auto devices = runtime.snapshot_all_devices();
+        for (const auto& dev : devices) {
+            sqr_ipc_status_t st = restore_device(*dev, loader_gdpa);
+            if (st != SQR_STATUS_OK) {
+                runtime.set_lifecycle_state(SQR_STATE_ERROR);
+                return st;
+            }
+        }
+    }
+
+    runtime.set_lifecycle_state(SQR_STATE_RUNNING);
+    if (active_freeze_lock_.owns_lock()) {
+        active_freeze_lock_.unlock();
+    }
+
+    SQR_LOG_INFO("THAW complete! Resumed rendering (open DRM render fds: %u)",
+                 LayerRuntime::count_open_drm_render_fds());
+    return SQR_STATUS_OK;
+}
+
+sqr_ipc_status_t VramEvictionController::restore_instance(
+    InstanceData& inst,
+    PFN_vkCreateInstance loader_create_instance,
+    PFN_vkGetInstanceProcAddr loader_gipa) {
+    std::lock_guard<std::mutex> lock(inst.state_mutex);
+
+    VkApplicationInfo app_info{};
+    app_info.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    app_info.pApplicationName = inst.create_snapshot.app_name.empty()
+                                    ? nullptr
+                                    : inst.create_snapshot.app_name.c_str();
+    app_info.applicationVersion = inst.create_snapshot.app_version;
+    app_info.pEngineName = inst.create_snapshot.engine_name.empty()
+                               ? nullptr
+                               : inst.create_snapshot.engine_name.c_str();
+    app_info.engineVersion = inst.create_snapshot.engine_version;
+    app_info.apiVersion = inst.create_snapshot.api_version;
+
+    std::vector<const char*> exts;
+    exts.reserve(inst.create_snapshot.enabled_extensions.size());
+    for (const auto& e : inst.create_snapshot.enabled_extensions) {
+        exts.push_back(e.c_str());
+    }
+
+    std::vector<const char*> layers;
+    for (const auto& l : inst.create_snapshot.enabled_layers) {
+        if (l != "VK_LAYER_STEAM_QUICK_RESUME") {
+            layers.push_back(l.c_str());
+        }
+    }
+
+    VkInstanceCreateInfo ci{};
+    ci.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    ci.pApplicationInfo = &app_info;
+    ci.enabledExtensionCount = static_cast<uint32_t>(exts.size());
+    ci.ppEnabledExtensionNames = exts.empty() ? nullptr : exts.data();
+    ci.enabledLayerCount = static_cast<uint32_t>(layers.size());
+    ci.ppEnabledLayerNames = layers.empty() ? nullptr : layers.data();
+
+    VkInstance new_inst = VK_NULL_HANDLE;
+    VkResult res = loader_create_instance(&ci, nullptr, &new_inst);
+    if (res != VK_SUCCESS || new_inst == VK_NULL_HANDLE) {
+        SQR_LOG_ERROR("THAW: vkCreateInstance failed (VkResult=%d)", static_cast<int>(res));
+        return SQR_STATUS_ERR_VULKAN;
+    }
+
+    inst.real_instance = new_inst;
+    inst.torn_down_for_freeze = false;
+    inst.recreated_via_loader = true;
+    {
+        std::lock_guard<std::mutex> flock(inst.fn_cache_mutex);
+        inst.ext_fn_cache.clear();
+    }
+    LayerRuntime::populate_instance_dispatch(inst.dispatch, loader_gipa, new_inst);
+
+    // Re-enumerate physical devices and update wrapped pointers in-place
+    uint32_t phys_count = 0;
+    inst.dispatch.EnumeratePhysicalDevices(new_inst, &phys_count, nullptr);
+    std::vector<VkPhysicalDevice> real_phys(phys_count);
+    if (phys_count > 0) {
+        inst.dispatch.EnumeratePhysicalDevices(new_inst, &phys_count, real_phys.data());
+    }
+    for (auto& [_, prec] : inst.physical_devices) {
+        if (prec.device_index < real_phys.size()) {
+            prec.real_handle = real_phys[prec.device_index];
+        } else if (!real_phys.empty()) {
+            prec.real_handle = real_phys[0];
+        }
+    }
+
+    // Recreate WSI surfaces
+    for (auto& [_, srec] : inst.surfaces) {
+        VkSurfaceKHR new_surf = VK_NULL_HANDLE;
+        if (srec.platform == SurfacePlatform::Wayland && inst.dispatch.CreateWaylandSurfaceKHR) {
+            VkWaylandSurfaceCreateInfoKHR wci{};
+            wci.sType = VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR;
+            wci.display = static_cast<struct wl_display*>(srec.wayland_display);
+            wci.surface = static_cast<struct wl_surface*>(srec.wayland_surface);
+            res = inst.dispatch.CreateWaylandSurfaceKHR(new_inst, &wci, nullptr, &new_surf);
+        } else if (srec.platform == SurfacePlatform::Xcb && inst.dispatch.CreateXcbSurfaceKHR) {
+            VkXcbSurfaceCreateInfoKHR xci{};
+            xci.sType = VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR;
+            xci.connection = static_cast<xcb_connection_t*>(srec.xcb_connection);
+            xci.window = static_cast<xcb_window_t>(srec.xcb_window);
+            res = inst.dispatch.CreateXcbSurfaceKHR(new_inst, &xci, nullptr, &new_surf);
+        } else if (srec.platform == SurfacePlatform::Xlib && inst.dispatch.CreateXlibSurfaceKHR) {
+            VkXlibSurfaceCreateInfoKHR xlci{};
+            xlci.sType = VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR;
+            xlci.dpy = static_cast<Display*>(srec.xlib_dpy);
+            xlci.window = static_cast<Window>(srec.xlib_window);
+            res = inst.dispatch.CreateXlibSurfaceKHR(new_inst, &xlci, nullptr, &new_surf);
+        }
+        if (res != VK_SUCCESS || new_surf == VK_NULL_HANDLE) {
+            SQR_LOG_ERROR("THAW: failed to recreate VkSurfaceKHR (VkResult=%d)", static_cast<int>(res));
+            return SQR_STATUS_ERR_VULKAN;
+        }
+        srec.real_handle = new_surf;
+    }
+
+    SQR_LOG_INFO("THAW: Recreated VkInstance %p (%zu physical devices, %zu surfaces)",
+                 static_cast<void*>(new_inst), inst.physical_devices.size(), inst.surfaces.size());
+    return SQR_STATUS_OK;
+}
+
+sqr_ipc_status_t VramEvictionController::upload_device_local_allocation(
+    DeviceData& dev,
+    StagingContext& staging,
+    MemoryAllocationRecord& rec) {
+    if (rec.host_backup.empty()) {
+        return SQR_STATUS_OK;
+    }
+
+    VkDeviceSize copy_total = rec.host_backup.size();
+    VkBufferCreateInfo alias_ci{};
+    alias_ci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    alias_ci.size = copy_total;
+    alias_ci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    alias_ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+    VkBuffer alias_buf = VK_NULL_HANDLE;
+    VkResult res = dev.dispatch.CreateBuffer(dev.real_device, &alias_ci, nullptr, &alias_buf);
+    if (res != VK_SUCCESS) {
+        return SQR_STATUS_ERR_VULKAN;
+    }
+
+    res = dev.dispatch.BindBufferMemory(dev.real_device, alias_buf, rec.real_handle, 0);
+    if (res != VK_SUCCESS) {
+        dev.dispatch.DestroyBuffer(dev.real_device, alias_buf, nullptr);
+        return SQR_STATUS_ERR_VULKAN;
+    }
+
+    VkDeviceSize offset = 0;
+    while (offset < copy_total) {
+        VkDeviceSize chunk = std::min(copy_total - offset, staging.staging_size);
+        std::memcpy(staging.mapped_ptr, rec.host_backup.data() + offset, static_cast<size_t>(chunk));
+
+        if (!staging.is_host_coherent && dev.dispatch.FlushMappedMemoryRanges) {
+            VkMappedMemoryRange range{};
+            range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+            range.memory = staging.staging_mem;
+            range.offset = 0;
+            range.size = VK_WHOLE_SIZE;
+            dev.dispatch.FlushMappedMemoryRanges(dev.real_device, 1, &range);
+        }
+
+        if (dev.dispatch.ResetCommandPool) {
+            dev.dispatch.ResetCommandPool(dev.real_device, staging.cmd_pool, 0);
+        }
+
+        VkCommandBufferBeginInfo begin_info{};
+        begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        dev.dispatch.BeginCommandBuffer(staging.cmd_buf, &begin_info);
+
+        VkBufferCopy region{};
+        region.srcOffset = 0;
+        region.dstOffset = offset;
+        region.size = chunk;
+        dev.dispatch.CmdCopyBuffer(staging.cmd_buf, staging.staging_buf, alias_buf, 1, &region);
+        dev.dispatch.EndCommandBuffer(staging.cmd_buf);
+
+        if (dev.dispatch.ResetFences) {
+            dev.dispatch.ResetFences(dev.real_device, 1, &staging.fence);
+        }
+
+        VkSubmitInfo submit_info{};
+        submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        submit_info.commandBufferCount = 1;
+        submit_info.pCommandBuffers = &staging.cmd_buf;
+
+        res = dev.dispatch.QueueSubmit(staging.queue, 1, &submit_info, staging.fence);
+        if (res != VK_SUCCESS) {
+            dev.dispatch.DestroyBuffer(dev.real_device, alias_buf, nullptr);
+            return SQR_STATUS_ERR_VULKAN;
+        }
+        dev.dispatch.WaitForFences(
+            dev.real_device, 1, &staging.fence, VK_TRUE, std::numeric_limits<uint64_t>::max());
+        offset += chunk;
+    }
+
+    dev.dispatch.DestroyBuffer(dev.real_device, alias_buf, nullptr);
+    return SQR_STATUS_OK;
+}
+
+void VramEvictionController::transition_restored_images(DeviceData& dev, StagingContext& staging) {
+    if (!dev.dispatch.CmdPipelineBarrier) {
+        return;
+    }
+
+    std::vector<VkImageMemoryBarrier> barriers;
+    for (const auto& [_, irec] : dev.images) {
+        if (irec.is_swapchain_image || irec.real_handle == VK_NULL_HANDLE) {
+            continue;
+        }
+        if (irec.last_known_layout == VK_IMAGE_LAYOUT_UNDEFINED ||
+            irec.last_known_layout == VK_IMAGE_LAYOUT_PREINITIALIZED) {
+            continue;
+        }
+
+        VkImageMemoryBarrier b{};
+        b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        b.newLayout = irec.last_known_layout;
+        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = irec.real_handle;
+        b.subresourceRange.aspectMask =
+            (irec.create_info.usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)
+                ? VK_IMAGE_ASPECT_DEPTH_BIT
+                : VK_IMAGE_ASPECT_COLOR_BIT;
+        b.subresourceRange.baseMipLevel = 0;
+        b.subresourceRange.levelCount = irec.create_info.mipLevels;
+        b.subresourceRange.baseArrayLayer = 0;
+        b.subresourceRange.layerCount = irec.create_info.arrayLayers;
+        barriers.push_back(b);
+    }
+
+    if (barriers.empty()) {
+        return;
+    }
+
+    if (dev.dispatch.ResetCommandPool) {
+        dev.dispatch.ResetCommandPool(dev.real_device, staging.cmd_pool, 0);
+    }
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    dev.dispatch.BeginCommandBuffer(staging.cmd_buf, &bi);
+    dev.dispatch.CmdPipelineBarrier(
+        staging.cmd_buf,
+        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+        0, 0, nullptr, 0, nullptr,
+        static_cast<uint32_t>(barriers.size()), barriers.data());
+    dev.dispatch.EndCommandBuffer(staging.cmd_buf);
+
+    if (dev.dispatch.ResetFences) {
+        dev.dispatch.ResetFences(dev.real_device, 1, &staging.fence);
+    }
+    VkSubmitInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &staging.cmd_buf;
+    dev.dispatch.QueueSubmit(staging.queue, 1, &si, staging.fence);
+    dev.dispatch.WaitForFences(
+        dev.real_device, 1, &staging.fence, VK_TRUE, std::numeric_limits<uint64_t>::max());
+}
+
+void VramEvictionController::replay_recorded_command_buffer(DeviceData& dev, WrappedCommandBuffer& wcb) {
+    if ((!wcb.has_recorded_stream && !wcb.is_recording) || wcb.real == VK_NULL_HANDLE) {
+        return;
+    }
+
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = wcb.begin_flags;
+    if (dev.dispatch.BeginCommandBuffer(wcb.real, &bi) != VK_SUCCESS) {
+        return;
+    }
+
+    for (const auto& op : wcb.replay_ops) {
+        op(dev, wcb.real);
+    }
+
+    if (!wcb.is_recording) {
+        dev.dispatch.EndCommandBuffer(wcb.real);
+    }
+}
+
+sqr_ipc_status_t VramEvictionController::restore_device(
+    DeviceData& dev,
+    PFN_vkGetDeviceProcAddr loader_gdpa) {
+    std::lock_guard<std::mutex> lock(dev.state_mutex);
+
+    if (!dev.instance_data || dev.app_phys_device == VK_NULL_HANDLE) {
+        return SQR_STATUS_ERR_VULKAN;
+    }
+
+    VkPhysicalDevice real_phys = VK_NULL_HANDLE;
+    {
+        std::lock_guard<std::mutex> ilock(dev.instance_data->state_mutex);
+        real_phys = translate_handle(dev.instance_data->physical_devices, dev.app_phys_device);
+    }
+    dev.instance_data->dispatch.GetPhysicalDeviceMemoryProperties(real_phys, &dev.memory_properties);
+
+    // 1. Recreate VkDevice
+    std::vector<VkDeviceQueueCreateInfo> queue_cis(dev.create_snapshot.queue_family_indices.size());
+    for (size_t i = 0; i < queue_cis.size(); ++i) {
+        queue_cis[i].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        queue_cis[i].queueFamilyIndex = dev.create_snapshot.queue_family_indices[i];
+        queue_cis[i].queueCount = static_cast<uint32_t>(dev.create_snapshot.queue_priorities[i].size());
+        queue_cis[i].pQueuePriorities = dev.create_snapshot.queue_priorities[i].data();
+    }
+
+    std::vector<const char*> exts;
+    exts.reserve(dev.create_snapshot.enabled_extensions.size());
+    for (const auto& e : dev.create_snapshot.enabled_extensions) {
+        exts.push_back(e.c_str());
+    }
+
+    VkDeviceCreateInfo dci{};
+    dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    dci.queueCreateInfoCount = static_cast<uint32_t>(queue_cis.size());
+    dci.pQueueCreateInfos = queue_cis.empty() ? nullptr : queue_cis.data();
+    dci.enabledExtensionCount = static_cast<uint32_t>(exts.size());
+    dci.ppEnabledExtensionNames = exts.empty() ? nullptr : exts.data();
+
+    // Rebuild full captured pNext feature/config chain
+    std::vector<std::vector<uint8_t>> pnext_copies = dev.create_snapshot.pnext_blobs;
+    if (!dev.create_snapshot.has_features2 && dev.create_snapshot.has_enabled_features) {
+        dci.pEnabledFeatures = &dev.create_snapshot.enabled_features;
+    }
+    void** pnext_tail = const_cast<void**>(&dci.pNext);
+    for (auto& blob : pnext_copies) {
+        auto* hdr = reinterpret_cast<VkBaseOutStructure*>(blob.data());
+        hdr->pNext = nullptr;
+        *pnext_tail = hdr;
+        pnext_tail = reinterpret_cast<void**>(&hdr->pNext);
+    }
+
+    SQR_LOG_INFO("THAW: restore_device step 1 (vkCreateDevice, %zu exts, %zu pNext structs)...",
+                 exts.size(), pnext_copies.size());
+    VkDevice new_dev = VK_NULL_HANDLE;
+    VkResult res = dev.instance_data->dispatch.CreateDevice(real_phys, &dci, nullptr, &new_dev);
+    if (res != VK_SUCCESS || new_dev == VK_NULL_HANDLE) {
+        SQR_LOG_ERROR("THAW: vkCreateDevice failed (VkResult=%d)", static_cast<int>(res));
+        return SQR_STATUS_ERR_VULKAN;
+    }
+
+    dev.real_device = new_dev;
+    dev.wrapped_device->real = new_dev;
+    dev.torn_down_for_freeze = false;
+    {
+        std::lock_guard<std::mutex> flock(dev.fn_cache_mutex);
+        dev.ext_fn_cache.clear();
+    }
+    LayerRuntime::populate_device_dispatch(dev.dispatch, loader_gdpa, new_dev);
+    SQR_LOG_DEBUG("THAW: restore_device step 2 (queues=%zu)...", dev.queues.size());
+
+    // 2. Re-acquire VkQueues
+    for (auto& wq : dev.queues) {
+        dev.dispatch.GetDeviceQueue(new_dev, wq->family_index, wq->queue_index, &wq->real);
+        if (wq->real && *reinterpret_cast<uintptr_t*>(wq->real) == ICD_LOADER_MAGIC) {
+            *reinterpret_cast<void**>(wq->real) = *reinterpret_cast<void**>(new_dev);
+        }
+    }
+
+    SQR_LOG_DEBUG("THAW: restore_device step 3a (pinning %zu allocations)...", dev.allocations.size());
+    // 3a. Reallocate ALL VkDeviceMemory FIRST (before creating staging buffers!) so pinned GPU VAs never collide.
+    for (auto& [_, rec] : dev.allocations) {
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.allocationSize = rec.size;
+        mai.memoryTypeIndex = rec.memory_type_index;
+        VkMemoryAllocateFlagsInfo mafi{};
+        VkMemoryOpaqueCaptureAddressAllocateInfo oca{};
+        void** mai_tail = const_cast<void**>(&mai.pNext);
+        if (rec.allocate_flags != 0) {
+            mafi.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+            mafi.flags = rec.allocate_flags;
+            *mai_tail = &mafi;
+            mai_tail = const_cast<void**>(&mafi.pNext);
+        }
+        if (rec.opaque_capture_address != 0) {
+            oca.sType = VK_STRUCTURE_TYPE_MEMORY_OPAQUE_CAPTURE_ADDRESS_ALLOCATE_INFO;
+            oca.opaqueCaptureAddress = rec.opaque_capture_address;
+            *mai_tail = &oca;
+            mai_tail = const_cast<void**>(&oca.pNext);
+        }
+
+        VkDeviceMemory new_mem = VK_NULL_HANDLE;
+        res = dev.dispatch.AllocateMemory(new_dev, &mai, nullptr, &new_mem);
+        if (res != VK_SUCCESS) {
+            SQR_LOG_ERROR("THAW: vkAllocateMemory(%llu bytes, oca=0x%llx) failed (VkResult=%d)",
+                          static_cast<unsigned long long>(rec.size),
+                          static_cast<unsigned long long>(rec.opaque_capture_address),
+                          static_cast<int>(res));
+            return SQR_STATUS_ERR_VULKAN;
+        }
+        rec.real_handle = new_mem;
+        if (dev.bda_capture_replay_enabled && rec.opaque_capture_address != 0) {
+            auto get_mem_addr = reinterpret_cast<PFN_vkGetDeviceMemoryOpaqueCaptureAddress>(
+                dev.dispatch.GetDeviceProcAddr(new_dev, "vkGetDeviceMemoryOpaqueCaptureAddress"));
+            if (get_mem_addr) {
+                VkDeviceMemoryOpaqueCaptureAddressInfo info{};
+                info.sType = VK_STRUCTURE_TYPE_DEVICE_MEMORY_OPAQUE_CAPTURE_ADDRESS_INFO;
+                info.memory = new_mem;
+                uint64_t new_va = get_mem_addr(new_dev, &info);
+                if (new_va != rec.opaque_capture_address) {
+                    SQR_LOG_WARN("THAW VA MISMATCH mem %p: old=0x%llx new=0x%llx",
+                                 static_cast<void*>(rec.app_handle),
+                                 static_cast<unsigned long long>(rec.opaque_capture_address),
+                                 static_cast<unsigned long long>(new_va));
+                }
+            }
+        }
+    }
+
+    // 3b. Recreate VkBuffers & bind memory BEFORE staging (preserves pinned BDA / descriptor buffer VAs)
+    for (auto& [_, brec] : dev.buffers) {
+        VkBufferCreateInfo bci = brec.create_info;
+        bci.pQueueFamilyIndices = brec.queue_family_indices.empty() ? nullptr : brec.queue_family_indices.data();
+        bci.pNext = nullptr;
+        VkBufferOpaqueCaptureAddressCreateInfo boca{};
+        VkOpaqueCaptureDescriptorDataCreateInfoEXT bdd{};
+        void** bci_tail = const_cast<void**>(&bci.pNext);
+        if (brec.opaque_capture_address != 0) {
+            boca.sType = VK_STRUCTURE_TYPE_BUFFER_OPAQUE_CAPTURE_ADDRESS_CREATE_INFO;
+            boca.opaqueCaptureAddress = brec.opaque_capture_address;
+            *bci_tail = &boca;
+            bci_tail = const_cast<void**>(&boca.pNext);
+        }
+        if (!brec.capture_descriptor_data.empty()) {
+            bdd.sType = VK_STRUCTURE_TYPE_OPAQUE_CAPTURE_DESCRIPTOR_DATA_CREATE_INFO_EXT;
+            bdd.opaqueCaptureDescriptorData = brec.capture_descriptor_data.data();
+            *bci_tail = &bdd;
+            bci_tail = const_cast<void**>(&bdd.pNext);
+        }
+        res = dev.dispatch.CreateBuffer(new_dev, &bci, nullptr, &brec.real_handle);
+        if (res != VK_SUCCESS) {
+            SQR_LOG_ERROR("THAW: vkCreateBuffer(size=%llu, oca=0x%llx) failed (VkResult=%d)",
+                          static_cast<unsigned long long>(bci.size),
+                          static_cast<unsigned long long>(brec.opaque_capture_address),
+                          static_cast<int>(res));
+            return SQR_STATUS_ERR_VULKAN;
+        }
+        if (brec.bound) {
+            dev.dispatch.BindBufferMemory(
+                new_dev, brec.real_handle, translate_handle(dev.allocations, brec.bound_memory), brec.bound_offset);
+            if (dev.bda_capture_replay_enabled && brec.opaque_capture_address != 0) {
+                auto get_buf_addr = reinterpret_cast<PFN_vkGetBufferDeviceAddress>(
+                    dev.dispatch.GetDeviceProcAddr(new_dev, "vkGetBufferDeviceAddress"));
+                if (get_buf_addr) {
+                    VkBufferDeviceAddressInfo binfo{};
+                    binfo.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+                    binfo.buffer = brec.real_handle;
+                    uint64_t new_bva = get_buf_addr(new_dev, &binfo);
+                    if (new_bva != brec.opaque_capture_address) {
+                        SQR_LOG_WARN("THAW BUF VA MISMATCH %p: old=0x%llx new=0x%llx",
+                                     static_cast<void*>(brec.app_handle),
+                                     static_cast<unsigned long long>(brec.opaque_capture_address),
+                                     static_cast<unsigned long long>(new_bva));
+                    }
+                }
+            }
+        }
+    }
+
+    for (auto& [_, bvrec] : dev.buffer_views) {
+        VkBufferViewCreateInfo bvci = bvrec.create_info;
+        bvci.buffer = translate_handle(dev.buffers, bvrec.create_info.buffer);
+        res = dev.dispatch.CreateBufferView(new_dev, &bvci, nullptr, &bvrec.real_handle);
+        if (res != VK_SUCCESS) {
+            return SQR_STATUS_ERR_VULKAN;
+        }
+    }
+
+    // 3c. Recreate non-swapchain VkImages & bind memory BEFORE staging (preserves pinned image VAs)
+    for (auto& [_, irec] : dev.images) {
+        if (irec.is_swapchain_image) {
+            continue;
+        }
+        VkImageCreateInfo ici = irec.create_info;
+        ici.pQueueFamilyIndices = irec.queue_family_indices.empty() ? nullptr : irec.queue_family_indices.data();
+        ici.pNext = nullptr;
+        VkImageFormatListCreateInfo img_fmt_list{};
+        VkOpaqueCaptureDescriptorDataCreateInfoEXT idd{};
+        void** ici_tail = const_cast<void**>(&ici.pNext);
+        if (!irec.view_formats.empty()) {
+            img_fmt_list.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO;
+            img_fmt_list.viewFormatCount = static_cast<uint32_t>(irec.view_formats.size());
+            img_fmt_list.pViewFormats = irec.view_formats.data();
+            *ici_tail = &img_fmt_list;
+            ici_tail = const_cast<void**>(&img_fmt_list.pNext);
+        }
+        if (!irec.capture_descriptor_data.empty()) {
+            idd.sType = VK_STRUCTURE_TYPE_OPAQUE_CAPTURE_DESCRIPTOR_DATA_CREATE_INFO_EXT;
+            idd.opaqueCaptureDescriptorData = irec.capture_descriptor_data.data();
+            *ici_tail = &idd;
+            ici_tail = const_cast<void**>(&idd.pNext);
+        }
+        res = dev.dispatch.CreateImage(new_dev, &ici, nullptr, &irec.real_handle);
+        if (res != VK_SUCCESS) {
+            SQR_LOG_ERROR("THAW: vkCreateImage failed (VkResult=%d)", static_cast<int>(res));
+            return SQR_STATUS_ERR_VULKAN;
+        }
+        if (irec.bound) {
+            dev.dispatch.BindImageMemory(
+                new_dev, irec.real_handle, translate_handle(dev.allocations, irec.bound_memory), irec.bound_offset);
+        }
+    }
+
+    // 3d. Now create temporary staging context & upload evicted host_backup -> VRAM
+    VkDeviceSize max_upload_size = 0;
+    for (const auto& [_, rec] : dev.allocations) {
+        if (!rec.is_host_visible && rec.host_backup.size() > max_upload_size) {
+            max_upload_size = rec.host_backup.size();
+        }
+    }
+    StagingContext staging{};
+    bool has_staging = init_staging_context(dev, std::max<VkDeviceSize>(max_upload_size, 4096), staging);
+
+    uint64_t uploaded_bytes = 0;
+    for (auto& [_, rec] : dev.allocations) {
+        if (rec.is_host_visible) {
+            void* ptr = nullptr;
+            res = dev.dispatch.MapMemory(new_dev, rec.real_handle, 0, rec.size, 0, &ptr);
+            if (res == VK_SUCCESS && ptr) {
+                if (rec.is_mapped && rec.shadow_ptr) {
+                    std::memcpy(ptr, rec.shadow_ptr, static_cast<size_t>(rec.size));
+                    uploaded_bytes += rec.size;
+                } else if (!rec.host_backup.empty()) {
+                    std::memcpy(ptr, rec.host_backup.data(), rec.host_backup.size());
+                    uploaded_bytes += rec.host_backup.size();
+                }
+                if (!rec.is_host_coherent && dev.dispatch.FlushMappedMemoryRanges) {
+                    VkMappedMemoryRange r{};
+                    r.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+                    r.memory = rec.real_handle;
+                    r.offset = 0;
+                    r.size = VK_WHOLE_SIZE;
+                    dev.dispatch.FlushMappedMemoryRanges(new_dev, 1, &r);
+                }
+                if (rec.is_mapped) {
+                    rec.real_mapped_ptr = ptr;
+                } else {
+                    dev.dispatch.UnmapMemory(new_dev, rec.real_handle);
+                    rec.real_mapped_ptr = nullptr;
+                }
+            }
+        } else if (has_staging && !rec.host_backup.empty()) {
+            sqr_ipc_status_t ust = upload_device_local_allocation(dev, staging, rec);
+            if (ust != SQR_STATUS_OK) {
+                destroy_staging_context(dev, staging);
+                return ust;
+            }
+            uploaded_bytes += rec.host_backup.size();
+        }
+        rec.evicted = false;
+        rec.host_backup.clear();
+        rec.host_backup.shrink_to_fit();
+    }
+
+    if (has_staging) {
+        // NOTE: Do NOT run oldLayout=VK_IMAGE_LAYOUT_UNDEFINED barriers on restored images!
+        // We uploaded the exact pre-freeze VkDeviceMemory bytes (including tiled pixels and
+        // RADV DCC/HTILE metadata). An UNDEFINED transition allows RADV to re-initialize DCC
+        // metadata to transparent zeros, erasing restored textures!
+        destroy_staging_context(dev, staging);
+    }
+
+    // 6. Recreate VkSwapchainKHRs and remap swapchain images
+    SQR_LOG_INFO("THAW: restore_device step 6 (swapchains=%zu, buffers=%zu, images=%zu)...",
+                 dev.swapchains.size(), dev.buffers.size(), dev.images.size());
+    for (auto& [_, screc] : dev.swapchains) {
+        VkSwapchainCreateInfoKHR sci = screc.create_info;
+        {
+            std::lock_guard<std::mutex> ilock(dev.instance_data->state_mutex);
+            sci.surface = translate_handle(dev.instance_data->surfaces, screc.create_info.surface);
+        }
+        sci.oldSwapchain = VK_NULL_HANDLE;
+        sci.pQueueFamilyIndices = screc.queue_family_indices.empty() ? nullptr : screc.queue_family_indices.data();
+        sci.pNext = nullptr;
+
+        VkImageFormatListCreateInfo sc_fmt_list{};
+        VkSwapchainPresentModesCreateInfoEXT sc_pm_info{};
+        void** sc_tail = const_cast<void**>(&sci.pNext);
+        if (!screc.view_formats.empty()) {
+            sc_fmt_list.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO;
+            sc_fmt_list.viewFormatCount = static_cast<uint32_t>(screc.view_formats.size());
+            sc_fmt_list.pViewFormats = screc.view_formats.data();
+            *sc_tail = &sc_fmt_list;
+            sc_tail = const_cast<void**>(&sc_fmt_list.pNext);
+        }
+        if (!screc.present_modes.empty()) {
+            sc_pm_info.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODES_CREATE_INFO_EXT;
+            sc_pm_info.presentModeCount = static_cast<uint32_t>(screc.present_modes.size());
+            sc_pm_info.pPresentModes = screc.present_modes.data();
+            *sc_tail = &sc_pm_info;
+            sc_tail = const_cast<void**>(&sc_pm_info.pNext);
+        }
+
+        res = dev.dispatch.CreateSwapchainKHR(new_dev, &sci, nullptr, &screc.real_handle);
+        if (res != VK_SUCCESS) {
+            SQR_LOG_ERROR("THAW: vkCreateSwapchainKHR failed (VkResult=%d)", static_cast<int>(res));
+            return SQR_STATUS_ERR_VULKAN;
+        }
+
+        uint32_t img_count = 0;
+        dev.dispatch.GetSwapchainImagesKHR(new_dev, screc.real_handle, &img_count, nullptr);
+        std::vector<VkImage> new_imgs(img_count);
+        if (img_count > 0) {
+            dev.dispatch.GetSwapchainImagesKHR(new_dev, screc.real_handle, &img_count, new_imgs.data());
+        }
+        for (size_t i = 0; i < screc.app_images.size() && i < new_imgs.size(); ++i) {
+            auto it = dev.images.find(screc.app_images[i]);
+            if (it != dev.images.end()) {
+                it->second.real_handle = new_imgs[i];
+            }
+        }
+        if (screc.app_images.size() != new_imgs.size()) {
+            screc.trigger_out_of_date_once = true;
+        }
+    }
+
+    SQR_LOG_DEBUG("THAW: restore_device step 7-15 (views=%zu samplers=%zu shaders=%zu rps=%zu fbs=%zu pipes=%zu)...",
+                  dev.image_views.size(), dev.samplers.size(), dev.shader_modules.size(),
+                  dev.render_passes.size(), dev.framebuffers.size(), dev.pipelines.size());
+    // 7. Recreate VkImageViews
+    for (auto& [_, ivrec] : dev.image_views) {
+        VkImageViewCreateInfo ivci = ivrec.create_info;
+        ivci.image = translate_handle(dev.images, ivrec.create_info.image);
+        ivci.pNext = nullptr;
+        VkOpaqueCaptureDescriptorDataCreateInfoEXT ivdd{};
+        if (!ivrec.capture_descriptor_data.empty()) {
+            ivdd.sType = VK_STRUCTURE_TYPE_OPAQUE_CAPTURE_DESCRIPTOR_DATA_CREATE_INFO_EXT;
+            ivdd.opaqueCaptureDescriptorData = ivrec.capture_descriptor_data.data();
+            ivci.pNext = &ivdd;
+        }
+        res = dev.dispatch.CreateImageView(new_dev, &ivci, nullptr, &ivrec.real_handle);
+        if (res != VK_SUCCESS) {
+            SQR_LOG_ERROR("THAW: vkCreateImageView failed (VkResult=%d)", static_cast<int>(res));
+            return SQR_STATUS_ERR_VULKAN;
+        }
+    }
+
+    // 8. Recreate VkSamplers
+    for (auto& [_, srec] : dev.samplers) {
+        VkSamplerCreateInfo sci = srec.create_info;
+        sci.pNext = nullptr;
+        VkOpaqueCaptureDescriptorDataCreateInfoEXT sdd{};
+        if (!srec.capture_descriptor_data.empty()) {
+            sdd.sType = VK_STRUCTURE_TYPE_OPAQUE_CAPTURE_DESCRIPTOR_DATA_CREATE_INFO_EXT;
+            sdd.opaqueCaptureDescriptorData = srec.capture_descriptor_data.data();
+            sci.pNext = &sdd;
+        }
+        res = dev.dispatch.CreateSampler(new_dev, &sci, nullptr, &srec.real_handle);
+        if (res != VK_SUCCESS) return SQR_STATUS_ERR_VULKAN;
+    }
+
+    // 9. Recreate VkShaderModules
+    for (auto& [_, smrec] : dev.shader_modules) {
+        VkShaderModuleCreateInfo smci{};
+        smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+        smci.flags = smrec.flags;
+        smci.codeSize = smrec.code.size() * sizeof(uint32_t);
+        smci.pCode = smrec.code.data();
+        res = dev.dispatch.CreateShaderModule(new_dev, &smci, nullptr, &smrec.real_handle);
+        if (res != VK_SUCCESS) return SQR_STATUS_ERR_VULKAN;
+    }
+
+    // 10. Recreate VkRenderPasses
+    for (auto& [_, rprec] : dev.render_passes) {
+        std::vector<VkSubpassDescription> subpasses(rprec.subpasses.size());
+        for (size_t i = 0; i < rprec.subpasses.size(); ++i) {
+            const auto& sp = rprec.subpasses[i];
+            subpasses[i].flags = sp.flags;
+            subpasses[i].pipelineBindPoint = sp.bind_point;
+            subpasses[i].inputAttachmentCount = static_cast<uint32_t>(sp.input_attachments.size());
+            subpasses[i].pInputAttachments = sp.input_attachments.empty() ? nullptr : sp.input_attachments.data();
+            subpasses[i].colorAttachmentCount = static_cast<uint32_t>(sp.color_attachments.size());
+            subpasses[i].pColorAttachments = sp.color_attachments.empty() ? nullptr : sp.color_attachments.data();
+            subpasses[i].pResolveAttachments =
+                sp.resolve_attachments.empty() ? nullptr : sp.resolve_attachments.data();
+            subpasses[i].pDepthStencilAttachment =
+                sp.has_depth_stencil ? &sp.depth_stencil_attachment : nullptr;
+            subpasses[i].preserveAttachmentCount = static_cast<uint32_t>(sp.preserve_attachments.size());
+            subpasses[i].pPreserveAttachments =
+                sp.preserve_attachments.empty() ? nullptr : sp.preserve_attachments.data();
+        }
+
+        VkRenderPassCreateInfo rpci{};
+        rpci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+        rpci.flags = rprec.flags;
+        rpci.attachmentCount = static_cast<uint32_t>(rprec.attachments.size());
+        rpci.pAttachments = rprec.attachments.empty() ? nullptr : rprec.attachments.data();
+        rpci.subpassCount = static_cast<uint32_t>(subpasses.size());
+        rpci.pSubpasses = subpasses.empty() ? nullptr : subpasses.data();
+        rpci.dependencyCount = static_cast<uint32_t>(rprec.dependencies.size());
+        rpci.pDependencies = rprec.dependencies.empty() ? nullptr : rprec.dependencies.data();
+
+        res = dev.dispatch.CreateRenderPass(new_dev, &rpci, nullptr, &rprec.real_handle);
+        if (res != VK_SUCCESS) return SQR_STATUS_ERR_VULKAN;
+    }
+
+    // 11. Recreate VkFramebuffers
+    for (auto& [_, fbrec] : dev.framebuffers) {
+        std::vector<VkImageView> real_att(fbrec.attachments.size());
+        for (size_t i = 0; i < fbrec.attachments.size(); ++i) {
+            real_att[i] = translate_handle(dev.image_views, fbrec.attachments[i]);
+        }
+        VkFramebufferCreateInfo fbci{};
+        fbci.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+        fbci.flags = fbrec.flags;
+        fbci.renderPass = translate_handle(dev.render_passes, fbrec.render_pass);
+        fbci.attachmentCount = static_cast<uint32_t>(real_att.size());
+        fbci.pAttachments = real_att.empty() ? nullptr : real_att.data();
+        fbci.width = fbrec.width;
+        fbci.height = fbrec.height;
+        fbci.layers = fbrec.layers;
+
+        res = dev.dispatch.CreateFramebuffer(new_dev, &fbci, nullptr, &fbrec.real_handle);
+        if (res != VK_SUCCESS) return SQR_STATUS_ERR_VULKAN;
+    }
+
+    // 12. Recreate VkDescriptorSetLayouts
+    for (auto& [_, dslrec] : dev.descriptor_set_layouts) {
+        std::vector<VkDescriptorSetLayoutBinding> bindings(dslrec.bindings.size());
+        std::vector<std::vector<VkSampler>> real_samps(dslrec.bindings.size());
+        for (size_t i = 0; i < dslrec.bindings.size(); ++i) {
+            bindings[i] = dslrec.bindings[i].binding;
+            if (!dslrec.bindings[i].immutable_samplers.empty()) {
+                real_samps[i].resize(dslrec.bindings[i].immutable_samplers.size());
+                for (size_t j = 0; j < real_samps[i].size(); ++j) {
+                    real_samps[i][j] = translate_handle(dev.samplers, dslrec.bindings[i].immutable_samplers[j]);
+                }
+                bindings[i].pImmutableSamplers = real_samps[i].data();
+            }
+        }
+        VkDescriptorSetLayoutCreateInfo dslci{};
+        dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        dslci.flags = dslrec.flags;
+        dslci.bindingCount = static_cast<uint32_t>(bindings.size());
+        dslci.pBindings = bindings.empty() ? nullptr : bindings.data();
+        res = dev.dispatch.CreateDescriptorSetLayout(new_dev, &dslci, nullptr, &dslrec.real_handle);
+        if (res != VK_SUCCESS) return SQR_STATUS_ERR_VULKAN;
+    }
+
+    // 13. Recreate VkPipelineLayouts
+    for (auto& [_, plrec] : dev.pipeline_layouts) {
+        std::vector<VkDescriptorSetLayout> real_layouts(plrec.set_layouts.size());
+        for (size_t i = 0; i < plrec.set_layouts.size(); ++i) {
+            real_layouts[i] = translate_handle(dev.descriptor_set_layouts, plrec.set_layouts[i]);
+        }
+        VkPipelineLayoutCreateInfo plci{};
+        plci.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        plci.flags = plrec.flags;
+        plci.setLayoutCount = static_cast<uint32_t>(real_layouts.size());
+        plci.pSetLayouts = real_layouts.empty() ? nullptr : real_layouts.data();
+        plci.pushConstantRangeCount = static_cast<uint32_t>(plrec.push_constant_ranges.size());
+        plci.pPushConstantRanges =
+            plrec.push_constant_ranges.empty() ? nullptr : plrec.push_constant_ranges.data();
+        res = dev.dispatch.CreatePipelineLayout(new_dev, &plci, nullptr, &plrec.real_handle);
+        if (res != VK_SUCCESS) return SQR_STATUS_ERR_VULKAN;
+    }
+
+    // 14. Recreate VkPipelineCaches
+    for (auto& [_, pcrec] : dev.pipeline_caches) {
+        VkPipelineCacheCreateInfo pcci{};
+        pcci.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+        pcci.flags = pcrec.flags;
+        res = dev.dispatch.CreatePipelineCache(new_dev, &pcci, nullptr, &pcrec.real_handle);
+        if (res != VK_SUCCESS) return SQR_STATUS_ERR_VULKAN;
+    }
+
+    // 15. Recreate Graphics & Compute VkPipelines in monotonic creation order (GPL libraries first)
+    SQR_LOG_INFO("THAW: restore_device step 15 (pipelines=%zu, rps=%zu, fbs=%zu, dsls=%zu, playouts=%zu)...",
+                 dev.pipelines.size(), dev.render_passes.size(), dev.framebuffers.size(),
+                 dev.descriptor_set_layouts.size(), dev.pipeline_layouts.size());
+    std::vector<VkPipeline> ordered_pipes;
+    ordered_pipes.reserve(dev.pipelines.size());
+    for (const auto& [k, _] : dev.pipelines) {
+        ordered_pipes.push_back(k);
+    }
+    std::sort(ordered_pipes.begin(), ordered_pipes.end(), [](VkPipeline a, VkPipeline b) {
+        return reinterpret_cast<uintptr_t>(a) < reinterpret_cast<uintptr_t>(b);
+    });
+
+    for (VkPipeline pipe_key : ordered_pipes) {
+        auto& prec = dev.pipelines.at(pipe_key);
+        std::vector<VkPipelineShaderStageCreateInfo> stages(prec.stages.size());
+        std::vector<VkSpecializationInfo> spec_infos(prec.stages.size());
+        std::vector<VkShaderModule> temp_shader_modules;
+        for (size_t i = 0; i < prec.stages.size(); ++i) {
+            const auto& sr = prec.stages[i];
+            stages[i].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            stages[i].flags = sr.flags;
+            stages[i].stage = sr.stage;
+            auto sm_it = dev.shader_modules.find(sr.module);
+            if (sm_it != dev.shader_modules.end()) {
+                stages[i].module = sm_it->second.real_handle;
+            } else if (!sr.spirv_code.empty()) {
+                VkShaderModuleCreateInfo smci{};
+                smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+                smci.codeSize = sr.spirv_code.size() * sizeof(uint32_t);
+                smci.pCode = sr.spirv_code.data();
+                VkShaderModule tmp_mod = VK_NULL_HANDLE;
+                res = dev.dispatch.CreateShaderModule(new_dev, &smci, nullptr, &tmp_mod);
+                if (res != VK_SUCCESS) {
+                    for (auto m : temp_shader_modules) dev.dispatch.DestroyShaderModule(new_dev, m, nullptr);
+                    return SQR_STATUS_ERR_VULKAN;
+                }
+                temp_shader_modules.push_back(tmp_mod);
+                stages[i].module = tmp_mod;
+            } else {
+                SQR_LOG_ERROR("THAW: missing SPIR-V for destroyed shader module in pipeline");
+                for (auto m : temp_shader_modules) dev.dispatch.DestroyShaderModule(new_dev, m, nullptr);
+                return SQR_STATUS_ERR_VULKAN;
+            }
+            stages[i].pName = sr.entry_name.c_str();
+            if (sr.has_specialization) {
+                spec_infos[i].mapEntryCount = static_cast<uint32_t>(sr.spec_entries.size());
+                spec_infos[i].pMapEntries = sr.spec_entries.data();
+                spec_infos[i].dataSize = sr.spec_data.size();
+                spec_infos[i].pData = sr.spec_data.data();
+                stages[i].pSpecializationInfo = &spec_infos[i];
+            }
+        }
+
+        VkPipelineCache real_cache = translate_handle(dev.pipeline_caches, prec.cache);
+
+        if (prec.is_compute) {
+            VkComputePipelineCreateInfo cpci{};
+            cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+            cpci.flags = prec.flags & ~VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+            cpci.stage = stages[0];
+            cpci.layout = translate_handle(dev.pipeline_layouts, prec.layout);
+            res = dev.dispatch.CreateComputePipelines(new_dev, real_cache, 1, &cpci, nullptr, &prec.real_handle);
+            for (auto m : temp_shader_modules) {
+                dev.dispatch.DestroyShaderModule(new_dev, m, nullptr);
+            }
+            if (res != VK_SUCCESS) {
+                SQR_LOG_ERROR("THAW: vkCreateComputePipelines failed (VkResult=%d)", static_cast<int>(res));
+                return SQR_STATUS_ERR_VULKAN;
+            }
+            continue;
+        }
+
+        VkPipelineVertexInputStateCreateInfo vi{};
+        vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+        vi.flags = prec.vi_flags;
+        vi.vertexBindingDescriptionCount = static_cast<uint32_t>(prec.vi_bindings.size());
+        vi.pVertexBindingDescriptions = prec.vi_bindings.empty() ? nullptr : prec.vi_bindings.data();
+        vi.vertexAttributeDescriptionCount = static_cast<uint32_t>(prec.vi_attributes.size());
+        vi.pVertexAttributeDescriptions = prec.vi_attributes.empty() ? nullptr : prec.vi_attributes.data();
+
+        VkPipelineViewportStateCreateInfo vp{};
+        vp.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+        vp.flags = prec.vp_flags;
+        vp.viewportCount = prec.viewport_count;
+        vp.pViewports = prec.viewports.empty() ? nullptr : prec.viewports.data();
+        vp.scissorCount = prec.scissor_count;
+        vp.pScissors = prec.scissors.empty() ? nullptr : prec.scissors.data();
+
+        VkPipelineRasterizationStateCreateInfo rast = prec.rasterization;
+        rast.pNext = nullptr;
+        VkPipelineRasterizationDepthClipStateCreateInfoEXT rast_dc = prec.depth_clip;
+        VkPipelineRasterizationProvokingVertexStateCreateInfoEXT rast_pv = prec.provoking_vertex;
+        VkPipelineRasterizationLineStateCreateInfoEXT rast_ln = prec.line_state;
+        void** rast_tail = const_cast<void**>(&rast.pNext);
+        if (prec.has_depth_clip) {
+            rast_dc.pNext = nullptr;
+            *rast_tail = &rast_dc;
+            rast_tail = const_cast<void**>(&rast_dc.pNext);
+        }
+        if (prec.has_provoking_vertex) {
+            rast_pv.pNext = nullptr;
+            *rast_tail = &rast_pv;
+            rast_tail = const_cast<void**>(&rast_pv.pNext);
+        }
+        if (prec.has_line_state) {
+            rast_ln.pNext = nullptr;
+            *rast_tail = &rast_ln;
+            rast_tail = const_cast<void**>(&rast_ln.pNext);
+        }
+
+        VkPipelineMultisampleStateCreateInfo ms = prec.multisample;
+        ms.pSampleMask = prec.sample_masks.empty() ? nullptr : prec.sample_masks.data();
+
+        VkPipelineColorBlendStateCreateInfo cb = prec.color_blend;
+        cb.attachmentCount = static_cast<uint32_t>(prec.color_blend_attachments.size());
+        cb.pAttachments = prec.color_blend_attachments.empty() ? nullptr : prec.color_blend_attachments.data();
+
+        VkPipelineDynamicStateCreateInfo dyn{};
+        dyn.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+        dyn.flags = prec.dynamic_flags;
+        dyn.dynamicStateCount = static_cast<uint32_t>(prec.dynamic_states.size());
+        dyn.pDynamicStates = prec.dynamic_states.empty() ? nullptr : prec.dynamic_states.data();
+
+        VkGraphicsPipelineCreateInfo gpci{};
+        gpci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+        gpci.flags = prec.flags & ~VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+        gpci.stageCount = static_cast<uint32_t>(stages.size());
+        gpci.pStages = stages.empty() ? nullptr : stages.data();
+        gpci.pVertexInputState = prec.has_vertex_input ? &vi : nullptr;
+        gpci.pInputAssemblyState = prec.has_input_assembly ? &prec.input_assembly : nullptr;
+        gpci.pTessellationState = prec.has_tessellation ? &prec.tessellation : nullptr;
+        gpci.pViewportState = prec.has_viewport ? &vp : nullptr;
+        gpci.pRasterizationState = prec.has_rasterization ? &rast : nullptr;
+        gpci.pMultisampleState = prec.has_multisample ? &ms : nullptr;
+        gpci.pDepthStencilState = prec.has_depth_stencil ? &prec.depth_stencil : nullptr;
+        gpci.pColorBlendState = prec.has_color_blend ? &cb : nullptr;
+        gpci.pDynamicState = prec.has_dynamic_state ? &dyn : nullptr;
+        gpci.layout = translate_handle(dev.pipeline_layouts, prec.layout);
+        gpci.renderPass = translate_handle(dev.render_passes, prec.render_pass);
+        gpci.subpass = prec.subpass;
+
+        VkPipelineRenderingCreateInfo rend_info = prec.rendering_info;
+        VkGraphicsPipelineLibraryCreateInfoEXT gpl_info{};
+        VkPipelineLibraryCreateInfoKHR lib_info{};
+        std::vector<VkPipeline> real_libs;
+        VkPipelineCreateFlags2CreateInfoKHR flags2_info{};
+        void** gpci_tail = const_cast<void**>(&gpci.pNext);
+        if (prec.has_rendering_info) {
+            rend_info.pNext = nullptr;
+            rend_info.colorAttachmentCount = static_cast<uint32_t>(prec.rendering_color_formats.size());
+            rend_info.pColorAttachmentFormats =
+                prec.rendering_color_formats.empty() ? nullptr : prec.rendering_color_formats.data();
+            *gpci_tail = &rend_info;
+            gpci_tail = const_cast<void**>(&rend_info.pNext);
+        }
+        if (prec.has_gpl_info) {
+            gpl_info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT;
+            gpl_info.flags = prec.gpl_flags;
+            *gpci_tail = &gpl_info;
+            gpci_tail = const_cast<void**>(&gpl_info.pNext);
+        }
+        if (!prec.library_pipelines.empty()) {
+            real_libs.resize(prec.library_pipelines.size());
+            for (size_t li = 0; li < prec.library_pipelines.size(); ++li) {
+                real_libs[li] = translate_handle(dev.pipelines, prec.library_pipelines[li]);
+            }
+            lib_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR;
+            lib_info.libraryCount = static_cast<uint32_t>(real_libs.size());
+            lib_info.pLibraries = real_libs.data();
+            *gpci_tail = &lib_info;
+            gpci_tail = const_cast<void**>(&lib_info.pNext);
+        }
+        if (prec.has_flags2) {
+            flags2_info.sType = VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR;
+            flags2_info.flags = prec.flags2 & ~static_cast<VkPipelineCreateFlags2KHR>(
+                VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR);
+            *gpci_tail = &flags2_info;
+            gpci_tail = const_cast<void**>(&flags2_info.pNext);
+        }
+
+        res = dev.dispatch.CreateGraphicsPipelines(new_dev, real_cache, 1, &gpci, nullptr, &prec.real_handle);
+        for (auto m : temp_shader_modules) {
+            dev.dispatch.DestroyShaderModule(new_dev, m, nullptr);
+        }
+        if (res != VK_SUCCESS) {
+            SQR_LOG_ERROR("THAW: vkCreateGraphicsPipelines failed (VkResult=%d)", static_cast<int>(res));
+            return SQR_STATUS_ERR_VULKAN;
+        }
+    }
+
+    SQR_LOG_DEBUG("THAW: restore_device step 16-18 (dpools=%zu dsets=%zu cpools=%zu cbufs=%zu fences=%zu sems=%zu)...",
+                  dev.descriptor_pools.size(), dev.descriptor_sets.size(),
+                  dev.command_pools.size(), dev.command_buffers.size(),
+                  dev.fences.size(), dev.semaphores.size());
+    // 16. Recreate VkDescriptorPools & VkDescriptorSets + replay writes
+    for (auto& [_, dprec] : dev.descriptor_pools) {
+        VkDescriptorPoolCreateInfo dpci{};
+        dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        dpci.flags = dprec.flags;
+        dpci.maxSets = dprec.max_sets;
+        dpci.poolSizeCount = static_cast<uint32_t>(dprec.pool_sizes.size());
+        dpci.pPoolSizes = dprec.pool_sizes.empty() ? nullptr : dprec.pool_sizes.data();
+        res = dev.dispatch.CreateDescriptorPool(new_dev, &dpci, nullptr, &dprec.real_handle);
+        if (res != VK_SUCCESS) return SQR_STATUS_ERR_VULKAN;
+    }
+
+    for (auto& [_, dsrec] : dev.descriptor_sets) {
+        VkDescriptorSetLayout real_layout = translate_handle(dev.descriptor_set_layouts, dsrec.layout);
+        VkDescriptorSetAllocateInfo dsai{};
+        dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        dsai.descriptorPool = translate_handle(dev.descriptor_pools, dsrec.pool);
+        dsai.descriptorSetCount = 1;
+        dsai.pSetLayouts = &real_layout;
+        res = dev.dispatch.AllocateDescriptorSets(new_dev, &dsai, &dsrec.real_handle);
+        if (res != VK_SUCCESS) return SQR_STATUS_ERR_VULKAN;
+
+        for (const auto& wrec : dsrec.writes) {
+            VkWriteDescriptorSet w{};
+            w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            w.dstSet = dsrec.real_handle;
+            w.dstBinding = wrec.dst_binding;
+            w.dstArrayElement = wrec.dst_array_element;
+            w.descriptorType = wrec.descriptor_type;
+
+            std::vector<VkDescriptorImageInfo> iis = wrec.image_infos;
+            for (auto& ii : iis) {
+                ii.sampler = translate_handle(dev.samplers, ii.sampler);
+                ii.imageView = translate_handle(dev.image_views, ii.imageView);
+            }
+            std::vector<VkDescriptorBufferInfo> bis = wrec.buffer_infos;
+            for (auto& bi : bis) {
+                bi.buffer = translate_handle(dev.buffers, bi.buffer);
+            }
+
+            if (!iis.empty()) {
+                w.descriptorCount = static_cast<uint32_t>(iis.size());
+                w.pImageInfo = iis.data();
+            } else if (!bis.empty()) {
+                w.descriptorCount = static_cast<uint32_t>(bis.size());
+                w.pBufferInfo = bis.data();
+            }
+            if (w.descriptorCount > 0) {
+                dev.dispatch.UpdateDescriptorSets(new_dev, 1, &w, 0, nullptr);
+            }
+        }
+    }
+
+    // 17. Recreate VkCommandPools & VkCommandBuffers + replay recorded command streams
+    for (auto& [_, cprec] : dev.command_pools) {
+        res = dev.dispatch.CreateCommandPool(new_dev, &cprec.create_info, nullptr, &cprec.real_handle);
+        if (res != VK_SUCCESS) return SQR_STATUS_ERR_VULKAN;
+    }
+
+    for (auto& wcb : dev.command_buffers) {
+        VkCommandBufferAllocateInfo cbai{};
+        cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        cbai.commandPool = translate_handle(dev.command_pools, wcb->app_pool);
+        cbai.level = wcb->level;
+        cbai.commandBufferCount = 1;
+        res = dev.dispatch.AllocateCommandBuffers(new_dev, &cbai, &wcb->real);
+        if (res != VK_SUCCESS) return SQR_STATUS_ERR_VULKAN;
+        if (wcb->real && *reinterpret_cast<uintptr_t*>(wcb->real) == ICD_LOADER_MAGIC) {
+            *reinterpret_cast<void**>(wcb->real) = *reinterpret_cast<void**>(new_dev);
+        }
+        replay_recorded_command_buffer(dev, *wcb);
+    }
+
+    // 18. Recreate VkFences (preserving pre-freeze signaled state) & VkSemaphores
+    for (auto& [_, frec] : dev.fences) {
+        VkFenceCreateInfo fci{};
+        fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        fci.flags = frec.signaled_at_freeze ? VK_FENCE_CREATE_SIGNALED_BIT : 0;
+        res = dev.dispatch.CreateFence(new_dev, &fci, nullptr, &frec.real_handle);
+        if (res != VK_SUCCESS) return SQR_STATUS_ERR_VULKAN;
+    }
+
+    for (auto& [_, srec] : dev.semaphores) {
+        VkSemaphoreCreateInfo sci{};
+        sci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+        sci.flags = srec.create_flags;
+        VkSemaphoreTypeCreateInfo stci{};
+        if (srec.semaphore_type == VK_SEMAPHORE_TYPE_TIMELINE) {
+            stci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
+            stci.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+            stci.initialValue = srec.timeline_value;
+            sci.pNext = &stci;
+        }
+        res = dev.dispatch.CreateSemaphore(new_dev, &sci, nullptr, &srec.real_handle);
+        if (res != VK_SUCCESS) return SQR_STATUS_ERR_VULKAN;
+    }
+
+    for (auto& [_, qprec] : dev.query_pools) {
+        res = dev.dispatch.CreateQueryPool(new_dev, &qprec.create_info, nullptr, &qprec.real_handle);
+        if (res != VK_SUCCESS) return SQR_STATUS_ERR_VULKAN;
+    }
+
+    for (auto& [_, evrec] : dev.events) {
+        res = dev.dispatch.CreateEvent(new_dev, &evrec.create_info, nullptr, &evrec.real_handle);
+        if (res != VK_SUCCESS) return SQR_STATUS_ERR_VULKAN;
+    }
+
+    SQR_LOG_INFO("THAW: Restored VkDevice %p (%llu bytes uploaded to VRAM, %zu pipelines, %zu cmdbufs)",
+                 static_cast<void*>(new_dev),
+                 static_cast<unsigned long long>(uploaded_bytes),
+                 dev.pipelines.size(),
+                 dev.command_buffers.size());
+    return SQR_STATUS_OK;
+}
+
+sqr_ipc_status_t VramEvictionController::abort_freeze(LayerRuntime& runtime) {
+    SQR_LOG_WARN("ABORT_FREEZE requested from state=%u", static_cast<unsigned>(runtime.lifecycle_state()));
+    if (active_freeze_lock_.owns_lock()) {
+        active_freeze_lock_.unlock();
+    }
+    runtime.set_lifecycle_state(SQR_STATE_RUNNING);
+    return SQR_STATUS_OK;
+}
+
+} // namespace sqr

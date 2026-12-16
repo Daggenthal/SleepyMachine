@@ -1,0 +1,1052 @@
+"""Multi-connection stateful Unix socket proxy & GameProxyBundle for CRIU suspend/resume.
+
+Why this exists:
+  CRIU refuses to dump half of an external AF_UNIX SOCK_STREAM connection
+  (Wayland, X11/XWayland, PipeWire, PulseAudio, D-Bus Session/System) unless
+  declared external (`--external unix[<ino>]`) and re-attached on restore via
+  `--inherit-fd fd[<N>]:socket[<ino>]` (exact 1-to-1 inode match) or reconnect.
+
+  Real games (e.g., Stardew Valley via SDL2/OpenAL/Zink, Proton/Wine titles)
+  open MULTIPLE simultaneous connections to the same upstream service (e.g.,
+  2 X11 sockets, 2 PipeWire sockets, 3 D-Bus session sockets). Using Linux
+  `NETLINK_SOCK_DIAG` (`UDIAG_SHOW_PEER`), each accepted proxy channel records
+  its exact client-side peer socket inode so CRIU restore can re-attach every
+  single connection 1-to-1 without sequence-number desynchronization.
+"""
+
+from __future__ import annotations
+
+import array
+import errno
+import json
+import os
+import selectors
+import shutil
+import socket
+import struct
+import threading
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Deque, Dict, List, Optional, Sequence, Tuple
+
+_MAX_MSG_BYTES = 65536
+_MAX_FDS = 64
+_CMSG_SPACE = socket.CMSG_SPACE(_MAX_FDS * array.array("i").itemsize)
+
+# Linux NETLINK_SOCK_DIAG constants for AF_UNIX peer inode discovery
+_NETLINK_SOCK_DIAG = 4
+_SOCK_DIAG_BY_FAMILY = 20
+_NLM_F_REQUEST = 0x0001
+_NLM_F_DUMP = 0x0300
+_NLMSG_ERROR = 2
+_NLMSG_DONE = 3
+_UDIAG_SHOW_PEER = 0x04
+_UNIX_DIAG_PEER = 2
+
+
+def _recv_with_fds(sock: socket.socket) -> Tuple[bytes, List[int]]:
+    data, ancdata, _flags, _addr = sock.recvmsg(_MAX_MSG_BYTES, _CMSG_SPACE)
+    fds: List[int] = []
+    for cmsg_level, cmsg_type, cmsg_data in ancdata:
+        if cmsg_level == socket.SOL_SOCKET and cmsg_type == socket.SCM_RIGHTS:
+            arr = array.array("i")
+            usable = len(cmsg_data) - (len(cmsg_data) % arr.itemsize)
+            arr.frombytes(cmsg_data[:usable])
+            fds.extend(arr)
+    return data, fds
+
+
+def _send_with_fds(sock: socket.socket, data: bytes, fds: List[int]) -> None:
+    if not data and not fds:
+        return
+    ancdata = []
+    if fds:
+        ancdata.append((socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", fds)))
+    sent = sock.sendmsg([data], ancdata)
+    remaining = data[sent:]
+    while remaining:
+        n = sock.send(remaining)
+        remaining = remaining[n:]
+
+
+def _close_fds(fds: Sequence[int]) -> None:
+    for fd in fds:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def query_unix_socket_peer_map() -> Dict[int, int]:
+    """Query Linux NETLINK_SOCK_DIAG to map every AF_UNIX socket inode -> peer inode."""
+    peers: Dict[int, int] = {}
+    try:
+        nl = socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM, _NETLINK_SOCK_DIAG)
+    except OSError:
+        return peers
+
+    try:
+        nl.settimeout(1.0)
+        # struct unix_diag_req: u8 family, u8 proto, u16 pad, u32 states, u32 ino, u32 show, u32 cookie[2]
+        req = struct.pack("=BBHIIIII", socket.AF_UNIX, 0, 0, 0xFFFFFFFF, 0, _UDIAG_SHOW_PEER, 0, 0)
+        nlh = struct.pack("=IHHII", 16 + len(req), _SOCK_DIAG_BY_FAMILY, _NLM_F_REQUEST | _NLM_F_DUMP, 1, 0)
+        nl.send(nlh + req)
+
+        done = False
+        while not done:
+            data = nl.recv(65536)
+            if not data:
+                break
+            off = 0
+            while off + 16 <= len(data):
+                nlmsg_len, nlmsg_type, _flags, _seq, _pid = struct.unpack_from("=IHHII", data, off)
+                if nlmsg_len < 16 or off + nlmsg_len > len(data):
+                    done = True
+                    break
+                if nlmsg_type == _NLMSG_DONE or nlmsg_type == _NLMSG_ERROR:
+                    done = True
+                    break
+                if nlmsg_type == _SOCK_DIAG_BY_FAMILY and nlmsg_len >= 32:
+                    _fam, _stype, _state, _pad, ino, _c0, _c1 = struct.unpack_from("=BBBBIII", data, off + 16)
+                    attr_off = off + 32
+                    msg_end = off + nlmsg_len
+                    while attr_off + 4 <= msg_end:
+                        rta_len, rta_type = struct.unpack_from("=HH", data, attr_off)
+                        if rta_len < 4:
+                            break
+                        if rta_type == _UNIX_DIAG_PEER and rta_len >= 8 and attr_off + 8 <= msg_end:
+                            peer_ino = struct.unpack_from("=I", data, attr_off + 4)[0]
+                            if peer_ino:
+                                peers[ino] = peer_ino
+                        attr_off += (rta_len + 3) & ~3
+                off += (nlmsg_len + 3) & ~3
+    except OSError:
+        pass
+    finally:
+        nl.close()
+
+    return peers
+
+
+@dataclass
+class _ProxyChannel:
+    channel_id: int
+    client_sock: Optional[socket.socket]
+    upstream_sock: Optional[socket.socket]
+    client_peer_inode: Optional[int] = None
+    buffered_from_upstream: Deque[Tuple[bytes, List[int]]] = field(default_factory=deque)
+    bytes_c2u: int = 0
+    bytes_u2c: int = 0
+
+
+class WaylandSocketProxy:
+    """Multi-connection stateful AF_UNIX SOCK_STREAM proxy supporting exact CRIU re-attach."""
+
+    def __init__(self, upstream_path: Path, listen_path: Path, name: str = "UnixStreamProxy") -> None:
+        self.upstream_path = Path(upstream_path)
+        self.listen_path = Path(listen_path)
+        self.name = name
+
+        self._lock = threading.Lock()
+        self._wakeup_r, self._wakeup_w = os.pipe()
+        os.set_blocking(self._wakeup_r, False)
+        os.set_blocking(self._wakeup_w, False)
+
+        self._listen_sock: Optional[socket.socket] = None
+        self._channels: Dict[int, _ProxyChannel] = {}
+        self._next_channel_id = 1
+
+        self._paused = False
+        self._reattach_queue: Deque[int] = deque()
+        self._running = False
+        self._thread: Optional[threading.Thread] = None
+        self._connected_event = threading.Event()
+
+    def _wake(self) -> None:
+        try:
+            os.write(self._wakeup_w, b"\x01")
+        except OSError:
+            pass
+
+    def start(self, mode: int = 0o666) -> None:
+        if self._running:
+            return
+        if self.listen_path.exists():
+            self.listen_path.unlink()
+        self.listen_path.parent.mkdir(parents=True, exist_ok=True)
+
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(self.listen_path))
+        os.chmod(self.listen_path, mode)
+        srv.listen(32)
+        srv.setblocking(False)
+        self._listen_sock = srv
+
+        self._running = True
+        self._thread = threading.Thread(target=self._loop, name=self.name, daemon=True)
+        self._thread.start()
+
+    def wait_connected(self, timeout: float = 5.0) -> bool:
+        return self._connected_event.wait(timeout=timeout)
+
+    def refresh_peer_inodes(self, peer_map: Optional[Dict[int, int]] = None) -> Dict[int, int]:
+        """Refresh client_peer_inode on all active channels. Returns {channel_id: client_peer_inode}."""
+        if peer_map is None:
+            peer_map = query_unix_socket_peer_map()
+        resolved: Dict[int, int] = {}
+        with self._lock:
+            for cid, ch in self._channels.items():
+                if ch.client_sock is not None:
+                    try:
+                        local_ino = os.fstat(ch.client_sock.fileno()).st_ino
+                        peer_ino = peer_map.get(local_ino)
+                        if peer_ino:
+                            ch.client_peer_inode = peer_ino
+                    except OSError:
+                        pass
+                if ch.upstream_sock is not None and ch.client_peer_inode is not None:
+                    resolved[cid] = ch.client_peer_inode
+        return resolved
+
+    def get_active_client_peer_inodes(self, peer_map: Optional[Dict[int, int]] = None) -> List[int]:
+        """Return exact client-side socket inodes for all live proxied channels."""
+        resolved = self.refresh_peer_inodes(peer_map=peer_map)
+        return [resolved[cid] for cid in sorted(resolved)]
+
+    def active_channel_count(self) -> int:
+        with self._lock:
+            return sum(1 for ch in self._channels.values() if ch.upstream_sock is not None)
+
+    def pause_for_checkpoint(self, peer_map: Optional[Dict[int, int]] = None) -> None:
+        """Record peer inodes, buffer upstream events, and keep upstream sockets alive across CRIU dump."""
+        self.refresh_peer_inodes(peer_map=peer_map)
+        with self._lock:
+            self._paused = True
+        self._wake()
+
+    def arm_restore_reconnect(self) -> None:
+        """Queue all live upstream channels to re-attach on incoming `criu restore` connect() calls."""
+        with self._lock:
+            self._reattach_queue.clear()
+            for cid in sorted(self._channels):
+                ch = self._channels[cid]
+                if ch.upstream_sock is not None:
+                    self._reattach_queue.append(cid)
+            self._paused = True
+        self._wake()
+
+    def prepare_restore_client_socket(self) -> socket.socket:
+        """Bind a fresh inheritable socketpair to the primary live upstream channel."""
+        proxy_end, client_end = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        proxy_end.setblocking(False)
+        os.set_inheritable(client_end.fileno(), True)
+
+        with self._lock:
+            target_ch: Optional[_ProxyChannel] = None
+            for cid in sorted(self._channels):
+                ch = self._channels[cid]
+                if ch.upstream_sock is not None:
+                    target_ch = ch
+                    break
+            if target_ch is None:
+                proxy_end.close()
+                client_end.close()
+                raise RuntimeError(f"No live upstream channel available on {self.name} to re-attach")
+
+            if target_ch.client_sock is not None:
+                try:
+                    target_ch.client_sock.close()
+                except OSError:
+                    pass
+            target_ch.client_sock = proxy_end
+            self._paused = True
+        self._wake()
+        return client_end
+
+    def prepare_restore_inherit_fds(
+        self,
+        allowed_inodes: Optional[set[int]] = None,
+        nonblock_inodes: Optional[set[int]] = None,
+    ) -> Dict[int, socket.socket]:
+        """Exact 1-to-1 socketpair map `{dumped_client_peer_inode: inheritable_client_socket}`.
+
+        Caller passes each socket's fd to CRIU as `--inherit-fd fd[<fd>]:socket:[<peer_ino>]`
+        (or transfers them over SCM_RIGHTS to a privileged CRIU helper).
+        Preserves `O_NONBLOCK` on `client_end` for sockets listed in `nonblock_inodes`
+        (crucial for libxcb/SDL2/Wayland/PipeWire/D-Bus, since CRIU does not re-apply
+        `O_NONBLOCK` onto inherited fds).
+        After creating each socketpair, updates each channel's `client_peer_inode`
+        to the newly created `client_end`'s inode so back-to-back suspend/resume
+        cycles keep accurate inode mappings.
+        """
+        result: Dict[int, socket.socket] = {}
+        with self._lock:
+            self._reattach_queue.clear()
+            for cid in sorted(self._channels):
+                ch = self._channels[cid]
+                if ch.upstream_sock is None or ch.client_peer_inode is None:
+                    continue
+                old_peer_ino = ch.client_peer_inode
+                if allowed_inodes is not None and old_peer_ino not in allowed_inodes:
+                    continue
+                proxy_end, client_end = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+                proxy_end.setblocking(False)
+                if nonblock_inodes is not None and old_peer_ino in nonblock_inodes:
+                    client_end.setblocking(False)
+                os.set_inheritable(client_end.fileno(), True)
+                if ch.client_sock is not None:
+                    try:
+                        ch.client_sock.close()
+                    except OSError:
+                        pass
+                ch.client_sock = proxy_end
+                try:
+                    ch.client_peer_inode = os.fstat(client_end.fileno()).st_ino
+                except OSError:
+                    pass
+                result[old_peer_ino] = client_end
+            self._paused = True
+        self._wake()
+        return result
+
+    def resume_after_restore(self) -> None:
+        """Flush buffered upstream events and resume normal forwarding."""
+        with self._lock:
+            self._reattach_queue.clear()
+            self._paused = False
+        self._wake()
+
+    def stop(self) -> None:
+        self._running = False
+        self._wake()
+        if self._thread is not None:
+            self._thread.join(timeout=3.0)
+            self._thread = None
+
+        with self._lock:
+            if self._listen_sock is not None:
+                try:
+                    self._listen_sock.close()
+                except OSError:
+                    pass
+                self._listen_sock = None
+            for ch in self._channels.values():
+                for s in (ch.client_sock, ch.upstream_sock):
+                    if s is not None:
+                        try:
+                            s.close()
+                        except OSError:
+                            pass
+                while ch.buffered_from_upstream:
+                    _, fds = ch.buffered_from_upstream.popleft()
+                    _close_fds(fds)
+            self._channels.clear()
+
+        for fd in (self._wakeup_r, self._wakeup_w):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if self.listen_path.exists():
+            try:
+                self.listen_path.unlink()
+            except OSError:
+                pass
+
+    def _flush_channel_locked(self, ch: _ProxyChannel) -> None:
+        if self._paused or ch.client_sock is None:
+            return
+        while ch.buffered_from_upstream:
+            data, fds = ch.buffered_from_upstream[0]
+            try:
+                ch.client_sock.setblocking(True)
+                _send_with_fds(ch.client_sock, data, fds)
+                ch.client_sock.setblocking(False)
+            except OSError:
+                break
+            ch.buffered_from_upstream.popleft()
+            _close_fds(fds)
+
+    def _loop(self) -> None:
+        while self._running:
+            sel = selectors.DefaultSelector()
+            sel.register(self._wakeup_r, selectors.EVENT_READ, ("wake", 0))
+
+            with self._lock:
+                listen_sock = self._listen_sock
+                paused = self._paused
+                channel_snapshot: List[Tuple[int, Optional[socket.socket], Optional[socket.socket]]] = []
+                for cid, ch in list(self._channels.items()):
+                    self._flush_channel_locked(ch)
+                    channel_snapshot.append((cid, ch.client_sock, ch.upstream_sock))
+
+            if listen_sock is not None:
+                sel.register(listen_sock, selectors.EVENT_READ, ("accept", 0))
+            for cid, cli, up in channel_snapshot:
+                if cli is not None and not paused:
+                    try:
+                        sel.register(cli, selectors.EVENT_READ, ("client", cid))
+                    except (OSError, ValueError):
+                        pass
+                if up is not None:
+                    try:
+                        sel.register(up, selectors.EVENT_READ, ("upstream", cid))
+                    except (OSError, ValueError):
+                        pass
+
+            try:
+                events = sel.select(timeout=0.5)
+            except OSError:
+                sel.close()
+                continue
+            sel.close()
+
+            for key, _ in events:
+                tag, cid = key.data
+                if tag == "wake":
+                    try:
+                        while os.read(self._wakeup_r, 64):
+                            pass
+                    except OSError:
+                        pass
+                elif tag == "accept":
+                    self._handle_accept()
+                elif tag == "client":
+                    self._handle_client_readable(cid)
+                elif tag == "upstream":
+                    self._handle_upstream_readable(cid)
+
+    def _handle_accept(self) -> None:
+        assert self._listen_sock is not None
+        while True:
+            try:
+                cli, _ = self._listen_sock.accept()
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    return
+                return
+            cli.setblocking(False)
+
+            peer_ino: Optional[int] = None
+            try:
+                local_ino = os.fstat(cli.fileno()).st_ino
+                peer_ino = query_unix_socket_peer_map().get(local_ino)
+            except OSError:
+                pass
+
+            with self._lock:
+                reattached = False
+                while self._reattach_queue:
+                    target_cid = self._reattach_queue.popleft()
+                    target_ch = self._channels.get(target_cid)
+                    if target_ch is not None and target_ch.upstream_sock is not None:
+                        if target_ch.client_sock is not None:
+                            try:
+                                target_ch.client_sock.close()
+                            except OSError:
+                                pass
+                        target_ch.client_sock = cli
+                        if peer_ino is not None:
+                            target_ch.client_peer_inode = peer_ino
+                        self._connected_event.set()
+                        reattached = True
+                        break
+                if reattached:
+                    continue
+
+            up = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                up.connect(str(self.upstream_path))
+            except OSError:
+                cli.close()
+                up.close()
+                continue
+            up.setblocking(False)
+
+            with self._lock:
+                cid = self._next_channel_id
+                self._next_channel_id += 1
+                self._channels[cid] = _ProxyChannel(
+                    channel_id=cid,
+                    client_sock=cli,
+                    upstream_sock=up,
+                    client_peer_inode=peer_ino,
+                )
+            self._connected_event.set()
+
+    def _handle_client_readable(self, cid: int) -> None:
+        with self._lock:
+            ch = self._channels.get(cid)
+            if ch is None:
+                return
+            cli = ch.client_sock
+            up = ch.upstream_sock
+            paused = self._paused
+        if cli is None or up is None:
+            return
+
+        try:
+            data, fds = _recv_with_fds(cli)
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                return
+            data, fds = b"", []
+
+        if not data and not fds:
+            with self._lock:
+                ch = self._channels.get(cid)
+                if ch is not None and ch.client_sock is cli:
+                    try:
+                        cli.close()
+                    except OSError:
+                        pass
+                    ch.client_sock = None
+                    # If NOT paused for checkpoint, this was a normal client close (e.g., RADV WSI
+                    # closing its temporary connection during FREEZE) -> close upstream too!
+                    if not self._paused and not paused:
+                        if ch.upstream_sock is not None:
+                            try:
+                                ch.upstream_sock.close()
+                            except OSError:
+                                pass
+                            ch.upstream_sock = None
+                        while ch.buffered_from_upstream:
+                            _, bfds = ch.buffered_from_upstream.popleft()
+                            _close_fds(bfds)
+                        self._channels.pop(cid, None)
+            return
+
+        try:
+            up.setblocking(True)
+            _send_with_fds(up, data, fds)
+            up.setblocking(False)
+            with self._lock:
+                ch2 = self._channels.get(cid)
+                if ch2 is not None:
+                    ch2.bytes_c2u += len(data)
+        except OSError:
+            pass
+        finally:
+            _close_fds(fds)
+
+    def _handle_upstream_readable(self, cid: int) -> None:
+        with self._lock:
+            ch = self._channels.get(cid)
+            if ch is None:
+                return
+            cli = ch.client_sock
+            up = ch.upstream_sock
+            paused = self._paused
+        if up is None:
+            return
+
+        try:
+            data, fds = _recv_with_fds(up)
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                return
+            data, fds = b"", []
+
+        if not data and not fds:
+            with self._lock:
+                ch = self._channels.get(cid)
+                if ch is not None and ch.upstream_sock is up:
+                    try:
+                        up.close()
+                    except OSError:
+                        pass
+                    ch.upstream_sock = None
+                    if ch.client_sock is not None:
+                        try:
+                            ch.client_sock.close()
+                        except OSError:
+                            pass
+                        ch.client_sock = None
+                    self._channels.pop(cid, None)
+            return
+
+        with self._lock:
+            ch = self._channels.get(cid)
+            if ch is None:
+                _close_fds(fds)
+                return
+            if self._paused or ch.client_sock is None or paused:
+                ch.buffered_from_upstream.append((data, fds))
+                return
+            target_cli = ch.client_sock
+
+        try:
+            target_cli.setblocking(True)
+            _send_with_fds(target_cli, data, fds)
+            target_cli.setblocking(False)
+            with self._lock:
+                ch2 = self._channels.get(cid)
+                if ch2 is not None:
+                    ch2.bytes_u2c += len(data)
+        except OSError:
+            with self._lock:
+                ch = self._channels.get(cid)
+                if ch is not None:
+                    ch.buffered_from_upstream.append((data, fds))
+                else:
+                    _close_fds(fds)
+            return
+        _close_fds(fds)
+
+
+def find_connected_unix_stream_inodes(pid: int) -> List[int]:
+    """Return socket inodes of connected AF_UNIX SOCK_STREAM fds owned by `pid`."""
+    fd_dir = Path(f"/proc/{pid}/fd")
+    pid_sock_inodes: set[int] = set()
+    if not fd_dir.exists():
+        return []
+    for entry in fd_dir.iterdir():
+        try:
+            target = os.readlink(entry)
+        except OSError:
+            continue
+        if target.startswith("socket:[") and target.endswith("]"):
+            try:
+                pid_sock_inodes.add(int(target[8:-1]))
+            except ValueError:
+                continue
+
+    if not pid_sock_inodes:
+        return []
+
+    connected: List[int] = []
+    try:
+        lines = Path("/proc/net/unix").read_text(encoding="utf-8").splitlines()[1:]
+    except OSError:
+        return []
+
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 7:
+            continue
+        sock_type = parts[4]  # 0001 = SOCK_STREAM
+        state = parts[5]      # 03 = SS_CONNECTED
+        try:
+            inode = int(parts[6])
+        except ValueError:
+            continue
+        if sock_type == "0001" and state == "03" and inode in pid_sock_inodes:
+            connected.append(inode)
+    return connected
+
+
+def find_tree_nonblock_socket_inodes(root_pid: int) -> set[int]:
+    """Return socket inodes across `root_pid` and descendants that have O_NONBLOCK set."""
+    nonblock: set[int] = set()
+    for pid in _collect_process_tree_pids(root_pid):
+        fd_dir = Path(f"/proc/{pid}/fd")
+        fdinfo_dir = Path(f"/proc/{pid}/fdinfo")
+        if not fd_dir.is_dir():
+            continue
+        for entry in fd_dir.iterdir():
+            try:
+                target = os.readlink(entry)
+            except OSError:
+                continue
+            if not (target.startswith("socket:[") and target.endswith("]")):
+                continue
+            try:
+                ino = int(target[8:-1])
+                info = (fdinfo_dir / entry.name).read_text(encoding="utf-8", errors="ignore")
+            except (OSError, ValueError):
+                continue
+            for line in info.splitlines():
+                if line.startswith("flags:"):
+                    try:
+                        flags = int(line.split()[1], 8)
+                        if flags & os.O_NONBLOCK:
+                            nonblock.add(ino)
+                    except (ValueError, IndexError):
+                        pass
+                    break
+    return nonblock
+
+
+def find_tree_connected_unix_stream_inodes(root_pid: int) -> List[int]:
+    """Return all connected AF_UNIX SOCK_STREAM socket inodes across `root_pid` and descendants."""
+    pids = _collect_process_tree_pids(root_pid)
+    seen: set[int] = set()
+    ordered: List[int] = []
+    for pid in pids:
+        for ino in find_connected_unix_stream_inodes(pid):
+            if ino not in seen:
+                seen.add(ino)
+                ordered.append(ino)
+    return ordered
+
+
+def _collect_process_tree_pids(root_pid: int) -> List[int]:
+    children: Dict[int, List[int]] = {}
+    proc = Path("/proc")
+    for entry in proc.iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        try:
+            stat_text = (entry / "stat").read_text(encoding="utf-8", errors="ignore")
+            rparen = stat_text.rfind(")")
+            if rparen < 0:
+                continue
+            ppid = int(stat_text[rparen + 2 :].split()[1])
+            children.setdefault(ppid, []).append(pid)
+        except (OSError, ValueError, IndexError):
+            continue
+    out: List[int] = []
+    queue: Deque[int] = deque([root_pid])
+    while queue:
+        cur = queue.popleft()
+        if cur not in out:
+            out.append(cur)
+            queue.extend(children.get(cur, ()))
+    return out
+
+
+# Generalized alias for proxying Wayland, X11/XWayland, PipeWire, PulseAudio, and D-Bus streams
+UnixStreamProxy = WaylandSocketProxy
+
+
+def create_x11_proxy(
+    upstream_display: str = ":0",
+    proxy_display_num: int = 99,
+) -> tuple[UnixStreamProxy, str]:
+    """Create a stateful X11/XWayland proxy socket at /tmp/.X11-unix/X<proxy_display_num>."""
+    upstream_num = upstream_display.lstrip(":").split(".", 1)[0]
+    upstream_path = Path(f"/tmp/.X11-unix/X{upstream_num}")
+    listen_path = Path(f"/tmp/.X11-unix/X{proxy_display_num}")
+    return (UnixStreamProxy(upstream_path=upstream_path, listen_path=listen_path, name=f"X11Proxy(:{proxy_display_num})"), f":{proxy_display_num}")
+
+
+def create_pipewire_proxy(
+    uid: int,
+    proxy_path: Path,
+    remote_name: str = "pipewire-0",
+) -> UnixStreamProxy:
+    """Create a stateful PipeWire socket proxy for audio stream continuity across CRIU."""
+    upstream_path = Path(f"/run/user/{uid}") / remote_name
+    return UnixStreamProxy(upstream_path=upstream_path, listen_path=proxy_path, name="PipeWireProxy")
+
+
+def _discover_xauthority(uid: int, explicit_path: Optional[str] = None) -> Optional[Path]:
+    if explicit_path:
+        p = Path(explicit_path)
+        if p.is_file():
+            return p
+    run_dir = Path(f"/run/user/{uid}")
+    if run_dir.is_dir():
+        candidates = sorted(run_dir.glob("xauth_*"), key=lambda x: x.stat().st_mtime, reverse=True)
+        if candidates:
+            return candidates[0]
+    home_xauth = Path(os.path.expanduser("~/.Xauthority"))
+    if home_xauth.is_file():
+        return home_xauth
+    return None
+
+
+def build_mirrored_xauthority(
+    source_xauth: Path,
+    dest_xauth: Path,
+    source_display_num: str,
+    proxy_display_num: int,
+) -> Path:
+    """Copy Xauthority entries and mirror `source_display_num` cookies onto `proxy_display_num`."""
+    raw = source_xauth.read_bytes()
+    out = bytearray(raw)
+    src_num_bytes = source_display_num.encode("ascii")
+    dst_num_bytes = str(proxy_display_num).encode("ascii")
+
+    off = 0
+    n = len(raw)
+    while off + 2 <= n:
+        family = struct.unpack_from(">H", raw, off)[0]
+        off += 2
+        fields: List[bytes] = []
+        valid = True
+        for _ in range(4):
+            if off + 2 > n:
+                valid = False
+                break
+            flen = struct.unpack_from(">H", raw, off)[0]
+            off += 2
+            if off + flen > n:
+                valid = False
+                break
+            fields.append(raw[off : off + flen])
+            off += flen
+        if not valid:
+            break
+        addr, num, name, data = fields
+        if num == src_num_bytes:
+            out.extend(struct.pack(">H", family))
+            for item in (addr, dst_num_bytes, name, data):
+                out.extend(struct.pack(">H", len(item)))
+                out.extend(item)
+
+    dest_xauth.parent.mkdir(parents=True, exist_ok=True)
+    dest_xauth.write_bytes(bytes(out))
+    os.chmod(dest_xauth, 0o600)
+    return dest_xauth
+
+
+def _pick_free_x11_display_num(start: int = 90, end: int = 199) -> int:
+    for num in range(start, end + 1):
+        sock_path = Path(f"/tmp/.X11-unix/X{num}")
+        lock_path = Path(f"/tmp/.X{num}-lock")
+        if not sock_path.exists() and not lock_path.exists():
+            return num
+    raise RuntimeError("No free X11 proxy display numbers available in range 90..199")
+
+
+class GameProxyBundle:
+    """Full per-game stateful proxy suite (Wayland + X11 + PipeWire + PulseAudio + D-Bus).
+
+    Run this inside the game's user UID (e.g. `deck`) so `SO_PEERCRED` matches
+    the user's session services (D-Bus, PipeWire, Wayland, Xwayland).
+
+    For cross-process privileged `criu restore` (e.g. root helper invoked via
+    `sudo -n` or Decky Loader), `serve_restore_fds_once()` transfers the exact
+    `{dumped_client_inode: socketpair_fd}` pairs to the root CRIU helper over a
+    private `AF_UNIX` `SCM_RIGHTS` handoff socket.
+    """
+
+    def __init__(
+        self,
+        session_dir: Path,
+        uid: int,
+        upstream_display: str = ":0",
+        upstream_wayland: Optional[str] = None,
+        xauthority: Optional[str] = None,
+    ) -> None:
+        self.session_dir = Path(session_dir)
+        self.uid = uid
+        self.upstream_display = upstream_display or ":0"
+        self.upstream_wayland = upstream_wayland or os.environ.get("WAYLAND_DISPLAY") or "wayland-0"
+        self.xauthority_src = _discover_xauthority(uid, xauthority or os.environ.get("XAUTHORITY"))
+
+        self.proxies: Dict[str, UnixStreamProxy] = {}
+        self.proxy_display: Optional[str] = None
+        self.proxy_display_num: Optional[int] = None
+        self.mirrored_xauth: Optional[Path] = None
+        self.env_overrides: Dict[str, str] = {}
+        self._started = False
+
+    def start(self) -> Dict[str, str]:
+        if self._started:
+            return dict(self.env_overrides)
+
+        self.session_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.session_dir, 0o755)
+        env: Dict[str, str] = {}
+
+        # 1. Wayland proxy
+        wl_up = (
+            Path(self.upstream_wayland)
+            if self.upstream_wayland.startswith("/")
+            else Path(f"/run/user/{self.uid}") / self.upstream_wayland
+        )
+        if wl_up.exists():
+            wl_listen = self.session_dir / "wayland-0"
+            wl_proxy = UnixStreamProxy(wl_up, wl_listen, name="WaylandProxy")
+            wl_proxy.start(mode=0o666)
+            self.proxies["wayland"] = wl_proxy
+            env["WAYLAND_DISPLAY"] = str(wl_listen)
+
+        # 2. X11 / XWayland proxy + mirrored Xauthority cookie
+        up_num = self.upstream_display.lstrip(":").split(".", 1)[0]
+        x11_up = Path(f"/tmp/.X11-unix/X{up_num}")
+        if x11_up.exists():
+            proxy_num = _pick_free_x11_display_num()
+            x11_proxy, display_val = create_x11_proxy(self.upstream_display, proxy_num)
+            x11_proxy.start(mode=0o666)
+            self.proxies["x11"] = x11_proxy
+            self.proxy_display = display_val
+            self.proxy_display_num = proxy_num
+            env["DISPLAY"] = display_val
+            if self.xauthority_src is not None:
+                self.mirrored_xauth = build_mirrored_xauthority(
+                    source_xauth=self.xauthority_src,
+                    dest_xauth=self.session_dir / "xauthority",
+                    source_display_num=up_num,
+                    proxy_display_num=proxy_num,
+                )
+                env["XAUTHORITY"] = str(self.mirrored_xauth)
+
+        # 3. PipeWire proxy
+        pw_up = Path(f"/run/user/{self.uid}/pipewire-0")
+        if pw_up.exists():
+            pw_dir = self.session_dir / "pw"
+            pw_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(pw_dir, 0o755)
+            pw_proxy = UnixStreamProxy(pw_up, pw_dir / "pipewire-0", name="PipeWireProxy")
+            pw_proxy.start(mode=0o666)
+            self.proxies["pipewire"] = pw_proxy
+            env["PIPEWIRE_RUNTIME_DIR"] = str(pw_dir)
+            env["PIPEWIRE_REMOTE"] = "pipewire-0"
+
+        # 4. PulseAudio proxy (for games using libpulse / pipewire-pulse)
+        pa_up = Path(f"/run/user/{self.uid}/pulse/native")
+        if pa_up.exists():
+            pa_listen = self.session_dir / "pulse-native"
+            pa_proxy = UnixStreamProxy(pa_up, pa_listen, name="PulseProxy")
+            pa_proxy.start(mode=0o666)
+            self.proxies["pulse"] = pa_proxy
+            env["PULSE_SERVER"] = f"unix:{pa_listen}"
+
+        # 5. D-Bus Session Bus proxy
+        dbus_sess_up = Path(f"/run/user/{self.uid}/bus")
+        if dbus_sess_up.exists():
+            dbus_sess_listen = self.session_dir / "dbus-session.sock"
+            dbus_sess_proxy = UnixStreamProxy(dbus_sess_up, dbus_sess_listen, name="DBusSessionProxy")
+            dbus_sess_proxy.start(mode=0o666)
+            self.proxies["dbus_session"] = dbus_sess_proxy
+            env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={dbus_sess_listen}"
+
+        # 6. D-Bus System Bus proxy
+        dbus_sys_up = Path("/run/dbus/system_bus_socket")
+        if dbus_sys_up.exists():
+            dbus_sys_listen = self.session_dir / "dbus-system.sock"
+            dbus_sys_proxy = UnixStreamProxy(dbus_sys_up, dbus_sys_listen, name="DBusSystemProxy")
+            dbus_sys_proxy.start(mode=0o666)
+            self.proxies["dbus_system"] = dbus_sys_proxy
+            env["DBUS_SYSTEM_BUS_ADDRESS"] = f"unix:path={dbus_sys_listen}"
+
+        self.env_overrides = env
+        self._started = True
+        return dict(env)
+
+    def pause_all(self) -> Dict[str, List[int]]:
+        """Pause all proxies for checkpoint and return `{proxy_name: [client_peer_inodes]}`."""
+        peer_map = query_unix_socket_peer_map()
+        summary: Dict[str, List[int]] = {}
+        for name, proxy in self.proxies.items():
+            proxy.pause_for_checkpoint(peer_map=peer_map)
+            summary[name] = proxy.get_active_client_peer_inodes(peer_map=peer_map)
+        return summary
+
+    def get_all_proxied_client_inodes(self) -> List[int]:
+        peer_map = query_unix_socket_peer_map()
+        seen: set[int] = set()
+        out: List[int] = []
+        for proxy in self.proxies.values():
+            for ino in proxy.get_active_client_peer_inodes(peer_map=peer_map):
+                if ino not in seen:
+                    seen.add(ino)
+                    out.append(ino)
+        return out
+
+    def arm_restore_all(self) -> None:
+        for proxy in self.proxies.values():
+            proxy.arm_restore_reconnect()
+
+    def prepare_restore_inherit_fds(
+        self,
+        allowed_inodes: Optional[set[int]] = None,
+        nonblock_inodes: Optional[set[int]] = None,
+    ) -> Tuple[Dict[int, socket.socket], List[str], List[int]]:
+        """Prepare exact 1-to-1 socketpairs across all proxies for `criu restore --inherit-fd`.
+
+        Returns:
+            (inode_to_socket, criu_extra_args, pass_fds)
+        """
+        inode_to_sock: Dict[int, socket.socket] = {}
+        criu_args: List[str] = []
+        pass_fds: List[int] = []
+
+        for proxy in self.proxies.values():
+            pairs = proxy.prepare_restore_inherit_fds(
+                allowed_inodes=allowed_inodes,
+                nonblock_inodes=nonblock_inodes,
+            )
+            for client_ino, cli_sock in pairs.items():
+                fd = cli_sock.fileno()
+                inode_to_sock[client_ino] = cli_sock
+                criu_args.extend(["--inherit-fd", f"fd[{fd}]:socket:[{client_ino}]"])
+                pass_fds.append(fd)
+
+        return inode_to_sock, criu_args, pass_fds
+
+    def start_fd_handoff_server(
+        self,
+        inode_to_sock: Dict[int, socket.socket],
+        handoff_path: Optional[Path] = None,
+    ) -> Tuple[Path, threading.Thread]:
+        """Serve `{inode: fd}` over SCM_RIGHTS to one privileged CRIU restore helper connection."""
+        path = handoff_path or (self.session_dir / "fd-handoff.sock")
+        if path.exists():
+            path.unlink()
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(path))
+        os.chmod(path, 0o600)
+        srv.listen(1)
+        srv.settimeout(30.0)
+
+        def _serve() -> None:
+            try:
+                conn, _ = srv.accept()
+                try:
+                    inodes = sorted(inode_to_sock.keys())
+                    fds = [inode_to_sock[ino].fileno() for ino in inodes]
+                    payload = json.dumps({"inodes": inodes}).encode("utf-8")
+                    _send_with_fds(conn, payload, fds)
+                    # Wait for helper EOF so fds remain referenced until received
+                    conn.settimeout(15.0)
+                    try:
+                        conn.recv(16)
+                    except OSError:
+                        pass
+                finally:
+                    conn.close()
+            except OSError:
+                pass
+            finally:
+                srv.close()
+                for s in inode_to_sock.values():
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
+                if path.exists():
+                    try:
+                        path.unlink()
+                    except OSError:
+                        pass
+
+        thread = threading.Thread(target=_serve, name="FdHandoffServer", daemon=True)
+        thread.start()
+        return path, thread
+
+    def resume_all(self) -> None:
+        for proxy in self.proxies.values():
+            proxy.resume_after_restore()
+
+    def stop_all(self) -> None:
+        for proxy in self.proxies.values():
+            proxy.stop()
+        self.proxies.clear()
+        self._started = False
+        if self.session_dir.exists():
+            shutil.rmtree(self.session_dir, ignore_errors=True)
+
+
+def receive_handoff_fds(handoff_path: Path, timeout: float = 15.0) -> Tuple[List[int], List[int]]:
+    """Client side for a privileged CRIU helper: receive `(inodes, inheritable_fds)` over SCM_RIGHTS."""
+    cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    cli.settimeout(timeout)
+    cli.connect(str(handoff_path))
+    try:
+        data, fds = _recv_with_fds(cli)
+        meta = json.loads(data.decode("utf-8"))
+        inodes: List[int] = [int(x) for x in meta.get("inodes", [])]
+        if len(inodes) != len(fds):
+            _close_fds(fds)
+            raise RuntimeError(f"FD handoff mismatch: expected {len(inodes)} fds, received {len(fds)}")
+        for fd in fds:
+            os.set_inheritable(fd, True)
+        return inodes, fds
+    finally:
+        cli.close()

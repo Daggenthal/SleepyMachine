@@ -1,0 +1,22 @@
+{
+  "file_format_version": "1.1.2",
+  "layer": {
+    "name": "VK_LAYER_STEAM_QUICK_RESUME",
+    "type": "GLOBAL",
+    "library_path": "@SQR_MANIFEST_LIB_PATH@",
+    "api_version": "1.4.303",
+    "implementation_version": "1",
+    "description": "SteamOS Quick Resume implicit Vulkan layer for GPU/VRAM freeze and thaw",
+    "functions": {
+      "vkNegotiateLoaderLayerInterfaceVersion": "sqr_vkNegotiateLoaderLayerInterfaceVersion",
+      "vkGetInstanceProcAddr": "sqr_vkGetInstanceProcAddr",
+      "vkGetDeviceProcAddr": "sqr_vkGetDeviceProcAddr"
+    },
+    "enable_environment": {
+      "STEAM_QUICK_RESUME": "1"
+    },
+    "disable_environment": {
+      "STEAM_QUICK_RESUME_DISABLE": "1"
+    }
+  }
+}
