@@ -23,19 +23,27 @@
   - Placed **Suspended Games** below it inside a **collapsible menu** (collapsed by default; shows game count + total snapshot size and expands/collapses on one button press).
   - Verified `tsc --noEmit` + Rollup build (**0 errors**) and repackaged `dist/SleepyMachine-decky.zip` (ready for **Decky → Settings → Developer → Install Plugin from ZIP**).
 
-### Next-Session Pickup Checklist (Known Issues & High-Value Improvements):
+### Next-Session Pickup Checklist
+
+#### Phase 1 — Stability & Graphics Fixes (Do First):
 1. **Fix `vkWaitForPresentKHR` / `vkWaitForPresent2KHR -> VK_ERROR_DEVICE_LOST (-4)` log spam:**
    - Observed 1,167× in `Torchlight III` (DXVK, even before freeze) and ~15× in `DS:A` (VKD3D-Proton right after THAW swapchain recreate). Non-fatal (65–170 FPS unaffected) but spams logs and disrupts frame pacing under `DISABLE_GAMESCOPE_WSI=1` + `X11Proxy`. Investigate Mesa X11 WSI `VK_KHR_present_wait`/`present_wait2` behavior or cleanly filter/handle the extension in `vk_layer/src/dispatch_hooks.cpp`.
-2. **Investigate Intermittent Character Texture Corruption in `DS:A` (cape/clothes/legs, fixed by character swap):**
+2. **Fix Intermittent Character Texture Corruption in `DS:A` (cape/clothes/legs, fixed by character swap):**
    - Visual signature: neon green/magenta/black striped tiled VRAM on specific character textures while world/UI remain intact.
-   - Suspects to check in `vk_layer/`:
-     a) **Discarded pre-freeze upload/copy/skin-cache CBs** (`executable=133, discarded=133` in `DS:A`): consider draining/replaying pure `COPY`/transfer/compute CBs or waiting for transfer queues before freezing, or selectively preserving copy commands.
+   - Suspects to fix/verify in `vk_layer/`:
+     a) **Discarded pre-freeze upload/copy/skin-cache CBs** (`executable=133, discarded=133` in `DS:A`): drain/preserve pure `COPY`/transfer/compute CBs or wait for transfer queues before freezing so mid-stream textures aren't dropped.
      b) **Sparse memory bindings (`vkQueueBindSparse`)** for DX12 Reserved/Tiled Resources & Virtual Texturing (currently unhooked/unreplayed on `THAW`).
      c) **`VkMemoryDedicatedAllocateInfo` preservation** on `THAW` `vkAllocateMemory` (`vk_layer/src/vram_eviction.cpp:2217`) so RADV DCC/tiling metadata matches dedicated allocations.
 3. **Prune/Deduplicate X11 Window Tracking Across Cycles:**
    - Detected X11 window count grew across cycles (`DS:A`: `17 → 18 → 35`; `TurretGirls`: `21 → 27`). Deduplicate/filter destroyed or unmapped windows in `x11_window.py`.
-4. **High-Impact Quality-of-Life Ideas (see discussion):**
-   - **Auto-Suspend on SteamOS System Sleep / Low Battery** (systemd sleep hook / inhibitor so games aren't lost on reboot/power-off), **Quick-Resume Hotkey / One-Tap Suspend** (e.g. from QAM header), **Per-Game Compatibility Profiles / Blacklist**, **Snapshot Integrity / Thumbnail Preview** (capture last frame for suspended game cards), and **Persistent Snapshot Survival Across Full Reboot** (warm-resume or clear stale session cleanup on boot).
+
+#### Phase 2 — Console-Feel UX & Reliability Features (After Phase 1):
+1. **Auto-Suspend Before Shutdown / Reboot / Critical Battery:** Lightweight `systemd` sleep/shutdown/battery hook that automatically suspends any running SleepyMachine game before power-off or low-battery sleep so progress is never lost.
+2. **Last-Frame Screenshot Thumbnails on Suspended Game Cards:** Capture a small JPEG thumbnail right before `FREEZE` and display it inside the collapsible **Suspended Games** menu so users see the exact moment they paused.
+3. **Auto-LRU Quota Eviction (Optional Toggle + Prompt):** When the NVMe snapshot quota is full, offer an optional "Auto-discard oldest suspended game when full" setting (plus a clear quota-full prompt) for seamless Xbox-style Quick Resume.
+4. **Survive Full Reboot (or Clean Boot Reconciliation):** Reconcile `/tmp/sleepymachine-sessions/` vs persistent NVMe snapshots after a reboot — either cold-resuming snapshots from disk by rebuilding proxies cleanly, or clearly surfacing stale snapshots for 1-click cleanup.
+5. **Gamepad Shortcut / Controller Quick-Suspend:** Optional controller chord (or 1-press top action) to sleep the active game without navigating menus.
+6. **Everyday-Play Logging Defaults & Auto-Rotation:** Keep `Live Game-State Logging` opt-in for diagnostics and enforce a small automatic log rotation/size cap so normal gameplay stays zero-overhead and disk-friendly.
 
 ---
 
