@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import os
+import platform
 import shutil
+import subprocess
 import sys
+import time
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -27,13 +31,23 @@ from quick_resume_daemon.health_guard import (
     check_same_app_conflict,
     check_thermal_and_fan_health,
     cleanup_orphaned_snapshots,
+    clear_persistent_logs,
     find_orphaned_snapshots,
+    find_running_steam_games,
     get_persistent_log_dir,
+    list_persistent_logs,
+    read_log_tail,
 )
 from quick_resume_daemon.ipc_client import LayerIpcClient
 from quick_resume_daemon.orchestrator import QuickResumeOrchestrator
 from quick_resume_daemon.session_server import RemoteCriuSessionClient, discover_remote_sessions
 from quick_resume_daemon.snapshot_store import SnapshotStore
+from quick_resume_daemon.steam_library import (
+    LaunchOptionsManager,
+    ManagedLaunchRecord,
+    SteamLibraryScanner,
+    resolve_wrapper_path,
+)
 from quick_resume_daemon.storage_manager import benchmark_directory, inspect_storage
 from quick_resume_daemon.vram_monitor import query_system_memory
 
@@ -109,9 +123,46 @@ class Plugin:
                 str(user_home / ".local" / "share" / "steam-quick-resume" / "snapshots"),
             )
         )
+        self._user_home = user_home
         self._store = SnapshotStore(default_root)
-        self._guard = AntiCheatGuard()
+        awacy_path = self._store.root_dir.parent / "awacy_games.json"
+        self._guard = AntiCheatGuard(
+            awacy_db_path=awacy_path if awacy_path.is_file() else None
+        )
         self._orchestrator = QuickResumeOrchestrator(store=self._store, guard=self._guard)
+        self._launch_manager = LaunchOptionsManager(
+            ledger_path=self._store.root_dir.parent / "managed_launch_options.json",
+            user_home=user_home,
+        )
+        self._library_scanner = SteamLibraryScanner(
+            guard=self._guard,
+            launch_manager=self._launch_manager,
+            user_home=user_home,
+        )
+        self._wrapper_path = resolve_wrapper_path(
+            plugin_dir=_PLUGIN_DIR,
+            user_home=user_home,
+        )
+        self._log_dir = get_persistent_log_dir(create=True)
+        self._backend_log = self._log_dir / "decky-backend.log"
+        self._dlog("SleepyMachine Decky backend initialized")
+
+    def _dlog(self, msg: str) -> None:
+        line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n"
+        try:
+            self._log_dir.mkdir(parents=True, exist_ok=True)
+            with self._backend_log.open("a", encoding="utf-8") as lf:
+                lf.write(line)
+                lf.flush()
+            # Keep backend log readable by normal user when Decky runs as root
+            if os.geteuid() == 0:
+                try:
+                    st = self._user_home.stat()
+                    os.chown(self._backend_log, st.st_uid, st.st_gid)
+                except OSError:
+                    pass
+        except OSError:
+            pass
 
     async def _main(self) -> None:
         pass
@@ -228,14 +279,25 @@ class Plugin:
 
     async def get_dashboard(self) -> Dict[str, Any]:
         """Single-shot state load for the Decky QAM panel."""
+        managed_records = self._launch_manager.list_records()
+        enabled_managed = sum(1 for r in managed_records.values() if r.enabled)
+        remote_sessions = discover_remote_sessions()
+        running_cls = find_running_steam_games(remote_sessions=remote_sessions)
         return {
             "memory": self._build_memory_dict(),
             "storage": self._build_storage_dict(),
             "health": self._build_health_dict(),
             "config": asdict(self._store.config),
             "slots": self._build_slots_dict(),
-            "remote_sessions": discover_remote_sessions(),
+            "remote_sessions": remote_sessions,
             "running_games": self._discover_running_games_sync(),
+            "unmanaged_running_games": running_cls["unmanaged_running"],
+            "managed_games_summary": {
+                "enabled_count": enabled_managed,
+                "tracked_count": len(managed_records),
+                "wrapper_path": self._wrapper_path,
+                "wrapper_exists": Path(self._wrapper_path).is_file(),
+            },
         }
 
     async def get_system_memory(self) -> Dict[str, Any]:
@@ -257,11 +319,33 @@ class Plugin:
         quota_bytes: Optional[int] = None,
         compression: Optional[str] = None,
         developer_options_enabled: Optional[bool] = None,
+        background_compression: Optional[bool] = None,
+        auto_suspend_on_switch: Optional[bool] = None,
+        verbose_logging: Optional[bool] = None,
+        live_logging: Optional[bool] = None,
     ) -> Dict[str, Any]:
         cfg = self._store.update_config(
             quota_bytes=quota_bytes,
             compression=compression,
             developer_options_enabled=developer_options_enabled,
+            background_compression=background_compression,
+            auto_suspend_on_switch=auto_suspend_on_switch,
+            verbose_logging=verbose_logging,
+            live_logging=live_logging,
+        )
+        if live_logging is not None:
+            for sess in discover_remote_sessions():
+                sp = sess.get("sock_path")
+                if not sp:
+                    continue
+                try:
+                    RemoteCriuSessionClient(Path(str(sp)), timeout=3.0).set_live_logging(bool(live_logging))
+                except OSError:
+                    pass
+        self._dlog(
+            f"Config updated: compression={cfg.compression} bg_comp={cfg.background_compression} "
+            f"auto_switch={cfg.auto_suspend_on_switch} verbose={cfg.verbose_logging} "
+            f"live={cfg.live_logging} dev={cfg.developer_options_enabled}"
         )
         return asdict(cfg)
 
@@ -306,37 +390,309 @@ class Plugin:
     async def check_resume_preflight(
         self, app_id: str, required_raw_bytes: int = 0, exclude_sock_path: str = ""
     ) -> Dict[str, Any]:
+        remote_sessions = discover_remote_sessions()
         conflict = check_same_app_conflict(
             app_id=app_id,
+            remote_sessions=remote_sessions,
             exclude_sock_path=Path(exclude_sock_path) if exclude_sock_path else None,
         )
+        other = find_running_steam_games(remote_sessions=remote_sessions, exclude_app_id=app_id)
+        other_managed = other["managed_running"]
+        other_unmanaged = other["unmanaged_running"]
         mem = check_resume_memory_headroom(required_raw_bytes)
         health = check_thermal_and_fan_health()
-        allowed = (not conflict.has_running_conflict) and mem.allowed and health.fan_control_healthy
+
         reasons: List[str] = []
         if conflict.has_running_conflict:
             reasons.append(conflict.reason)
-        if not mem.allowed:
+        if other_unmanaged:
+            titles = ", ".join(g["title"] for g in other_unmanaged[:2])
+            reasons.append(
+                f"{titles} is currently running without Quick Resume enabled. "
+                "Close it first before resuming (or enable Quick Resume for it in Supported Games)."
+            )
+        if not mem.allowed and not other_managed:
+            # If another managed game is running, auto-suspending it will free its RAM first!
             reasons.append(mem.reason)
         if health.fan_control_present and not health.fan_control_healthy:
             reasons.append(health.fan_control_detail)
+
+        allowed = (
+            (not conflict.has_running_conflict)
+            and (not other_unmanaged)
+            and (mem.allowed or bool(other_managed))
+            and health.fan_control_healthy
+        )
+        will_auto_suspend = bool(other_managed) and self._store.config.auto_suspend_on_switch
+        needs_switch_confirm = bool(other_managed) and not self._store.config.auto_suspend_on_switch
+        if needs_switch_confirm:
+            titles = ", ".join(str(s.get("title", "active game")) for s in other_managed[:2])
+            reasons.append(
+                f"{titles} is currently running. Sleep it first before resuming, or enable Auto-Sleep on Switch."
+            )
+
         return {
             "allowed": allowed,
             "reasons": reasons,
+            "will_auto_suspend": will_auto_suspend,
+            "needs_switch_confirm": needs_switch_confirm,
+            "other_managed_running": [
+                {"app_id": s.get("app_id"), "title": s.get("title"), "sock_path": s.get("sock_path")}
+                for s in other_managed
+            ],
+            "other_unmanaged_running": other_unmanaged,
             "conflict": asdict(conflict),
             "memory": asdict(mem),
             "health": asdict(health),
         }
 
     async def suspend_remote_session(self, sock_path: str, codec: str = "") -> Dict[str, Any]:
-        chosen_codec = codec or self._store.config.compression or "zstd-1"
-        return RemoteCriuSessionClient(Path(sock_path)).suspend(codec=chosen_codec)
+        chosen_codec = codec or self._store.config.compression or "zstd-fast"
+        self._dlog(f"SUSPEND request: sock={Path(sock_path).name} codec={chosen_codec}")
+        res = RemoteCriuSessionClient(Path(sock_path)).suspend(codec=chosen_codec)
+        self._dlog(
+            f"SUSPEND result ({Path(sock_path).name}): ok={res.get('ok')} msg={res.get('message')} "
+            f"err={str(res.get('error_detail', ''))[:300]}"
+        )
+        return res
 
     async def resume_remote_session(self, sock_path: str) -> Dict[str, Any]:
-        return RemoteCriuSessionClient(Path(sock_path)).resume()
+        self._dlog(f"RESUME request: sock={Path(sock_path).name}")
+        res = RemoteCriuSessionClient(Path(sock_path)).resume()
+        self._dlog(
+            f"RESUME result ({Path(sock_path).name}): ok={res.get('ok')} msg={res.get('message')} "
+            f"err={str(res.get('error_detail', ''))[:300]}"
+        )
+        return res
+
+    async def switch_and_resume_session(
+        self,
+        sock_path: str,
+        auto_suspend_running: bool = True,
+    ) -> Dict[str, Any]:
+        """Auto-suspend any other active SleepyMachine game(s) first, then resume `sock_path`."""
+        target = Path(sock_path)
+        remote_sessions = discover_remote_sessions()
+        target_sess = next((s for s in remote_sessions if str(s.get("sock_path")) == str(target)), None)
+        target_app = str(target_sess.get("app_id", "")) if target_sess else ""
+        target_title = str(target_sess.get("title", target.name)) if target_sess else target.name
+
+        other = find_running_steam_games(remote_sessions=remote_sessions, exclude_app_id=target_app)
+        if other["unmanaged_running"]:
+            titles = ", ".join(g["title"] for g in other["unmanaged_running"][:2])
+            msg = f"Cannot resume {target_title} while unmanaged game {titles} is running. Close {titles} first."
+            self._dlog(f"SWITCH BLOCKED: {msg}")
+            return {"ok": False, "message": msg, "error_detail": msg}
+
+        suspended_games: List[str] = []
+        if auto_suspend_running and other["managed_running"]:
+            chosen_codec = self._store.config.compression or "zstd-fast"
+            for active in other["managed_running"]:
+                asock = Path(str(active["sock_path"]))
+                atitle = str(active.get("title", asock.name))
+                self._dlog(f"QUICK SWITCH: auto-suspending {atitle} before resuming {target_title}…")
+                sres = RemoteCriuSessionClient(asock, timeout=120.0).suspend(codec=chosen_codec)
+                if not sres.get("ok"):
+                    msg = f"Quick Switch failed while suspending {atitle}: {sres.get('message')}"
+                    self._dlog(f"QUICK SWITCH ERROR: {msg} | {str(sres.get('error_detail', ''))[:300]}")
+                    return {
+                        "ok": False,
+                        "message": msg,
+                        "error_detail": str(sres.get("error_detail") or sres.get("message") or ""),
+                    }
+                suspended_games.append(atitle)
+
+        self._dlog(f"QUICK SWITCH: resuming {target_title} (auto-suspended={suspended_games})…")
+        rres = RemoteCriuSessionClient(target, timeout=120.0).resume()
+        self._dlog(
+            f"QUICK SWITCH resume result ({target_title}): ok={rres.get('ok')} msg={rres.get('message')}"
+        )
+        rres["auto_suspended_games"] = suspended_games
+        return rres
 
     async def discard_remote_session(self, sock_path: str) -> Dict[str, Any]:
-        return RemoteCriuSessionClient(Path(sock_path)).discard()
+        self._dlog(f"DISCARD request: sock={Path(sock_path).name}")
+        res = RemoteCriuSessionClient(Path(sock_path)).discard()
+        self._dlog(f"DISCARD result ({Path(sock_path).name}): ok={res.get('ok')} msg={res.get('message')}")
+        return res
+
+    def _collect_active_live_game_logs(self) -> List[Dict[str, Any]]:
+        """Return live game.log paths for currently active/suspended remote sessions."""
+        extras: List[Dict[str, Any]] = []
+        for sess in discover_remote_sessions():
+            gpath = str(sess.get("game_log_path") or "")
+            if gpath and Path(gpath).is_file():
+                app_id = str(sess.get("app_id") or "0")
+                sid = str(sess.get("session_id") or "session")
+                extras.append(
+                    {
+                        "name": f"LIVE-{sid}-game.log",
+                        "path": gpath,
+                        "category": "live_game",
+                        "app_id": app_id,
+                    }
+                )
+        return extras
+
+    async def list_logs(self) -> Dict[str, Any]:
+        """List all persistent SleepyMachine logs plus live active game.log streams."""
+        logs = list_persistent_logs(
+            self._log_dir,
+            extra_live_logs=self._collect_active_live_game_logs(),
+        )
+        latest_error = ""
+        for entry in logs[:8]:
+            tail = read_log_tail(Path(entry["path"]), max_lines=40, only_errors=True)
+            if tail.get("last_error"):
+                latest_error = f"[{entry['name']}] {tail['last_error']}"
+                break
+        return {
+            "log_dir": str(self._log_dir),
+            "logs": logs[:45],
+            "latest_error": latest_error,
+            "live_logging": bool(self._store.config.live_logging),
+        }
+
+    async def read_log(
+        self,
+        filename: str = "",
+        max_lines: int = 250,
+        only_errors: bool = False,
+    ) -> Dict[str, Any]:
+        """Read the tail of a persistent or live session log file."""
+        live_extras = self._collect_active_live_game_logs()
+        logs = list_persistent_logs(self._log_dir, extra_live_logs=live_extras)
+        target_path: Optional[Path] = None
+        if filename:
+            safe_name = Path(filename).name
+            live_match = next((e["path"] for e in live_extras if e["name"] == safe_name), None)
+            if live_match and Path(live_match).is_file():
+                target_path = Path(live_match)
+            else:
+                cand = self._log_dir / safe_name
+                if cand.is_file():
+                    target_path = cand
+        if target_path is None and logs:
+            target_path = Path(logs[0]["path"])
+        if target_path is None:
+            return {
+                "ok": False,
+                "name": "",
+                "lines": ["No SleepyMachine logs found yet."],
+                "total_lines": 0,
+                "error_count": 0,
+                "last_error": "",
+                "text": "",
+            }
+        return read_log_tail(target_path, max_lines=max(20, min(1000, int(max_lines))), only_errors=bool(only_errors))
+
+    async def clear_logs(self) -> Dict[str, Any]:
+        """Clear all persistent log files so the current session starts with clean logs."""
+        res = clear_persistent_logs(self._log_dir, clear_tmp_copies=True)
+        self._dlog(
+            f"Logs cleared by user (removed {res['removed_files']} file(s), "
+            f"freed {res['freed_bytes']} bytes) — fresh session log started."
+        )
+        res["message"] = (
+            f"Cleared {res['removed_files']} log file(s). Ready for fresh session logging."
+        )
+        return res
+
+    async def export_diagnostic_report(self) -> Dict[str, Any]:
+        """Bundle hardware, CRIU, session, Vulkan, live telemetry, and Decky logs into one text file."""
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        remote_sessions = discover_remote_sessions()
+        sections: List[str] = []
+        sections.append(f"=== SleepyMachine Diagnostic Report ({time.strftime('%Y-%m-%d %H:%M:%S')}) ===")
+        sections.append(f"Kernel/Platform: {platform.platform()}")
+        sections.append(f"Config: {json.dumps(asdict(self._store.config), indent=2)}")
+        sections.append(f"Health: {json.dumps(self._build_health_dict(), indent=2)}")
+        sections.append(f"Memory: {json.dumps(self._build_memory_dict(), indent=2)}")
+        sections.append(f"Storage: {json.dumps(self._build_storage_dict(), indent=2)}")
+        sections.append(f"Remote Sessions: {json.dumps(remote_sessions, indent=2)}")
+
+        # Include tails of the latest live game.log, live telemetry, CRIU, session, game, wrapper, and decky logs
+        logs = list_persistent_logs(
+            self._log_dir,
+            extra_live_logs=self._collect_active_live_game_logs(),
+        )
+        seen_cats: Dict[str, int] = {}
+        for entry in logs:
+            cat = entry["category"]
+            limit = 3 if cat in ("live", "live_game") else 2
+            if seen_cats.get(cat, 0) >= limit:
+                continue
+            seen_cats[cat] = seen_cats.get(cat, 0) + 1
+            tail = read_log_tail(Path(entry["path"]), max_lines=160 if cat in ("live", "live_game") else 120, only_errors=False)
+            sections.append(f"\n--- LOG: {entry['name']} ({entry['size_bytes']} bytes, errors={tail['error_count']}) ---")
+            sections.append(tail["text"])
+
+        report_text = "\n".join(sections) + "\n"
+        latest_path = self._log_dir / "latest-report.txt"
+        latest_path.write_text(report_text, encoding="utf-8")
+
+        desktop_dir = self._user_home / "Desktop"
+        export_path = (desktop_dir / f"SleepyMachine-Report-{stamp}.txt") if desktop_dir.is_dir() else (self._log_dir / f"report-{stamp}.txt")
+        try:
+            export_path.write_text(report_text, encoding="utf-8")
+        except OSError:
+            export_path = latest_path
+
+        if os.geteuid() == 0:
+            try:
+                st = self._user_home.stat()
+                for p in (latest_path, export_path):
+                    os.chown(p, st.st_uid, st.st_gid)
+            except OSError:
+                pass
+
+        self._dlog(f"Exported diagnostic report to {export_path}")
+        return {
+            "ok": True,
+            "path": str(export_path),
+            "latest_path": str(latest_path),
+            "size_bytes": len(report_text.encode("utf-8")),
+            "text": report_text[-24000:],
+        }
+
+    async def copy_text_to_clipboard(self, text: str) -> Dict[str, Any]:
+        """Copy text to Wayland/X11 clipboard using host clipboard utilities as fallback for Gaming Mode."""
+        payload = str(text or "")
+        if not payload:
+            return {"ok": False, "method": "none", "message": "Nothing to copy"}
+
+        # Detect active user env for wl-copy / xclip
+        env = os.environ.copy()
+        uid = 1000
+        try:
+            uid = self._user_home.stat().st_uid
+        except OSError:
+            pass
+        env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{uid}")
+        env.setdefault("DISPLAY", ":0")
+
+        for tool, args in (
+            ("wl-copy", ["wl-copy"]),
+            ("xclip", ["xclip", "-selection", "clipboard"]),
+            ("xsel", ["xsel", "--clipboard", "--input"]),
+        ):
+            if not shutil.which(tool):
+                continue
+            try:
+                proc = subprocess.run(
+                    args,
+                    input=payload.encode("utf-8"),
+                    env=env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=2.0,
+                )
+                if proc.returncode == 0:
+                    return {"ok": True, "method": tool, "message": f"Copied via {tool}"}
+            except (OSError, subprocess.SubprocessError):
+                continue
+
+        return {"ok": False, "method": "none", "message": "No system clipboard utility available"}
 
     async def check_game_safety(self, app_id: str, game_dir: str = "") -> Dict[str, Any]:
         verdict = self._guard.evaluate(
@@ -368,3 +724,157 @@ class Plugin:
     async def resume_slot(self, slot_id: str) -> Dict[str, Any]:
         res = self._orchestrator.resume_slot(slot_id=slot_id)
         return asdict(res)
+
+    async def get_installed_games(
+        self,
+        force_rescan: bool = False,
+        live_launch_options: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        """Scan installed Steam libraries, classify Anti-Cheat safety, and merge ledger state."""
+        games = self._library_scanner.scan_installed_games(
+            force_rescan=bool(force_rescan),
+            live_launch_options=live_launch_options,
+        )
+        supported_count = sum(1 for g in games if g.supported)
+        enabled_count = sum(1 for g in games if g.enabled)
+        unsupported_count = sum(1 for g in games if not g.supported)
+        return {
+            "wrapper_path": self._wrapper_path,
+            "wrapper_exists": Path(self._wrapper_path).is_file(),
+            "ledger_path": str(self._launch_manager.ledger_path),
+            "counts": {
+                "total": len(games),
+                "supported": supported_count,
+                "enabled": enabled_count,
+                "unsupported": unsupported_count,
+            },
+            "games": [asdict(g) for g in games],
+        }
+
+    async def prepare_enable_game(
+        self,
+        app_id: str,
+        current_launch_options: str = "",
+        title: str = "",
+    ) -> Dict[str, Any]:
+        """Validate anti-cheat safety, merge wrapper non-destructively, and save Before/After."""
+        aid = str(app_id).strip()
+        if not aid or not aid.isdigit():
+            return {"ok": False, "app_id": aid, "message": f"Invalid Steam AppID: {aid!r}"}
+
+        game = self._library_scanner.find_game_by_appid(aid)
+        if game is not None and not game.supported:
+            return {
+                "ok": False,
+                "app_id": aid,
+                "title": game.title,
+                "enabled": False,
+                "blocked_anticheat": True,
+                "anticheat_vendors": list(game.anticheat_vendors),
+                "message": game.support_reason,
+            }
+
+        # Double-check AppID directly against AntiCheatGuard even if game manifest wasn't found
+        verdict = self._guard.evaluate(
+            game_dir=Path(game.install_dir) if game and game.install_dir else None,
+            app_id=aid,
+        )
+        if not verdict.allowed:
+            return {
+                "ok": False,
+                "app_id": aid,
+                "title": title or (game.title if game else f"AppID {aid}"),
+                "enabled": False,
+                "blocked_anticheat": True,
+                "message": verdict.reason,
+            }
+
+        prev = self._launch_manager.get_record(aid)
+        resolved_title = title or (game.title if game else f"AppID {aid}")
+        rec = self._launch_manager.prepare_enable(
+            app_id=aid,
+            title=resolved_title,
+            current_launch_options=current_launch_options or "",
+            wrapper_path=self._wrapper_path,
+        )
+        return {
+            "ok": True,
+            "app_id": aid,
+            "title": rec.title,
+            "enabled": True,
+            "before_launch_options": rec.before_launch_options,
+            "after_launch_options": rec.after_launch_options,
+            "previous_record": asdict(prev) if prev else None,
+            "message": (
+                f"Enabled Quick Resume for {rec.title} (existing launch options preserved)."
+                if rec.before_launch_options.strip()
+                else f"Enabled Quick Resume for {rec.title}."
+            ),
+        }
+
+    async def prepare_disable_game(
+        self,
+        app_id: str,
+        current_launch_options: str = "",
+        title: str = "",
+    ) -> Dict[str, Any]:
+        """Remove ONLY SleepyMachine's wrapper and restore user's original/custom launch options."""
+        aid = str(app_id).strip()
+        if not aid or not aid.isdigit():
+            return {"ok": False, "app_id": aid, "message": f"Invalid Steam AppID: {aid!r}"}
+
+        prev = self._launch_manager.get_record(aid)
+        game = self._library_scanner.find_game_by_appid(aid)
+        resolved_title = title or (game.title if game else (prev.title if prev else f"AppID {aid}"))
+
+        restored, rec = self._launch_manager.prepare_disable(
+            app_id=aid,
+            title=resolved_title,
+            current_launch_options=current_launch_options or "",
+        )
+        return {
+            "ok": True,
+            "app_id": aid,
+            "title": rec.title,
+            "enabled": False,
+            "restored_launch_options": restored,
+            "before_launch_options": rec.before_launch_options,
+            "after_launch_options": rec.after_launch_options,
+            "previous_record": asdict(prev) if prev else None,
+            "message": (
+                f"Disabled Quick Resume for {rec.title} and restored your custom launch options."
+                if restored.strip()
+                else f"Disabled Quick Resume for {rec.title}."
+            ),
+        }
+
+    async def rollback_launch_record(
+        self,
+        app_id: str,
+        previous_record: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        """Roll back ledger state if SteamClient.Apps.SetAppLaunchOptions failed."""
+        aid = str(app_id).strip()
+        prev_obj: Optional[ManagedLaunchRecord] = None
+        if isinstance(previous_record, dict):
+            prev_obj = ManagedLaunchRecord(
+                app_id=str(previous_record.get("app_id", aid)),
+                title=str(previous_record.get("title", "")),
+                enabled=bool(previous_record.get("enabled", False)),
+                before_launch_options=str(previous_record.get("before_launch_options", "")),
+                after_launch_options=str(previous_record.get("after_launch_options", "")),
+                last_restored_launch_options=previous_record.get("last_restored_launch_options"),
+                updated_at=float(previous_record.get("updated_at", 0.0)),
+            )
+        self._launch_manager.restore_record_snapshot(aid, prev_obj)
+        return True
+
+    async def get_launch_options_ledger(self) -> Dict[str, Any]:
+        """Return all saved Before & After launch-option records."""
+        records = self._launch_manager.list_records()
+        return {
+            "wrapper_path": self._wrapper_path,
+            "wrapper_exists": Path(self._wrapper_path).is_file(),
+            "ledger_path": str(self._launch_manager.ledger_path),
+            "records": {aid: asdict(rec) for aid, rec in records.items()},
+        }

@@ -4,13 +4,23 @@
 
 import { callable } from "@decky/api";
 import type {
+  ClearLogsResult,
+  ClipboardResult,
   DaemonConfig,
   DashboardState,
+  DiagnosticReportExport,
   DiagnosticsInfo,
   DiskBenchmarkResult,
   DriveInfo,
+  InstalledGamesResponse,
+  LaunchOptionsLedgerResponse,
+  LogListResponse,
+  LogTailResponse,
+  ManagedLaunchRecord,
   OperationResult,
   OrphanCleanupResult,
+  PrepareDisableGameResult,
+  PrepareEnableGameResult,
   RemoteOperationResult,
   ResumePreflightResult,
   RunningHookedGame,
@@ -38,6 +48,10 @@ export const setConfig = callable<
     quota_bytes?: number | null,
     compression?: string | null,
     developer_options_enabled?: boolean | null,
+    background_compression?: boolean | null,
+    auto_suspend_on_switch?: boolean | null,
+    verbose_logging?: boolean | null,
+    live_logging?: boolean | null,
   ],
   DaemonConfig
 >("set_config");
@@ -68,8 +82,30 @@ export const resumeRemoteSession = callable<[sock_path: string], RemoteOperation
   "resume_remote_session"
 );
 
+export const switchAndResumeSession = callable<
+  [sock_path: string, auto_suspend_running?: boolean],
+  RemoteOperationResult
+>("switch_and_resume_session");
+
 export const discardRemoteSession = callable<[sock_path: string], RemoteOperationResult>(
   "discard_remote_session"
+);
+
+export const listLogs = callable<[], LogListResponse>("list_logs");
+
+export const readLog = callable<
+  [filename?: string, max_lines?: number, only_errors?: boolean],
+  LogTailResponse
+>("read_log");
+
+export const clearLogs = callable<[], ClearLogsResult>("clear_logs");
+
+export const exportDiagnosticReport = callable<[], DiagnosticReportExport>(
+  "export_diagnostic_report"
+);
+
+export const copyTextToClipboard = callable<[text: string], ClipboardResult>(
+  "copy_text_to_clipboard"
 );
 
 export const suspendGame = callable<
@@ -78,3 +114,27 @@ export const suspendGame = callable<
 >("suspend_game");
 
 export const resumeSlot = callable<[slot_id: string], OperationResult>("resume_slot");
+
+export const getInstalledGames = callable<
+  [force_rescan?: boolean, live_launch_options?: Record<string, string> | null],
+  InstalledGamesResponse
+>("get_installed_games");
+
+export const prepareEnableGame = callable<
+  [app_id: string, current_launch_options?: string, title?: string],
+  PrepareEnableGameResult
+>("prepare_enable_game");
+
+export const prepareDisableGame = callable<
+  [app_id: string, current_launch_options?: string, title?: string],
+  PrepareDisableGameResult
+>("prepare_disable_game");
+
+export const rollbackLaunchRecord = callable<
+  [app_id: string, previous_record?: ManagedLaunchRecord | null],
+  boolean
+>("rollback_launch_record");
+
+export const getLaunchOptionsLedger = callable<[], LaunchOptionsLedgerResponse>(
+  "get_launch_options_ledger"
+);

@@ -39,12 +39,15 @@ def get_persistent_log_dir(create: bool = True) -> Path:
     return base
 
 
-def prune_old_logs(log_dir: Optional[Path] = None, keep_latest: int = 25) -> int:
-    """Keep only the `keep_latest` most recent persistent session logs."""
+def prune_old_logs(log_dir: Optional[Path] = None, keep_latest: int = 40) -> int:
+    """Keep only the `keep_latest` most recent persistent session/CRIU logs."""
     d = log_dir or get_persistent_log_dir()
     if not d.is_dir():
         return 0
-    files = sorted(d.glob("session-*.log"), key=lambda p: p.stat().st_mtime, reverse=True)
+    files: List[Path] = []
+    for pat in ("session-*.log", "criu-*.log"):
+        files.extend(d.glob(pat))
+    files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
     removed = 0
     for old in files[keep_latest:]:
         try:
@@ -53,6 +56,208 @@ def prune_old_logs(log_dir: Optional[Path] = None, keep_latest: int = 25) -> int
         except OSError:
             pass
     return removed
+
+
+def list_persistent_logs(
+    log_dir: Optional[Path] = None,
+    extra_live_logs: Optional[Sequence[Dict[str, Any]]] = None,
+) -> List[Dict[str, Any]]:
+    """Return metadata for persistent SleepyMachine log files (newest first)."""
+    d = log_dir or get_persistent_log_dir(create=False)
+    entries: List[Dict[str, Any]] = []
+    if d.is_dir():
+        for p in sorted(d.glob("*.log"), key=lambda x: x.stat().st_mtime, reverse=True):
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            name = p.name
+            if name.startswith("criu-"):
+                category = "criu"
+            elif name.endswith("-game.log"):
+                category = "vulkan_game"
+            elif name.startswith("live-"):
+                category = "live"
+            elif name.startswith("session-"):
+                category = "session"
+            elif name.startswith("decky-"):
+                category = "decky"
+            elif name.startswith("wrap-"):
+                category = "wrapper"
+            else:
+                category = "other"
+            entries.append(
+                {
+                    "name": name,
+                    "path": str(p),
+                    "category": category,
+                    "size_bytes": st.st_size,
+                    "mtime": st.st_mtime,
+                }
+            )
+    if extra_live_logs:
+        seen_paths = {e["path"] for e in entries}
+        for item in extra_live_logs:
+            p = Path(str(item.get("path", "")))
+            if not p.is_file() or str(p) in seen_paths:
+                continue
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            entries.append(
+                {
+                    "name": str(item.get("name") or p.name),
+                    "path": str(p),
+                    "category": str(item.get("category") or "live_game"),
+                    "size_bytes": st.st_size,
+                    "mtime": st.st_mtime,
+                }
+            )
+    entries.sort(key=lambda e: float(e.get("mtime", 0.0)), reverse=True)
+    return entries
+
+
+def clear_persistent_logs(
+    log_dir: Optional[Path] = None,
+    clear_tmp_copies: bool = True,
+) -> Dict[str, Any]:
+    """Delete persistent SleepyMachine log files so the next session starts with a clean slate.
+
+    Never touches active `/tmp/sleepymachine-sess-*` CRIU session directories so running or
+    suspended games can still checkpoint and restore safely.
+    """
+    d = log_dir or get_persistent_log_dir(create=True)
+    removed_files = 0
+    freed_bytes = 0
+    if d.is_dir():
+        for pat in ("*.log", "latest-report.txt", "report-*.txt"):
+            for p in list(d.glob(pat)):
+                if not p.is_file():
+                    continue
+                try:
+                    sz = p.stat().st_size
+                except OSError:
+                    sz = 0
+                try:
+                    p.unlink(missing_ok=True)
+                    removed_files += 1
+                    freed_bytes += sz
+                except OSError:
+                    pass
+    if clear_tmp_copies:
+        for pat in ("sleepymachine-last-*.log",):
+            for p in list(Path("/tmp").glob(pat)):
+                if not p.is_file():
+                    continue
+                try:
+                    sz = p.stat().st_size
+                    p.unlink(missing_ok=True)
+                    removed_files += 1
+                    freed_bytes += sz
+                except OSError:
+                    pass
+    return {
+        "ok": True,
+        "removed_files": removed_files,
+        "freed_bytes": freed_bytes,
+        "log_dir": str(d),
+    }
+
+
+def read_log_tail(
+    log_path: Path,
+    max_lines: int = 250,
+    only_errors: bool = False,
+) -> Dict[str, Any]:
+    """Read the last `max_lines` lines of a log file (optionally filtered to errors/warnings)."""
+    p = Path(log_path)
+    if not p.is_file():
+        return {"ok": False, "name": p.name, "lines": [], "total_lines": 0, "error_count": 0, "text": ""}
+    try:
+        raw_lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError as exc:
+        return {"ok": False, "name": p.name, "lines": [f"Failed to read log: {exc}"], "total_lines": 0, "error_count": 1, "text": ""}
+
+    err_keywords = ("error", "fail", "fatal", "critical", "blocked", "timeout", "timed out", "sigsegv", "warn", "stall")
+    error_lines = [ln for ln in raw_lines if any(k in ln.lower() for k in err_keywords)]
+    selected = error_lines[-max_lines:] if only_errors else raw_lines[-max_lines:]
+    return {
+        "ok": True,
+        "name": p.name,
+        "path": str(p),
+        "lines": selected,
+        "total_lines": len(raw_lines),
+        "error_count": len(error_lines),
+        "last_error": error_lines[-1] if error_lines else "",
+        "text": "\n".join(selected),
+    }
+
+
+def find_running_steam_games(
+    remote_sessions: Optional[List[Dict[str, Any]]] = None,
+    exclude_app_id: str = "",
+) -> Dict[str, List[Dict[str, Any]]]:
+    """Classify currently running games into SleepyMachine-managed vs unmanaged Steam games.
+
+    Returns:
+      {
+        "managed_running": [remote session dicts where state == "RUNNING" and app_id != exclude_app_id],
+        "unmanaged_running": [{"app_id": ..., "title": ..., "pids": [...]}],
+      }
+    """
+    if remote_sessions is None:
+        from .session_server import discover_remote_sessions
+
+        remote_sessions = discover_remote_sessions()
+
+    managed_running: List[Dict[str, Any]] = []
+    managed_app_ids: Set[str] = set()
+    for s in remote_sessions:
+        aid = str(s.get("app_id", "") or "")
+        st = str(s.get("state", "") or "")
+        if aid and st in ("RUNNING", "SUSPENDING"):
+            managed_app_ids.add(aid)
+            if aid != str(exclude_app_id) and st == "RUNNING":
+                managed_running.append(s)
+
+    ignore_comms = {
+        "steam", "steamwebhelper", "reaper", "steam-launch-wr", "steam-runtime-l",
+        "sleepymachine-w", "python3", "python", "bash", "sh", "srt-bwrap",
+        "pressure-vessel", "pv-adverb", "gamescope", "gamescope-wl", "mangoapp",
+        "fossilize_repla", "wineserver", "services.exe", "winedevice.exe",
+        "plugplay.exe", "svchost.exe", "rpcss.exe", "explorer.exe", "conhost.exe",
+        "tabtip.exe", "steam.exe", "xalia.exe", "sleep",
+    }
+    by_app: Dict[str, Dict[str, Any]] = {}
+    proc_root = Path("/proc")
+    if proc_root.is_dir():
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            comm = _read_proc_comm(pid)
+            if not comm or comm.lower() in ignore_comms:
+                continue
+            env = _read_proc_environ_map(pid)
+            aid = (env.get("SteamAppId") or env.get("SteamGameId") or "").strip()
+            if not aid or aid == "0" or not aid.isdigit():
+                continue
+            if aid in managed_app_ids or (exclude_app_id and aid == str(exclude_app_id)):
+                continue
+            # Ignore Steam internal helper AppIDs (e.g. Steamworks Common Redistributables, Proton runtime)
+            if aid in ("228980", "1070560", "1391110", "1628350", "1493710", "1887720", "2348590", "2805730"):
+                continue
+            install_dir = env.get("STEAM_COMPAT_INSTALL_PATH") or ""
+            title = Path(install_dir).name if install_dir and install_dir != "/" else comm
+            rec = by_app.setdefault(aid, {"app_id": aid, "title": title, "pids": []})
+            if len(rec["pids"]) < 8:
+                rec["pids"].append(pid)
+
+    return {
+        "managed_running": managed_running,
+        "unmanaged_running": sorted(by_app.values(), key=lambda x: x["title"].lower()),
+    }
 
 
 @dataclass

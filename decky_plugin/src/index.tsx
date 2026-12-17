@@ -27,6 +27,8 @@ import { FC, useCallback, useEffect, useState } from "react";
 import {
   FaBolt,
   FaExclamationTriangle,
+  FaFileAlt,
+  FaGamepad,
   FaHdd,
   FaMoon,
   FaPause,
@@ -35,6 +37,9 @@ import {
   FaTrash,
   FaWrench,
 } from "react-icons/fa";
+
+import { GameManagerView } from "./GameManagerView";
+import { LogViewerView } from "./LogViewerView";
 
 import {
   checkResumePreflight,
@@ -49,6 +54,7 @@ import {
   setConfig,
   suspendGame,
   suspendRemoteSession,
+  switchAndResumeSession,
 } from "./api";
 import { installSteamPatches, suspendedStore, uninstallSteamPatches } from "./steamPatches";
 import {
@@ -69,8 +75,10 @@ import {
 } from "./types";
 
 const CODEC_OPTIONS = [
-  { data: "zstd-1", label: "Zstd-1 (Balanced — ~2.5-4.5x smaller)" },
-  { data: "lz4", label: "LZ4 (Fastest — minimal CPU)" },
+  { data: "zstd-fast", label: "Zstd-Fast (Recommended — ~3.8 GB/s, 2.5-4.5x smaller)" },
+  { data: "zstd-1", label: "Zstd-1 (Balanced — max space savings)" },
+  { data: "lz4", label: "LZ4 (Minimal CPU)" },
+  { data: "none", label: "Uncompressed Raw (Instant 0ms — largest)" },
 ];
 
 const TimingRow: FC<{ label: string; value: string; highlight?: boolean }> = ({
@@ -213,11 +221,13 @@ const LiveProgressCard: FC<{ title: string; progress: OperationProgress }> = ({ 
 };
 
 const QuickResumeContent: FC = () => {
+  const [view, setView] = useState<"overview" | "games" | "logs">("overview");
   const [dashboard, setDashboard] = useState<DashboardState | null>(null);
   const [diagnostics, setDiagnostics] = useState<DiagnosticsInfo | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [benchmarking, setBenchmarking] = useState<boolean>(false);
+  const [lastErrorMsg, setLastErrorMsg] = useState<string>("");
   const [lastTimings, setLastTimings] = useState<{
     ok: boolean;
     timings?: StageTimingsMs | null;
@@ -269,20 +279,26 @@ const QuickResumeContent: FC = () => {
       body: `Saving ${sess.title} to NVMe — please wait, do not force-close.`,
     });
     try {
-      const codec = dashboard?.config.compression ?? "zstd-1";
+      const codec = dashboard?.config.compression ?? "zstd-fast";
       const res: RemoteOperationResult = await suspendRemoteSession(sess.sock_path, codec);
       setLastTimings({ ok: res.ok, timings: res.timings });
+      if (!res.ok) {
+        setLastErrorMsg(res.error_detail || res.message || "Suspend failed");
+      } else {
+        setLastErrorMsg("");
+      }
       const mbps =
         res.raw_bytes && res.timings?.compress_ms
           ? ` • ${Math.round(res.raw_bytes / 1048576 / (res.timings.compress_ms / 1000))} MB/s`
           : "";
       toaster.toast({
-        title: res.ok ? "🌙 Game Suspended" : "Suspend Failed",
+        title: res.ok ? "🌙 Game Suspended" : "Suspend Failed (See Logs)",
         body: res.ok
-          ? `${sess.title} saved (${formatBytes(res.compressed_bytes ?? 0)}${mbps}). Safe to switch games!`
+          ? `${sess.title} saved (${formatBytes(res.compressed_bytes ?? 0)}${mbps}). Safe to launch or sleep another game!`
           : res.message,
       });
     } catch (err) {
+      setLastErrorMsg(String(err));
       toaster.toast({ title: "Suspend Error", body: String(err) });
     } finally {
       setBusyAction(null);
@@ -290,19 +306,51 @@ const QuickResumeContent: FC = () => {
     }
   };
 
-  const handleResumeRemote = async (sess: RemoteSessionInfo) => {
+  const handleResumeRemote = async (sess: RemoteSessionInfo, forceSwitch = false) => {
     setBusyAction(`resume:${sess.sock_path}`);
     try {
-      // Pre-flight safety checkpoint (same-AppID conflict, RAM headroom, fan-control health)
+      // Pre-flight safety checkpoint (same-AppID conflict, other running games, RAM headroom, fan health)
       const pre = await checkResumePreflight(
         sess.app_id,
         sess.slot_raw_bytes || 0,
         sess.sock_path
       );
       if (!pre.allowed) {
+        setLastErrorMsg(pre.reasons[0] || "Pre-flight safety check failed.");
         toaster.toast({
           title: "Resume Blocked (Safety Check)",
           body: pre.reasons[0] || "Pre-flight safety check failed.",
+        });
+        return;
+      }
+
+      const otherManaged = pre.other_managed_running ?? [];
+      if (otherManaged.length > 0 && (pre.will_auto_suspend || forceSwitch)) {
+        const activeNames = otherManaged.map((g) => g.title).join(", ");
+        toaster.toast({
+          title: "🔄 Quick Switching Games",
+          body: `Putting ${activeNames} to sleep, then resuming ${sess.title}…`,
+        });
+        const res: RemoteOperationResult = await switchAndResumeSession(sess.sock_path, true);
+        setLastTimings({ ok: res.ok, timings: res.timings });
+        if (!res.ok) {
+          setLastErrorMsg(res.error_detail || res.message || "Quick Switch failed");
+        } else {
+          setLastErrorMsg("");
+        }
+        toaster.toast({
+          title: res.ok ? "⚡ Game Resumed" : "Quick Switch Failed (See Logs)",
+          body: res.ok && res.auto_suspended_games?.length
+            ? `Slept ${res.auto_suspended_games.join(", ")} & resumed ${sess.title}!`
+            : res.message,
+        });
+        return;
+      }
+
+      if (pre.needs_switch_confirm && otherManaged.length > 0) {
+        toaster.toast({
+          title: "Another Game Is Running",
+          body: pre.reasons[0] || `Close or sleep ${otherManaged[0].title} before resuming ${sess.title}.`,
         });
         return;
       }
@@ -313,11 +361,17 @@ const QuickResumeContent: FC = () => {
       });
       const res: RemoteOperationResult = await resumeRemoteSession(sess.sock_path);
       setLastTimings({ ok: res.ok, timings: res.timings });
+      if (!res.ok) {
+        setLastErrorMsg(res.error_detail || res.message || "Resume failed");
+      } else {
+        setLastErrorMsg("");
+      }
       toaster.toast({
-        title: res.ok ? "⚡ Game Resumed" : "Resume Failed",
+        title: res.ok ? "⚡ Game Resumed" : "Resume Failed (See Logs)",
         body: res.message,
       });
     } catch (err) {
+      setLastErrorMsg(String(err));
       toaster.toast({ title: "Resume Error", body: String(err) });
     } finally {
       setBusyAction(null);
@@ -416,7 +470,7 @@ const QuickResumeContent: FC = () => {
   const handleQuotaCommit = async (gib: number) => {
     setQuotaSliderGiB(gib);
     try {
-      await setConfig(giBToBytes(gib), null, null);
+      await setConfig(giBToBytes(gib), null, null, null, null, null, null);
       await refresh(false);
     } catch (err) {
       toaster.toast({ title: "Quota Update Failed", body: String(err) });
@@ -425,16 +479,58 @@ const QuickResumeContent: FC = () => {
 
   const handleCodecChange = async (codec: string) => {
     try {
-      await setConfig(null, codec, null);
+      await setConfig(null, codec, null, null, null, null, null);
       await refresh(false);
     } catch (err) {
       toaster.toast({ title: "Compression Update Failed", body: String(err) });
     }
   };
 
+  const handleBgCompressToggle = async (enabled: boolean) => {
+    try {
+      await setConfig(null, null, null, enabled, null, null, null);
+      await refresh(false);
+    } catch (err) {
+      toaster.toast({ title: "Setting Update Failed", body: String(err) });
+    }
+  };
+
+  const handleAutoSwitchToggle = async (enabled: boolean) => {
+    try {
+      await setConfig(null, null, null, null, enabled, null, null);
+      await refresh(false);
+    } catch (err) {
+      toaster.toast({ title: "Setting Update Failed", body: String(err) });
+    }
+  };
+
+  const handleVerboseLogToggle = async (enabled: boolean) => {
+    try {
+      await setConfig(null, null, null, null, null, enabled, null);
+      await refresh(false);
+    } catch (err) {
+      toaster.toast({ title: "Setting Update Failed", body: String(err) });
+    }
+  };
+
+  const handleLiveLogToggle = async (enabled: boolean) => {
+    try {
+      await setConfig(null, null, null, null, null, null, enabled);
+      toaster.toast({
+        title: enabled ? "Live Logging Enabled" : "Live Logging Disabled",
+        body: enabled
+          ? "Live FPS, Vulkan sync/wait telemetry & freeze/hang capture active for running & newly launched games."
+          : "Live telemetry paused.",
+      });
+      await refresh(false);
+    } catch (err) {
+      toaster.toast({ title: "Live Logging Update Failed", body: String(err) });
+    }
+  };
+
   const handleDevToggle = async (enabled: boolean) => {
     try {
-      await setConfig(null, null, enabled);
+      await setConfig(null, null, enabled, null, null, null, null);
       await refresh(enabled);
     } catch (err) {
       toaster.toast({ title: "Developer Options Error", body: String(err) });
@@ -457,6 +553,28 @@ const QuickResumeContent: FC = () => {
     }
   };
 
+  if (view === "games") {
+    return (
+      <GameManagerView
+        onBack={() => {
+          setView("overview");
+          void refresh(false);
+        }}
+      />
+    );
+  }
+
+  if (view === "logs") {
+    return (
+      <LogViewerView
+        onBack={() => {
+          setView("overview");
+          void refresh(false);
+        }}
+      />
+    );
+  }
+
   if (loading || !dashboard) {
     return (
       <PanelSection title="SleepyMachine">
@@ -473,6 +591,11 @@ const QuickResumeContent: FC = () => {
   const remoteSessions = dashboard.remote_sessions ?? [];
   const runningSessions = remoteSessions.filter((s) => s.state === "RUNNING");
   const suspendedSessions = remoteSessions.filter((s) => s.state === "SUSPENDED");
+  const unmanagedRunning = dashboard.unmanaged_running_games ?? [];
+  const autoSwitchEnabled = config.auto_suspend_on_switch !== false;
+  const bgCompressEnabled = config.background_compression !== false;
+  const verboseLogEnabled = config.verbose_logging !== false;
+  const liveLogEnabled = config.live_logging === true;
 
   // Deduplicate legacy running_games / slots already represented by a live remote_session
   const remoteIpcSet = new Set(remoteSessions.map((s) => s.ipc_socket));
@@ -570,7 +693,41 @@ const QuickResumeContent: FC = () => {
         </PanelSection>
       )}
 
-      {/* 1. Suspended Games (Quick Resume Slots) */}
+      {/* 0c. Last Error Banner with 1-Click Jump to Verbose Logs */}
+      {lastErrorMsg && (
+        <PanelSection title="Last Error">
+          <PanelSectionRow>
+            <div
+              style={{
+                width: "100%",
+                padding: "7px 9px",
+                borderRadius: "6px",
+                background: "rgba(239, 68, 68, 0.16)",
+                border: "1px solid rgba(239, 68, 68, 0.55)",
+                fontSize: "10.5px",
+                color: "#fecaca",
+                wordBreak: "break-word",
+              }}
+            >
+              <div style={{ fontWeight: 700, display: "flex", alignItems: "center", gap: "6px" }}>
+                <FaExclamationTriangle /> Operation Error
+              </div>
+              <div style={{ marginTop: "3px", fontFamily: "monospace" }}>
+                {lastErrorMsg.slice(0, 220)}
+              </div>
+            </div>
+          </PanelSectionRow>
+          <PanelSectionRow>
+            <ButtonItem layout="below" onClick={() => setView("logs")}>
+              <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                <FaFileAlt /> Inspect &amp; Copy Full Crash Logs
+              </div>
+            </ButtonItem>
+          </PanelSectionRow>
+        </PanelSection>
+      )}
+
+      {/* 1. Suspended Games (Multi-Game Quick Resume Slots) */}
       <PanelSection
         title={`Suspended Games (${suspendedSessions.length + standaloneSlots.length})`}
       >
@@ -629,9 +786,14 @@ const QuickResumeContent: FC = () => {
                       </div>
                       <div style={{ fontSize: "11px", color: "#b8bcbf", marginTop: "2px" }}>
                         Suspended {when}
-                        {mbpsStr}
+                        {sess.bg_compressing ? " • Compressing in background…" : mbpsStr}
                         {sess.game_on_microsd ? " • MicroSD install (NVMe snapshot)" : ""}
                       </div>
+                      {sess.last_error && (
+                        <div style={{ fontSize: "10px", color: "#fca5a5", marginTop: "3px" }}>
+                          Last error: {sess.last_error.slice(0, 140)}
+                        </div>
+                      )}
                       {devEnabled && sess.last_suspend?.timings && (
                         <StageTimingsCard timings={sess.last_suspend.timings} />
                       )}
@@ -641,13 +803,20 @@ const QuickResumeContent: FC = () => {
                     <ButtonItem
                       layout="below"
                       disabled={busyAction !== null}
-                      onClick={() => void handleResumeRemote(sess)}
+                      onClick={() =>
+                        void handleResumeRemote(
+                          sess,
+                          runningSessions.length > 0 && !autoSwitchEnabled
+                        )
+                      }
                     >
                       <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
                         <FaPlay />{" "}
                         {busyAction === `resume:${sess.sock_path}`
                           ? "Resuming from NVMe…"
-                          : "Resume Game"}
+                          : runningSessions.length > 0
+                            ? `Switch & Resume (Sleeps ${runningSessions[0].title})`
+                            : "Resume Game"}
                       </div>
                     </ButtonItem>
                   </PanelSectionRow>
@@ -721,15 +890,58 @@ const QuickResumeContent: FC = () => {
 
       {/* 2. Running Games Section */}
       <PanelSection title="Running Games">
-        {runningSessions.length === 0 && standaloneRunning.length === 0 ? (
+        {runningSessions.length === 0 &&
+        standaloneRunning.length === 0 &&
+        unmanagedRunning.length === 0 ? (
           <PanelSectionRow>
             <div style={{ fontSize: "12px", color: "#8f98a0" }}>
-              No SleepyMachine-wrapped games currently running. Add{" "}
-              <code>sleepymachine-wrap %command%</code> to a game&apos;s Steam Launch Options.
+              No Quick Resume games currently running. Select supported games below to add
+              SleepyMachine automatically — multiple games can sleep on NVMe simultaneously!
             </div>
           </PanelSectionRow>
         ) : (
           <>
+            {unmanagedRunning.map((ug) => (
+              <div key={`unmanaged-${ug.app_id}`} style={{ width: "100%", marginBottom: "8px" }}>
+                <PanelSectionRow>
+                  <div
+                    style={{
+                      width: "100%",
+                      padding: "7px 9px",
+                      borderRadius: "6px",
+                      background: "rgba(245, 158, 11, 0.12)",
+                      border: "1px solid rgba(251, 191, 36, 0.40)",
+                      fontSize: "11px",
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        fontWeight: 700,
+                        color: "#fde68a",
+                      }}
+                    >
+                      <span>{ug.title}</span>
+                      <span style={{ fontSize: "10px" }}>NOT ENABLED</span>
+                    </div>
+                    <div style={{ color: "#e5e7eb", marginTop: "3px" }}>
+                      Launched without SleepyMachine. Enable it in{" "}
+                      <strong>Supported Games</strong> &amp; relaunch to sleep it alongside other
+                      games (or close it before resuming a sleeping game).
+                    </div>
+                  </div>
+                </PanelSectionRow>
+                <PanelSectionRow>
+                  <ButtonItem layout="below" onClick={() => setView("games")}>
+                    <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                      <FaGamepad /> Enable Quick Resume for {ug.title}
+                    </div>
+                  </ButtonItem>
+                </PanelSectionRow>
+              </div>
+            ))}
             {runningSessions.map((sess) => (
               <div key={sess.session_id} style={{ width: "100%", marginBottom: "8px" }}>
                 <PanelSectionRow>
@@ -827,6 +1039,38 @@ const QuickResumeContent: FC = () => {
         )}
       </PanelSection>
 
+      {/* 2b. Game Library Auto-Launch Selector (Anti-Cheat Safe) */}
+      <PanelSection title="Supported Games (Auto-Launch)">
+        <PanelSectionRow>
+          <div style={{ width: "100%", fontSize: "11px", color: "#b8bcbf" }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <span>
+                <FaGamepad style={{ marginRight: "5px", verticalAlign: "middle" }} />
+                Selected Games
+              </span>
+              <span style={{ color: "#67c1f5", fontWeight: 600 }}>
+                {dashboard.managed_games_summary?.enabled_count ?? 0} enabled
+              </span>
+            </div>
+            <div style={{ color: "#8f98a0", marginTop: "3px" }}>
+              Anti-cheat games are automatically blocked. Existing custom launch options are saved
+              (Before &amp; After) and never overwritten.
+            </div>
+          </div>
+        </PanelSectionRow>
+        <PanelSectionRow>
+          <ButtonItem
+            layout="below"
+            disabled={busyAction !== null}
+            onClick={() => setView("games")}
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+              <FaGamepad /> Select &amp; Filter Supported Games
+            </div>
+          </ButtonItem>
+        </PanelSectionRow>
+      </PanelSection>
+
       {/* 3. Storage Allocation, NVMe Tip & Disk Speed Check */}
       <PanelSection title="Storage & Compression">
         <PanelSectionRow>
@@ -884,6 +1128,24 @@ const QuickResumeContent: FC = () => {
         </PanelSectionRow>
 
         <PanelSectionRow>
+          <ToggleField
+            label="Zero-Wait Background Compression"
+            description="Close the game immediately after dump and compress on NVMe in the background (~40% faster sleep)"
+            checked={bgCompressEnabled}
+            onChange={(v) => void handleBgCompressToggle(v)}
+          />
+        </PanelSectionRow>
+
+        <PanelSectionRow>
+          <ToggleField
+            label="Auto-Sleep Active Game on Resume"
+            description="Automatically put the running game to sleep when resuming another sleeping game"
+            checked={autoSwitchEnabled}
+            onChange={(v) => void handleAutoSwitchToggle(v)}
+          />
+        </PanelSectionRow>
+
+        <PanelSectionRow>
           <ButtonItem
             layout="below"
             disabled={benchmarking}
@@ -927,6 +1189,32 @@ const QuickResumeContent: FC = () => {
             </div>
           </PanelSectionRow>
         )}
+
+        <PanelSectionRow>
+          <ToggleField
+            label="Verbose Crash & CRIU Logging"
+            description="Save full CRIU dump/restore, Vulkan layer & Decky logs for instant troubleshooting"
+            checked={verboseLogEnabled}
+            onChange={(v) => void handleVerboseLogToggle(v)}
+          />
+        </PanelSectionRow>
+
+        <PanelSectionRow>
+          <ToggleField
+            label="Live Game-State Logging (Catch Hangs)"
+            description="Continuously log FPS, Vulkan waits/semaphores, X11/audio traffic & thread wchan snapshots during play, freeze & resume"
+            checked={liveLogEnabled}
+            onChange={(v) => void handleLiveLogToggle(v)}
+          />
+        </PanelSectionRow>
+
+        <PanelSectionRow>
+          <ButtonItem layout="below" onClick={() => setView("logs")}>
+            <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+              <FaFileAlt /> View, Clear, Copy &amp; Export Logs
+            </div>
+          </ButtonItem>
+        </PanelSectionRow>
 
         <PanelSectionRow>
           <ToggleField

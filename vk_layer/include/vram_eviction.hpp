@@ -8,6 +8,8 @@
 
 namespace sqr {
 
+void close_owned_surface_connections(void*& owned_xcb, void*& owned_xlib);
+
 class VramEvictionController {
 public:
     static VramEvictionController& instance();
@@ -19,15 +21,20 @@ public:
 private:
     VramEvictionController() = default;
 
-    struct StagingContext {
-        VkQueue queue = VK_NULL_HANDLE;
-        uint32_t queue_family_index = 0;
-        VkCommandPool cmd_pool = VK_NULL_HANDLE;
+    struct StagingSlot {
         VkCommandBuffer cmd_buf = VK_NULL_HANDLE;
         VkFence fence = VK_NULL_HANDLE;
         VkBuffer staging_buf = VK_NULL_HANDLE;
         VkDeviceMemory staging_mem = VK_NULL_HANDLE;
         void* mapped_ptr = nullptr;
+    };
+
+    struct StagingContext {
+        VkQueue queue = VK_NULL_HANDLE;
+        uint32_t queue_family_index = 0;
+        VkCommandPool cmd_pool = VK_NULL_HANDLE;
+        StagingSlot slots[2]{};
+        uint32_t slot_count = 0;
         VkDeviceSize staging_size = 0;
         bool is_host_coherent = false;
     };

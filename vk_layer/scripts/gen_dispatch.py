@@ -147,6 +147,8 @@ HAND_WRITTEN_HOOKS: Set[str] = {
     "vkGetFenceStatus",
     "vkCreateSemaphore",
     "vkDestroySemaphore",
+    "vkWaitSemaphores",
+    "vkWaitSemaphoresKHR",
     "vkCreateQueryPool",
     "vkDestroyQueryPool",
     "vkCreateEvent",
@@ -155,7 +157,13 @@ HAND_WRITTEN_HOOKS: Set[str] = {
     "vkDestroySwapchainKHR",
     "vkGetSwapchainImagesKHR",
     "vkAcquireNextImageKHR",
+    "vkAcquireNextImage2KHR",
     "vkQueuePresentKHR",
+    "vkReleaseSwapchainImagesKHR",
+    "vkReleaseSwapchainImagesEXT",
+    "vkWaitForPresentKHR",
+    "vkWaitForPresent2KHR",
+    "vkCmdEndRendering2KHR",
 }
 
 ALLOWED_PLATFORMS: Set[str] = {"", "wayland", "xcb", "xlib"}
@@ -1333,7 +1341,7 @@ def emit_cmd_replay_recorder(
 
     cap_list = ", ".join(captures)
     rarg_str = ", ".join(replay_args)
-    out: List[str] = ["    {"]
+    out: List[str] = ["    if (wcb->replayable) {"]
     out.extend(setup_lines)
     out.append(f"        wcb->replay_ops.push_back([{cap_list}](DeviceData& d, VkCommandBuffer rcb) {{")
     out.append(f'            auto rfn = resolve_device_fn<PFN_{cmd.name}>(d, "{cmd.name}");')

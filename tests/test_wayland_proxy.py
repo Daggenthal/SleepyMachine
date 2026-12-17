@@ -140,6 +140,59 @@ class TestWaylandSocketProxy(unittest.TestCase):
                 proxy.stop()
                 upstream_srv.close()
 
+    def test_paused_proxy_drains_inflight_client_requests_and_buffers_replies(self) -> None:
+        """Client requests sent after pause_for_checkpoint() must reach upstream and have replies preserved."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            upstream_path = Path(tmpdir) / "x11-0"
+            proxy_path = Path(tmpdir) / "x11-proxy.sock"
+
+            upstream_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            upstream_srv.bind(str(upstream_path))
+            upstream_srv.listen(2)
+
+            accepted: list[socket.socket] = []
+
+            def accept_upstream() -> None:
+                conn, _ = upstream_srv.accept()
+                accepted.append(conn)
+
+            t = threading.Thread(target=accept_upstream, daemon=True)
+            t.start()
+
+            proxy = WaylandSocketProxy(upstream_path=upstream_path, listen_path=proxy_path)
+            proxy.start()
+            try:
+                cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                cli.connect(str(proxy_path))
+                self.assertTrue(proxy.wait_connected(timeout=2.0))
+                t.join(timeout=2.0)
+                up_conn = accepted[0]
+
+                # Pause proxy BEFORE client writes an in-flight X11 request (e.g. Wine X11 thread before criu dump)
+                proxy.pause_for_checkpoint()
+                cli.sendall(b"x11-seq-5001-req")
+                up_conn.settimeout(2.0)
+                self.assertEqual(up_conn.recv(64), b"x11-seq-5001-req")
+
+                # Upstream replies while proxy is still paused; reply must be buffered, NOT dropped
+                up_conn.sendall(b"x11-seq-5001-reply")
+                time.sleep(0.05)
+
+                # Simulate criu dump killing old client socket, then criu restore inheriting replacement socketpair
+                cli.close()
+                time.sleep(0.05)
+                restored_cli = proxy.prepare_restore_client_socket()
+                proxy.resume_after_restore()
+
+                restored_cli.settimeout(2.0)
+                self.assertEqual(restored_cli.recv(64), b"x11-seq-5001-reply")
+
+                restored_cli.close()
+                up_conn.close()
+            finally:
+                proxy.stop()
+                upstream_srv.close()
+
 
 if __name__ == "__main__":
     unittest.main()

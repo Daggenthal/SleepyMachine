@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Deque, Dict, List, Optional, Sequence, Tuple
 
 _MAX_MSG_BYTES = 65536
-_MAX_FDS = 64
+_MAX_FDS = 128
 _CMSG_SPACE = socket.CMSG_SPACE(_MAX_FDS * array.array("i").itemsize)
 
 # Linux NETLINK_SOCK_DIAG constants for AF_UNIX peer inode discovery
@@ -253,6 +253,29 @@ class WaylandSocketProxy:
             self._paused = True
         self._wake()
 
+    def _drain_client_to_upstream_locked(self, ch: _ProxyChannel) -> None:
+        """Drain any unread client->upstream bytes/fds before replacing `ch.client_sock`.
+
+        Prevents losing in-flight X11/Wayland/D-Bus requests written by non-Vulkan
+        game threads (e.g., Wine's X11 event loop) between `pause_for_checkpoint()`
+        and `criu dump`, which would otherwise desynchronize X11 sequence numbers and
+        cause `xcb_wait_for_reply()` inside `vkCreateSwapchainKHR` to hang forever.
+        """
+        cli = ch.client_sock
+        if cli is None or ch.upstream_sock is None:
+            return
+        while True:
+            try:
+                data, fds = _recv_with_fds(cli)
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    break
+                break
+            if not data and not fds:
+                break
+            ch.buffered_from_client.append((data, fds))
+        self._flush_c2u_locked(ch)
+
     def prepare_restore_client_socket(self) -> socket.socket:
         """Bind a fresh inheritable socketpair to the primary live upstream channel."""
         proxy_end, client_end = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -272,6 +295,7 @@ class WaylandSocketProxy:
                 raise RuntimeError(f"No live upstream channel available on {self.name} to re-attach")
 
             if target_ch.client_sock is not None:
+                self._drain_client_to_upstream_locked(target_ch)
                 try:
                     target_ch.client_sock.close()
                 except OSError:
@@ -313,6 +337,7 @@ class WaylandSocketProxy:
                     client_end.setblocking(False)
                 os.set_inheritable(client_end.fileno(), True)
                 if ch.client_sock is not None:
+                    self._drain_client_to_upstream_locked(ch)
                     try:
                         ch.client_sock.close()
                     except OSError:
@@ -446,8 +471,12 @@ class WaylandSocketProxy:
             if listen_sock is not None:
                 sel.register(listen_sock, selectors.EVENT_READ, ("accept", 0))
             for cid, cli, up, need_cli_w, need_up_w in channel_snapshot:
-                if cli is not None and not paused:
-                    ev = selectors.EVENT_READ | (selectors.EVENT_WRITE if need_cli_w else 0)
+                if cli is not None:
+                    # Keep reading client->upstream even while paused so in-flight requests
+                    # sent by non-Vulkan threads (e.g. Wine X11 thread) before `criu dump`
+                    # are never dropped (preserving X11/Wayland/D-Bus sequence numbers);
+                    # only upstream->client writes are paused and buffered in memory.
+                    ev = selectors.EVENT_READ | (selectors.EVENT_WRITE if (need_cli_w and not paused) else 0)
                     try:
                         sel.register(cli, ev, ("client", cid))
                     except (OSError, ValueError):
@@ -956,6 +985,29 @@ def _pick_free_x11_display_num(start: int = 90, end: int = 199) -> int:
     for num in range(start, end + 1):
         sock_path = Path(f"/tmp/.X11-unix/X{num}")
         lock_path = Path(f"/tmp/.X{num}-lock")
+        if lock_path.exists():
+            continue
+        if sock_path.exists():
+            # Reclaim stale proxy sockets left behind by crashed sessions
+            probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                probe.settimeout(0.15)
+                probe.connect(str(sock_path))
+                # Live socket — skip
+                continue
+            except OSError as exc:
+                if exc.errno in (errno.ECONNREFUSED, errno.ENOENT):
+                    try:
+                        sock_path.unlink(missing_ok=True)
+                    except OSError:
+                        continue
+                else:
+                    continue
+            finally:
+                try:
+                    probe.close()
+                except OSError:
+                    pass
         if not sock_path.exists() and not lock_path.exists():
             return num
     raise RuntimeError("No free X11 proxy display numbers available in range 90..199")
@@ -1014,6 +1066,17 @@ class GameProxyBundle:
             wl_proxy.start(mode=0o666)
             self.proxies["wayland"] = wl_proxy
             env["WAYLAND_DISPLAY"] = str(wl_listen)
+
+        # 1b. Gamescope Wayland proxy (Gaming Mode direct surface channel, if distinct)
+        gs_wl = os.environ.get("GAMESCOPE_WAYLAND_DISPLAY", "").strip()
+        if gs_wl:
+            gs_up = Path(gs_wl) if gs_wl.startswith("/") else Path(f"/run/user/{self.uid}") / gs_wl
+            if gs_up.exists() and gs_up != wl_up:
+                gs_listen = self.session_dir / "gamescope-0"
+                gs_proxy = UnixStreamProxy(gs_up, gs_listen, name="GamescopeWaylandProxy")
+                gs_proxy.start(mode=0o666)
+                self.proxies["gamescope_wayland"] = gs_proxy
+                env["GAMESCOPE_WAYLAND_DISPLAY"] = str(gs_listen)
 
         # 2. X11 / XWayland proxy + mirrored Xauthority cookie
         up_num = self.upstream_display.lstrip(":").split(".", 1)[0]

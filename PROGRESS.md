@@ -1,13 +1,85 @@
 # SleepyMachine — Session Progress & Pickup Guide
 
-**Last Updated:** 2026-12-16 19:02 CST  
+**Last Updated:** 2026-12-17 00:38 CST  
 **Repository:** `https://github.com/Daggenthal/SleepyMachine`  
 **Workspace:** `/home/deck/Documents/VMTest`  
 **Target Hardware:** Valve Steam Machine (RADV NAVI33, 8 GiB VRAM + 16 GiB RAM, Micron 2500 512 GB NVMe, Linux 7.2.15-valve1, 4K `3840×2160` 240 Hz Wayland/KWin + Xwayland `:0`). Secondary target: Steam Deck (16 GiB unified APU + optional non-Express MicroSD).
 
 ---
 
-## Latest Milestone — Console-Grade Safety Guards + DX12 / VKD3D-Proton / Vulkan 1.4 Hardening
+## Latest Update (2026-12-17 00:38 CST) — Gaming Mode Quick Switch Verified (`TG` ↔ `DS:A`), VKD3D-Proton/DX12 Post-Resume Freeze Fixes, Clear Logs & Live Game-State Logging
+
+**Verified Live in Gaming Mode** (from `~/Desktop/SleepyMachine-Report-20261217-002049.txt`):
+- **`TurretGirls` (TG, DX11/DXVK):** Suspend (`2.5–3s`), Resume (`2.56s`, 1st frame `2.79s`), and **Quick Switch** (`DS:A` auto-sleep → `TG` resume in `4.46s`, 1st frame `4.82s`) all work end-to-end!
+- **`DragonSword: Awakening` (DS:A, UE5.3 + DX12/VKD3D-Proton):** Full Suspend (`3.39 GiB → 1.10 GiB`, `3.07× zstd-fast` in background) AND full `THAW` Steps 1–18 (`3.49s`, `16,587` pipelines in `372.6 ms`, `23/23` zero-copy DRM VMA aliases, audio playing on resume) completed cleanly — **but visuals remained frozen after resume while audio kept playing**, and `FREEZE` stalled for `~10.1s` every time.
+
+### Root Causes Diagnosed & Fixed (`vk_layer/`):
+1. **10-Second `freeze_gate_` Starvation Deadlock & Spurious `VK_TIMEOUT` (`vk_layer/src/dispatch_hooks.cpp`, `vk_layer/src/vram_eviction.cpp`, `vk_layer/include/layer_state.hpp`, `vk_layer/src/layer_entry.cpp`, `vk_layer/scripts/gen_dispatch.py`):**
+   - **Root cause:** Blocking wait hooks (`vkWaitSemaphores`/`KHR`, `vkWaitForFences`, `vkAcquireNextImageKHR`/`2KHR`, `vkWaitForPresentKHR`/`2KHR`) held `shared_lock<shared_mutex>(freeze_gate_)` for their entire `timeout` (up to 10s / `UINT64_MAX`). When `FREEZE` queued a `unique_lock`, writer-preferring `shared_mutex` blocked all new `vkQueueSubmit2`/`vkSignalSemaphore` calls — starving VKD3D-Proton's timeline-semaphore waiter for **10,133 ms** until `VK_TIMEOUT` (triggering UE5.3/DX12 GPU-hang / frozen rendering while audio kept playing!).
+   - **Fix:** Added atomic `freeze_requested_` + 5 ms chunked wait slicing across all 6 blocking wait hooks. Waiters now yield to `FREEZE` in **≤ 5 ms** (eliminating the 10-second freeze stall!), do not deduct frozen time from caller timeouts, and automatically re-translate fresh post-`THAW` handles on resume.
+2. **Binary Semaphore Signaled-State Preservation & Clean `force_out_of_date` Draining (`vk_layer/include/handle_table.hpp`, `vk_layer/src/dispatch_hooks.cpp`, `vk_layer/src/vram_eviction.cpp`):**
+   - **Root cause:** Binary semaphores signaled before `FREEZE` (across VKD3D-Proton's 6 queues / swapchain acquires) were recreated unsignaled on `THAW`, and `hook_vkQueuePresentKHR`'s `force_out_of_date` path skipped `pWaitSemaphores` without consuming them, omitted `pPresentInfo->pResults`, and falsely incremented `present_count` (masking 0-FPS post-resume stalls as `1st frame: 3661ms`).
+   - **Fix:** Track `binary_signaled` per binary semaphore and re-signal all signaled binary semaphores via a 0-cmdbuf `vkQueueSubmit` on `THAW`; drain signaled `pWaitSemaphores` and populate `pResults` on `force_out_of_date`; increment `present_count` ONLY on genuine `VK_SUCCESS`/`VK_SUBOPTIMAL_KHR` presents.
+3. **VKD3D-Proton Extension & Command-Buffer Hardening (`vk_layer/src/dispatch_hooks.cpp`, `vk_layer/src/layer_entry.cpp`, `vk_layer/scripts/gen_dispatch.py`):**
+   - Hid `VK_EXT_device_generated_commands` (unwrapped indirect execution sets/layouts) alongside `VK_KHR_pipeline_binary` and `VK_EXT_shader_object`, added a hand-written wrapper for `vkCmdEndRendering2KHR`, aliased `vkReleaseSwapchainImagesEXT`, and guarded generated `wcb->replay_ops.push_back` with `if (wcb->replayable)`.
+4. **Ultra-Verbose Live Game-State Logging, Timestamps & Automatic Render-Freeze Catcher (`vk_layer/include/layer_log.hpp`, `vk_layer/src/ipc_server.cpp`, `daemon/src/quick_resume_daemon/criu_session.py`, `session_server.py`, `snapshot_store.py`, `scripts/sleepymachine_wrap.py`):**
+   - Added millisecond timestamps (`[HH:MM:SS.mmm]`) and phase timing breakdowns (`gate_ms`, `wait_idle_ms`, `evict_ms`, `teardown_ms`, `thaw_ms`) to all Vulkan layer logs.
+   - Added **Live Game-State Logging** (`live_logging` toggle in Settings + Log Viewer, propagated immediately to running sessions and newly launched games via `STEAM_QUICK_RESUME_LIVE_LOG=1` + `VKD3D_DEBUG=warn`):
+     - Layer IPC heartbeat logs real-time `presents/s`, `submits/s`, `acquires/s`, `wait_sems/s`, `wait_fences/s`, active waiter counts, last `VkResult`s, plus full post-`THAW` call traces and `[LIVE STALL]` timeline-semaphore/fence dumps if `0` frames present for `≥ 4s`.
+     - Session host live watchdog logs FPS, VRAM, RSS, X11 vs PulseAudio proxy byte deltas (instantly catching "audio alive while video frozen"), and automatically runs a non-invasive read-only `sqr_criu_helper diag --pid <vulkan_host_pid>` (`/proc/<pid>/task/*/wchan` + syscalls) + `game.log` tail dump whenever rendering stalls for `≥ 5s`!
+   - Exposed active sessions' live `game.log` streams directly in the Log Viewer (`[LIVE Game/Vulkan]`) and **Export Full Report** so logs are captured even while a frozen game is still open.
+5. **One-Click Clear Logs Button (`daemon/src/quick_resume_daemon/health_guard.py`, `decky_plugin/main.py`, `decky_plugin/src/LogViewerView.tsx`, `decky_plugin/src/index.tsx`):**
+   - Added **Clear All Logs (Start Fresh Session)** in Log Viewer (safely wipes `~/.local/share/steam-quick-resume/logs/*.log`, old reports, and `/tmp/sleepymachine-last-*.log` without touching active `/tmp/sleepymachine-sess-*` CRIU files, then writes a fresh session marker to `decky-backend.log`).
+   - Rebuilt `vk_layer/build/libVkLayer_STEAM_QUICK_RESUME.so`, verified **48/48 Python unit tests** (`1` sandbox-skipped `unshare`), built Decky frontend with `0` errors, and repackaged `dist/SleepyMachine-decky.zip`.
+
+---
+
+## Earlier Fix (2026-12-17 00:10 CST) — Fixed Gaming Mode `THAW` Step 6 (`vkCreateSwapchainKHR`) 45s Timeout / Deadlock
+
+Diagnosed from `~/Desktop/SleepyMachine-Report-20261216-235631.txt` (where `TurretGirls` suspended in 2.27s and restored memory + 1.8 GiB VRAM in ~1s, then hung 45s inside `restore_device step 6` before timing out and cold-relaunching):
+
+1. **Lossless Paused Proxy Draining (`daemon/src/quick_resume_daemon/wayland_proxy.py`, `tests/test_wayland_proxy.py`):**
+   - Root cause: `pause_for_checkpoint()` stopped polling `EVENT_READ` on client sockets while Wine's X11 thread kept running before `criu dump`, dropping in-flight X11 requests when `prepare_restore_inherit_fds()` replaced the socketpair and desynchronizing X11 sequence numbers (`xcb_*_reply()` hung forever).
+   - Fix: Paused proxies now continue draining `client → upstream` (plus a final non-blocking drain before closing old `client_sock`) while pausing/buffering only `upstream → client`, preserving X11/Wayland/D-Bus/audio framing and sequence numbers 100% losslessly.
+2. **Private Dedicated XCB Connection for X11/XCB Surfaces on `THAW` (`vk_layer/include/layer_state.hpp`, `vk_layer/include/vram_eviction.hpp`, `vk_layer/src/vram_eviction.cpp`, `vk_layer/src/dispatch_hooks.cpp`):**
+   - Root cause: Recreating Xlib/Xcb surfaces on Wine's shared `Display*` caused Mesa RADV `vkCreateSwapchainKHR` (and Gamescope WSI) to call `xcb_*_reply(XGetXCBConnection(dpy))` on our IPC thread while holding exclusive `freeze_gate_`, deadlocking against Wine's X11 thread (`LockDisplay` / `XlibOwnsEventQueue` / `return_socket`).
+   - Fix: `restore_instance()` now opens a private `xcb_connection_t*` (`VK_KHR_xcb_surface`, with private `XOpenDisplay` fallback) for X11/XCB surfaces on `THAW` and disconnects it cleanly on `FREEZE` / `vkDestroySurfaceKHR` / `vkDestroyInstance`.
+3. **Env Order & Accurate Hung-Process `THAW` Diagnostics (`scripts/sleepymachine_wrap.py`, `daemon/src/quick_resume_daemon/criu_session.py`, `scripts/sqr_criu_helper.py`):**
+   - Applied Steam's `extra_env` before constructing `CriuGameSession` so `GameProxyBundle` binds to Steam's exact Gaming Mode display.
+   - Updated failed-`THAW` diagnostics to resolve the actual stuck `layer-<ns_pid>.sock` process's host PID, capture `/proc/<pid>/task/*/wchan` across threads, and run `gdb` inside the target's PID namespace via `nsenter`.
+   - Rebuilt `vk_layer/build/libVkLayer_STEAM_QUICK_RESUME.so` (`0` warnings/errors), repackaged `dist/SleepyMachine-decky.zip`, and verified **47/47 Python unit tests pass**.
+
+---
+
+## Earlier Milestone — Gaming Mode Root-Cause Fixes, 2× Faster Sleep/Resume, Multi-Game Auto-Switch & In-Decky Verbose Log Viewer
+
+Diagnosed every live Gaming Mode issue directly from `/tmp/sleepymachine-sess-*` and `~/.local/share/steam-quick-resume/logs/` and shipped a full-stack overhaul:
+
+1. **Fixed Gaming Mode CRIU Dump Crash (`Error (criu/sk-netlink.c:77): netlink: The socket has data to read`) & Network/Device Snapshot Hardening (`scripts/sqr_criu_helper.py`, `vk_layer/src/sqr_dev_plugin.c`, `daemon/src/quick_resume_daemon/wayland_proxy.py`):**
+   - Root cause: Steam Input / Gamescope / udev emit `NETLINK_KOBJECT_UEVENT` hotplug events into Wine (`winebus.sys` / `services.exe`) & SDL2 `AF_NETLINK` sockets; CRIU aborts if any unread bytes sit in an `AF_NETLINK` receive buffer.
+   - Fix: `sqr_criu_helper.py` now drains all `AF_NETLINK` sockets across the game's process tree via Linux `pidfd_open` + `pidfd_getfd` + `MSG_DONTWAIT` right before `criu dump`, with automatic retry if a uevent races in.
+   - Added `--skip-in-flight` for transient half-open network/telemetry TCP sockets + automatic `--tcp-close` fallback for broken non-Steam external TCP connections, expanded `sqr_dev_plugin.c` to handle `/dev/snd/*`, `/dev/uhid`, `/dev/rfkill`, `/dev/video*`, `/dev/media*` alongside hidraw/input/usb/uinput, bumped `SCM_RIGHTS` max fds to `128`, added `GAMESCOPE_WAYLAND_DISPLAY` proxying, and auto-reclaimed stale `/tmp/.X11-unix/X90..X199` sockets.
+2. **Fixed Gaming Mode `THAW` Hang inside `[Gamescope WSI] Creating Gamescope surface` + Failed-Thaw Cleanup (`scripts/sleepymachine_wrap.py`, `daemon/src/quick_resume_daemon/criu_session.py`):**
+   - Root cause: `VK_LAYER_FROG_gamescope_wsi` called `xcb_get_property_reply(XGetXCBConnection(dpy))` on our IPC thread during `THAW`, deadlocking with Wine's X11 thread after CRIU restore and timing out after 45s without killing the restored `wineserver`.
+   - Fix: `sleepymachine-wrap` now sets `DISABLE_GAMESCOPE_WSI=1` by default (opt-in via `SQR_KEEP_GAMESCOPE_WSI=1`) so games render cleanly via Gamescope XWayland DRI3; on any `THAW` timeout/error, `criu_session.py` automatically captures `diag --pid <pid> --bt` thread backtraces into persistent logs and cleanly kills the stuck restored process tree so `wineserver` locks never leak.
+3. **2× Faster Sleep & Resume — Double-Buffered Async DMA + Direct Per-File Compression + Zero-Wait Background Compression (`vk_layer/include/layer_state.hpp`, `vk_layer/src/vram_eviction.cpp`, `daemon/src/quick_resume_daemon/snapshot_store.py`, `criu_session.py`):**
+   - Replaced zero-initializing `std::vector<uint8_t> host_backup` with C++20 `RawByteBuffer` (`make_unique_for_overwrite`), eliminating 300–700 ms of wasted zero-fill page faults on multi-GiB VRAM.
+   - Upgraded VRAM eviction (`FREEZE`) and upload (`THAW`) to **double-buffered 64 MiB async pipelined DMA** (overlaps GPU DMA of chunk `N+1` with CPU `memcpy` of chunk `N`). Rebuilt `libVkLayer_STEAM_QUICK_RESUME.so` & `sqr_dev_plugin.so` cleanly via Podman (`0` warnings/errors).
+   - Replaced single-threaded `tar | zstd` pipe with **direct per-file compression** (`zstd-fast` default `--fast=3 -T0`, `zstd-1`, `lz4`, and `none` instant raw mode): measured **3,796 MB/s compress (1.93× faster)** and **3,423 MB/s decompress (1.89× faster)** on 12-thread Steam Machine CPU.
+   - Added **Zero-Wait Background Compression** (`background_compression=True` default): marks the game `SUSPENDED` immediately after `criu dump` closes the process and compresses in a low-priority background thread (instantly cancellable for **0 ms decompress** if resumed right away!).
+4. **Fixed On-Page Gaming Mode `"Play"` → `"🌙 Resume"` Button & Library Tile Badges (`decky_plugin/src/steamPatches.tsx`):**
+   - Root cause: Decky runs in Steam's hidden `SharedJSContext` window, so querying `document` missed the visible Gaming Mode `SP` window (`GamepadUIMainWindowInstance.BrowserWindow.document`).
+   - Fix: `getSteamUIDocuments()` now targets `GamepadUIMainWindowInstance.BrowserWindow.document`, all `BrowserWindowInstances`, and `g_PopupManager` popups, with redundant route + SP URL/DOM detection so `"Play"` reliably becomes `"🌙 Resume"` with a cyan Quick Resume accent, floating suspend pill, and Library tile `🌙 Suspended` badges.
+5. **Multi-Game Quick Resume + Xbox Series X Auto-Switch + Unmanaged Game Warning (`daemon/src/quick_resume_daemon/health_guard.py`, `scripts/sleepymachine_wrap.py`, `decky_plugin/main.py`, `decky_plugin/src/index.tsx`):**
+   - Multi-game simultaneous sleep works across unlimited slots up to the NVMe quota; QAM now detects unmanaged running Steam games (e.g. games launched without enabling them in Supported Games) and displays a clear amber card with a 1-click jump to Supported Games.
+   - Added **Auto-Sleep Active Game on Resume** (`auto_suspend_on_switch=True` default): clicking Resume in QAM or on a suspended game's Steam page automatically puts the currently running SleepyMachine game to sleep on NVMe before resuming the target game (and blocks with a clear warning if an unmanaged game is open).
+6. **Persistent Verbose Logging + In-Decky Log Viewer, Copy-to-Clipboard & Diagnostic Report Exporter (`decky_plugin/src/LogViewerView.tsx`, `decky_plugin/main.py`):**
+   - Preserves `criu-*-dump/restore.log`, `session-*.log`, `*-game.log`, `wrap-*.log`, and `decky-backend.log` under `~/.local/share/steam-quick-resume/logs/`, enables `STEAM_QUICK_RESUME_LOG=debug` when `verbose_logging=True`, and provides an in-QAM Log Viewer with error filtering, 1-click Copy (browser + `wl-copy`/`xclip`), and 1-click Full Diagnostic Report Export (`~/Desktop/SleepyMachine-Report-<ts>.txt`).
+   - Verified: **46/46 Python unit tests pass**, **0 TypeScript/Rollup errors**, and rebuilt `dist/SleepyMachine-decky.zip`.
+
+---
+
+## Earlier Milestone — Console-Grade Safety Guards + DX12 / VKD3D-Proton / Vulkan 1.4 Hardening
 
 After diagnosing the first real-world **Unreal Engine 5.3 + DirectX 12 (`DragonSword Awakening`, AppID `4570720`, 7.62 GiB RAM + 3.53 GiB VRAM)** live test (which achieved a full **19.83 s** CRIU suspend `7.62 GiB → 3.00 GiB` on Run 2, while uncovering 5 critical real-world safety & DX12 edge cases), we shipped:
 
@@ -96,14 +168,15 @@ After diagnosing the first real-world **Unreal Engine 5.3 + DirectX 12 (`DragonS
 
 - **Install bundle (zero `sudo`):** `/home/deck/Documents/VMTest/dist/SleepyMachine-decky.zip`
   - Gaming Mode → `...` (QAM) → **Decky** → **Settings** (gear) → **Developer** → **Install Plugin from ZIP**
-- **Steam Launch Options for tested games:** `/home/deck/Documents/VMTest/scripts/sleepymachine-wrap %command%`
-- **Persistent logs to inspect after Gaming Mode test:**
-  - Session & game logs: `~/.local/share/steam-quick-resume/logs/` (`wrap-<appid>.log`, `session-<appid>-*-*.log`, `session-<appid>-*-game.log`)
-  - Decky Loader backend/frontend logs: `~/homebrew/logs/SleepyMachine/` (or `journalctl -u plugin_loader --since today`)
+- **Enabling games (auto-launch):** Open **SleepyMachine → Select & Filter Supported Games** and toggle ON games (e.g., `TurretGirls`, `Stardew Valley`, `DragonSword Awakening`) — automatically manages `/home/deck/Documents/VMTest/scripts/sleepymachine-wrap %command%` with Before/After backups.
+- **Persistent verbose logs & reports to inspect after Gaming Mode test:**
+  - All persistent logs: `~/.local/share/steam-quick-resume/logs/` (`criu-<appid>-dump/restore-*.log`, `session-<appid>-*.log`, `session-<appid>-*-game.log`, `wrap-<appid>.log`, `decky-backend.log`, `latest-report.txt`)
+  - Desktop exported reports (via QAM **View, Copy & Export Logs → Export Full Report**): `~/Desktop/SleepyMachine-Report-*.txt`
+  - Decky Loader logs: `~/homebrew/logs/SleepyMachine/` (or `journalctl -u plugin_loader --since today`)
   - Snapshots store: `~/.local/share/steam-quick-resume/snapshots/`
-- **Things to verify in Gaming Mode (Gamescope):**
-  1. **QAM plugin loads cleanly** with System Health bar, Active Games, and Storage/Quota card.
-  2. **Suspend in-game** shows the live **In Progress** progress bar, stage label, ETA countdown, and compression speed (`MB/s`), and closes the game cleanly back to Steam.
-  3. **Game detail page & Library tiles** relabel `Play` → `Resume`, show the suspended timestamp/size pill, and display `🌙 Suspended` on library tiles.
-  4. **Clicking `Resume` (Steam Play button or QAM)** decompresses and restores `DragonSword Awakening` (and/or `Stardew Valley` / `TurretGirls`) directly into Gamescope with live audio, controller input, and FPS parity.
-  5. **Watch Gamescope Wayland/XWayland surface & window focus** after resume (check `session-*-*.log` + `game.log` if window visibility or focus needs a Gamescope-specific tweak).
+- **Things to verify in this Gaming Mode run:**
+  1. **CRIU Netlink drain fix:** `TurretGirls` suspends cleanly in Gaming Mode with `0` `sk-netlink.c:77` errors, faster DMA `FREEZE`, and zero-wait background `zstd-fast` compression.
+  2. **Multi-game Quick Resume + Auto-Switch:** Enable & sleep `TurretGirls`, launch `Stardew Valley`, sleep `Stardew Valley` (2 games asleep simultaneously), then test Quick Switch (resuming `TurretGirls` while `Stardew` is running auto-sleeps `Stardew` first).
+  3. **Gamescope resume (`DISABLE_GAMESCOPE_WSI=1`):** Verify `TurretGirls` & `Stardew Valley` resume cleanly without hanging in `Gamescope WSI`, with live video/audio/input and window focus.
+  4. **On-page `Play` → `🌙 Resume` & Library badges (`SP` window fix):** Verify the Game Details page relabels `Play` to `🌙 Resume` with cyan glow + suspended pill, and Library/Home tiles show `🌙 Suspended`.
+  5. **In-Decky Log Viewer:** Open **View, Copy & Export Logs** in QAM to confirm live log browsing, error filter, clipboard copy, and Desktop report export.

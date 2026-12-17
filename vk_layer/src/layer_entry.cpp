@@ -166,6 +166,10 @@ PFN_vkVoidFunction lookup_device_hook(const char* pName) {
     SQR_MATCH_DEV(vkGetFenceStatus);
     SQR_MATCH_DEV(vkCreateSemaphore);
     SQR_MATCH_DEV(vkDestroySemaphore);
+    SQR_MATCH_DEV(vkWaitSemaphores);
+    if (std::strcmp(pName, "vkWaitSemaphoresKHR") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(sqr::hook_vkWaitSemaphores);
+    SQR_MATCH_DEV(vkCmdEndRendering2KHR);
     SQR_MATCH_DEV(vkCreateQueryPool);
     SQR_MATCH_DEV(vkDestroyQueryPool);
     SQR_MATCH_DEV(vkCreateEvent);
@@ -178,6 +182,8 @@ PFN_vkVoidFunction lookup_device_hook(const char* pName) {
     SQR_MATCH_DEV(vkAcquireNextImage2KHR);
     SQR_MATCH_DEV(vkQueuePresentKHR);
     SQR_MATCH_DEV(vkReleaseSwapchainImagesKHR);
+    if (std::strcmp(pName, "vkReleaseSwapchainImagesEXT") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(sqr::hook_vkReleaseSwapchainImagesKHR);
     SQR_MATCH_DEV(vkWaitForPresentKHR);
     SQR_MATCH_DEV(vkWaitForPresent2KHR);
 

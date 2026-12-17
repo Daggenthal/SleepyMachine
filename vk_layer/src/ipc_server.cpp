@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
@@ -235,8 +236,29 @@ void IpcServer::run_loop() {
     fds[1].fd = wakeup_fd_;
     fds[1].events = POLLIN;
 
+    const bool live_enabled = is_live_logging_enabled();
+    auto last_hb = std::chrono::steady_clock::now();
+    uint64_t prev_presents = 0;
+    uint64_t prev_ood = 0;
+    uint64_t prev_submits = 0;
+    uint64_t prev_acquires = 0;
+    uint64_t prev_wsems = 0;
+    uint64_t prev_wfences = 0;
+    uint64_t last_thaw_gen = runtime_.thaw_generation();
+    uint32_t post_thaw_fast_secs = 0;
+    uint32_t zero_present_secs = 0;
+
     while (running_.load(std::memory_order_acquire)) {
-        int rc = poll(fds, 2, -1);
+        const uint64_t cur_gen = runtime_.thaw_generation();
+        if (cur_gen != last_thaw_gen) {
+            last_thaw_gen = cur_gen;
+            post_thaw_fast_secs = 15;
+            zero_present_secs = 0;
+        }
+        const bool want_hb = live_enabled || (post_thaw_fast_secs > 0 && get_log_level() >= LogLevel::Debug);
+        const int poll_timeout_ms = want_hb ? 1000 : -1;
+
+        int rc = poll(fds, 2, poll_timeout_ms);
         if (rc < 0) {
             if (errno == EINTR) {
                 continue;
@@ -269,6 +291,114 @@ void IpcServer::run_loop() {
             if (client_fd >= 0) {
                 handle_client(client_fd);
                 close(client_fd);
+            }
+        }
+
+        if (want_hb && runtime_.lifecycle_state() == SQR_STATE_RUNNING) {
+            const auto now = std::chrono::steady_clock::now();
+            const double dt = std::chrono::duration<double>(now - last_hb).count();
+            const double interval = (post_thaw_fast_secs > 0 || zero_present_secs >= 3) ? 1.0 : 2.0;
+            if (dt >= interval) {
+                last_hb = now;
+                if (post_thaw_fast_secs > 0) {
+                    --post_thaw_fast_secs;
+                }
+                auto& tel = runtime_.telemetry();
+                const uint64_t cur_pres = runtime_.present_count();
+                const uint64_t cur_ood = tel.presents_ood.load(std::memory_order_relaxed);
+                const uint64_t cur_sub = tel.submits.load(std::memory_order_relaxed);
+                const uint64_t cur_acq = tel.acquires.load(std::memory_order_relaxed);
+                const uint64_t cur_wsem = tel.wait_sems.load(std::memory_order_relaxed);
+                const uint64_t cur_wfen = tel.wait_fences.load(std::memory_order_relaxed);
+
+                const uint64_t d_pres = cur_pres - prev_presents;
+                const uint64_t d_ood = cur_ood - prev_ood;
+                const uint64_t d_sub = cur_sub - prev_submits;
+                const uint64_t d_acq = cur_acq - prev_acquires;
+                const uint64_t d_wsem = cur_wsem - prev_wsems;
+                const uint64_t d_wfen = cur_wfen - prev_wfences;
+
+                prev_presents = cur_pres;
+                prev_ood = cur_ood;
+                prev_submits = cur_sub;
+                prev_acquires = cur_acq;
+                prev_wsems = cur_wsem;
+                prev_wfences = cur_wfen;
+
+                auto status = runtime_.build_status_payload();
+                if (status.tracked_swapchains > 0 || d_sub > 0 || d_pres > 0) {
+                    if (status.tracked_swapchains > 0 && d_pres == 0) {
+                        zero_present_secs += static_cast<uint32_t>(dt >= 1.5 ? 2 : 1);
+                    } else {
+                        zero_present_secs = 0;
+                    }
+                    SQR_LOG_INFO(
+                        "[LIVE] pres=%llu (+%llu, ood=+%llu) sub=+%llu acq=+%llu wsem=+%llu wfen=+%llu | "
+                        "waiters(sem=%u fen=%u acq=%u pres=%u) | rc(pres=%d acq=%d sub=%d wsem=%d wfen=%d) | "
+                        "sc=%u vram=%lluMiB drm_fds=%u",
+                        static_cast<unsigned long long>(cur_pres),
+                        static_cast<unsigned long long>(d_pres),
+                        static_cast<unsigned long long>(d_ood),
+                        static_cast<unsigned long long>(d_sub),
+                        static_cast<unsigned long long>(d_acq),
+                        static_cast<unsigned long long>(d_wsem),
+                        static_cast<unsigned long long>(d_wfen),
+                        tel.active_wait_sems.load(std::memory_order_relaxed),
+                        tel.active_wait_fences.load(std::memory_order_relaxed),
+                        tel.active_acquires.load(std::memory_order_relaxed),
+                        tel.active_wait_presents.load(std::memory_order_relaxed),
+                        tel.last_present_res.load(std::memory_order_relaxed),
+                        tel.last_acquire_res.load(std::memory_order_relaxed),
+                        tel.last_submit_res.load(std::memory_order_relaxed),
+                        tel.last_wait_sem_res.load(std::memory_order_relaxed),
+                        tel.last_wait_fence_res.load(std::memory_order_relaxed),
+                        status.tracked_swapchains,
+                        static_cast<unsigned long long>(status.tracked_vram_bytes / (1024ULL * 1024ULL)),
+                        status.open_drm_fds);
+
+                    if (zero_present_secs >= 4 && (zero_present_secs == 4 || (zero_present_secs % 5) == 0)) {
+                        auto devs = runtime_.snapshot_all_devices();
+                        for (const auto& dev : devs) {
+                            std::unique_lock<std::mutex> dlock(dev->state_mutex, std::try_to_lock);
+                            if (!dlock.owns_lock() || dev->swapchains.empty()) {
+                                continue;
+                            }
+                            uint32_t bin_sig = 0;
+                            uint32_t tl_cnt = 0;
+                            std::string tl_vals;
+                            auto get_val = dev->dispatch.GetDeviceProcAddr
+                                               ? reinterpret_cast<PFN_vkGetSemaphoreCounterValue>(
+                                                     dev->dispatch.GetDeviceProcAddr(dev->real_device, "vkGetSemaphoreCounterValue"))
+                                               : nullptr;
+                            for (const auto& [_, sr] : dev->semaphores) {
+                                if (sr.semaphore_type == VK_SEMAPHORE_TYPE_BINARY && sr.binary_signaled) {
+                                    ++bin_sig;
+                                } else if (sr.semaphore_type == VK_SEMAPHORE_TYPE_TIMELINE) {
+                                    ++tl_cnt;
+                                    if (get_val && sr.real_handle != VK_NULL_HANDLE && tl_cnt <= 8) {
+                                        uint64_t v = 0;
+                                        if (get_val(dev->real_device, sr.real_handle, &v) == VK_SUCCESS) {
+                                            if (!tl_vals.empty()) tl_vals += ",";
+                                            tl_vals += std::to_string(v);
+                                        }
+                                    }
+                                }
+                            }
+                            uint32_t fen_sig = 0;
+                            if (dev->dispatch.GetFenceStatus) {
+                                for (const auto& [_, fr] : dev->fences) {
+                                    if (dev->dispatch.GetFenceStatus(dev->real_device, fr.real_handle) == VK_SUCCESS) {
+                                        ++fen_sig;
+                                    }
+                                }
+                            }
+                            SQR_LOG_WARN(
+                                "[LIVE STALL %us] 0 frames presented! sc=%zu fences_sig=%u/%zu bin_sems_sig=%u timeline_sems=%u vals=[%s]",
+                                zero_present_secs, dev->swapchains.size(), fen_sig, dev->fences.size(),
+                                bin_sig, tl_cnt, tl_vals.c_str());
+                        }
+                    }
+                }
             }
         }
     }

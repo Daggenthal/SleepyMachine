@@ -1,15 +1,22 @@
 /**
  * SteamOS Gaming Mode / Big Picture UI Patches for SleepyMachine.
  *
+ * IMPORTANT (SteamOS CEF Architecture):
+ *   Decky plugins execute inside Steam's hidden `SharedJSContext` window, while the visible
+ *   Gaming Mode UI (Home, Library, Game Details page, Play button) lives inside the `SP`
+ *   window (`SteamUIStore.WindowStore.GamepadUIMainWindowInstance.BrowserWindow.document`).
+ *   All DOM queries, MutationObservers, Play-button relabeling, and Library tile badges MUST
+ *   target the `SP` window's Document (plus any open Steam UI popup windows), NOT just `document`!
+ *
  * Implements:
- *  1. `/library/app/:appid` Game Details patch:
- *     - Relabels the primary "Play" button to "Resume" while the game is SUSPENDED on NVMe
- *       (and cleanly restores "Play" on resume, discard, or plugin unload).
- *     - Displays a floating status pill showing exact suspend timestamp ("4m ago • 7:12 PM")
- *       and NVMe snapshot size, or live progress + ETA while SUSPENDING.
+ *  1. Game Details (`/library/app/:appid`) live Play -> "🌙 Resume" relabeling + status pill:
+ *     - Works via BOTH `routerHook.addPatch("/library/app/:appid")` AND a resilient `SP`-window
+ *       route/DOM watcher so Steam UI updates never break it.
+ *     - Relabels the primary "Play" button to "🌙 Resume" (or "⏳ Suspending…") with a crisp
+ *       Quick Resume cyan accent, and cleanly restores "Play" on resume/discard/unload.
+ *     - Displays a floating status pill with suspend timestamp + NVMe size (or live ETA).
  *  2. Library / Home capsule tile badge overlay:
- *     - Overlays a crisp `🌙 Suspended` (or `⏳ Suspending`) pill on suspended game tiles
- *       so users immediately see which games are sleeping on disk across their library.
+ *     - Overlays `🌙 Suspended` (or `⏳ Suspending…`) pills on matching game tiles inside `SP`.
  */
 
 import { routerHook } from "@decky/api";
@@ -17,11 +24,7 @@ import { afterPatch, findInReactTree } from "@decky/ui";
 import { FC, ReactElement, useEffect, useState } from "react";
 
 import { getDashboard } from "./api";
-import {
-  RemoteSessionInfo,
-  formatBytes,
-  formatSuspendedTimestamp,
-} from "./types";
+import { RemoteSessionInfo, formatBytes, formatSuspendedTimestamp } from "./types";
 
 type StoreListener = (sessions: Map<string, RemoteSessionInfo>) => void;
 
@@ -36,7 +39,7 @@ class SuspendedSessionStore {
     void this.refresh();
     this.pollTimer = window.setInterval(() => {
       void this.refresh();
-    }, 3500);
+    }, 3000);
   }
 
   public stop(): void {
@@ -102,50 +105,316 @@ class SuspendedSessionStore {
 export const suspendedStore = new SuspendedSessionStore();
 
 /**
- * Find and relabel the primary "Play" action button on the currently displayed
- * Steam Game Details page when `targetLabel` is set, or restore original text when null.
+ * Collect all visible Steam Gaming Mode / Big Picture DOM Documents (starting with `SP`).
  */
-function syncPlayButtonLabel(targetLabel: string | null): void {
-  const docs: Document[] = [document];
+export function getSteamUIDocuments(): Document[] {
+  const docs: Document[] = [];
+  const addDoc = (d: Document | null | undefined) => {
+    if (d && d.body && !docs.includes(d)) {
+      docs.push(d);
+    }
+  };
+
   try {
-    const popupMgr = (window as any).SteamUIStore?.WindowStore?.GamepadUIMainWindowInstance?.BrowserWindow?.document;
-    if (popupMgr && popupMgr !== document) {
-      docs.push(popupMgr);
+    const winStore = (window as any).SteamUIStore?.WindowStore;
+    addDoc(winStore?.GamepadUIMainWindowInstance?.BrowserWindow?.document);
+    addDoc(winStore?.MainWindowInstance?.BrowserWindow?.document);
+    const instances = winStore?.BrowserWindowInstances;
+    if (Array.isArray(instances)) {
+      for (const inst of instances) {
+        addDoc(inst?.BrowserWindow?.document);
+      }
     }
   } catch {
-    // Fallback to current document
+    // Ignore SteamUIStore access errors
   }
 
-  for (const doc of docs) {
-    // Restore any previously relabeled nodes if clearing
-    if (!targetLabel) {
-      doc.querySelectorAll<HTMLElement>("[data-sqr-orig-play]").forEach((el) => {
-        const orig = el.dataset.sqrOrigPlay;
-        if (orig) {
-          el.textContent = orig;
-        }
-        delete el.dataset.sqrOrigPlay;
-      });
-      continue;
+  try {
+    const popups = (window as any).g_PopupManager?.GetPopups?.();
+    if (Array.isArray(popups)) {
+      for (const pop of popups) {
+        addDoc(pop?.window?.document);
+      }
     }
+  } catch {
+    // Ignore PopupManager access errors
+  }
 
-    // Look inside Steam's Game Details action button containers (`appactionbutton` / `PlayButton`)
-    const candidates = doc.querySelectorAll<HTMLElement>(
-      '[class*="appactionbutton_"] button, [class*="appactionbutton_"] span, [class*="appactionbutton_"] div, [class*="PlayButton"], [class*="playbutton"]'
+  addDoc(document);
+  return docs;
+}
+
+// Tracks the latest AppID reported by `/library/app/:appid` routerHook patch
+let routerReportedAppId: string | null = null;
+let routerReportedAtMs = 0;
+
+/**
+ * Determine which Steam Game Details `/library/app/:appid` is currently displayed in `doc`.
+ */
+function detectActiveDetailAppId(doc: Document): string | null {
+  // 1. Check the SP window's actual URL (pathname & hash)
+  try {
+    const loc = doc.defaultView?.location;
+    const href = `${loc?.pathname || ""} ${loc?.hash || ""}`;
+    const m = href.match(/\/library\/app\/(\d+)/);
+    if (m) return m[1];
+  } catch {
+    // Ignore cross-frame location errors
+  }
+
+  // 2. Check Steam's GamepadUI Navigator / History if available
+  try {
+    const mainWin = (window as any).SteamUIStore?.WindowStore?.GamepadUIMainWindowInstance;
+    const path =
+      mainWin?.Navigator?.m_history?.location?.pathname ||
+      mainWin?.BrowserWindow?.location?.pathname ||
+      "";
+    const m = String(path).match(/\/library\/app\/(\d+)/);
+    if (m) return m[1];
+  } catch {
+    // Ignore navigator errors
+  }
+
+  // 3. Check if a Game Details view is mounted in `doc` and extract AppID from its hero/logo art
+  try {
+    const detailsRoot = doc.querySelector<HTMLElement>(
+      '[class*="appdetails_Globa"], [class*="appdetails_Container"], [class*="sharedappdetailsheader_"], [class*="appdetailsplaysection_"]'
     );
-    candidates.forEach((el) => {
-      if (el.children.length > 0) return;
-      const cur = (el.textContent || "").trim();
-      if (cur === "Play" || cur === "PLAY" || el.dataset.sqrOrigPlay) {
-        if (!el.dataset.sqrOrigPlay) {
-          el.dataset.sqrOrigPlay = cur || "Play";
-        }
-        const desired = cur === "PLAY" ? targetLabel.toUpperCase() : targetLabel;
-        if (el.textContent !== desired) {
-          el.textContent = desired;
+    if (detailsRoot) {
+      // Prefer router-reported AppID if fresh (within 2s) and details view is visibly mounted
+      if (routerReportedAppId && Date.now() - routerReportedAtMs < 60_000) {
+        return routerReportedAppId;
+      }
+      const headerScope =
+        detailsRoot.closest('[class*="appdetails"]') ||
+        doc.querySelector('[class*="appdetails"]') ||
+        detailsRoot.parentElement;
+      if (headerScope) {
+        const imgs = headerScope.querySelectorAll<HTMLImageElement>(
+          'img[src*="/apps/"], img[src*="/assets/"], img[src*="/library_hero"], img[src*="/logo"]'
+        );
+        for (const img of Array.from(imgs)) {
+          const m = img.src.match(/\/(?:apps|assets)\/(\d+)\//);
+          if (m) return m[1];
         }
       }
+    }
+  } catch {
+    // Ignore DOM scan errors
+  }
+
+  return null;
+}
+
+const APP_IMG_REGEX = /\/(?:apps|assets)\/(\d+)\//;
+
+/**
+ * Relabel the primary "Play" action button on the currently displayed Game Details page
+ * inside `doc`, or cleanly restore all previously relabeled buttons when `targetLabel` is null.
+ */
+function syncPlayButtonLabelInDoc(doc: Document, targetLabel: string | null): void {
+  if (!targetLabel) {
+    doc.querySelectorAll<HTMLElement>("[data-sqr-orig-play]").forEach((el) => {
+      const orig = el.dataset.sqrOrigPlay;
+      if (orig) {
+        el.textContent = orig;
+      }
+      delete el.dataset.sqrOrigPlay;
     });
+    doc.querySelectorAll<HTMLElement>("[data-sqr-play-btn]").forEach((btn) => {
+      btn.style.removeProperty("box-shadow");
+      btn.style.removeProperty("border");
+      delete btn.dataset.sqrPlayBtn;
+    });
+    return;
+  }
+
+  // Broad selector covering Gaming Mode (GamepadUI) and Big Picture Game Details Play button variants
+  const selector = [
+    '[class*="appactionbutton_"] button',
+    '[class*="appactionbutton_"] span',
+    '[class*="appactionbutton_"] div',
+    '[class*="appdetailsplaysection_"] button',
+    '[class*="appdetailsplaysection_"] span',
+    '[class*="appdetailsplaysection_"] div',
+    '[class*="PlayButton"]',
+    '[class*="playbutton"]',
+    '[class*="ActionButton"] span',
+    '[class*="ActionButton"] div',
+  ].join(", ");
+
+  const candidates = doc.querySelectorAll<HTMLElement>(selector);
+  candidates.forEach((el) => {
+    // Only edit leaf text elements (never clobber child icons/SVGs)
+    if (el.children.length > 0) return;
+    const cur = (el.textContent || "").trim();
+    const isPlay = cur === "Play" || cur === "PLAY";
+    if (!isPlay && !el.dataset.sqrOrigPlay) return;
+
+    if (!el.dataset.sqrOrigPlay) {
+      el.dataset.sqrOrigPlay = cur || "Play";
+    }
+    const desired = cur === "PLAY" ? targetLabel.toUpperCase() : targetLabel;
+    if (el.textContent !== desired) {
+      el.textContent = desired;
+    }
+
+    // Highlight the outer Play button container with a subtle SleepyMachine cyan accent
+    const btn = el.closest<HTMLElement>('button, [role="button"], [class*="appactionbutton_ButtonChild"]');
+    if (btn && !btn.dataset.sqrPlayBtn) {
+      btn.dataset.sqrPlayBtn = "1";
+      btn.style.boxShadow = "0 0 0 2px rgba(103, 193, 245, 0.75)";
+    }
+  });
+}
+
+/**
+ * Inject or update a DOM-level suspended banner pill inside the SP Game Details view
+ * (ensures the suspended badge appears even if React route tree structure changes).
+ */
+function syncDomDetailBannerInDoc(doc: Document, session: RemoteSessionInfo | undefined): void {
+  const existing = doc.querySelectorAll<HTMLElement>("[data-sqr-dom-banner]");
+  if (!session) {
+    existing.forEach((el) => el.remove());
+    return;
+  }
+
+  // If the React overlay already rendered inside this doc, avoid duplicating it
+  if (doc.querySelector(`[data-sqr-app-banner="${session.app_id}"]`)) {
+    existing.forEach((el) => el.remove());
+    return;
+  }
+
+  const host =
+    doc.querySelector<HTMLElement>('[class*="sharedappdetailsheader_"]') ||
+    doc.querySelector<HTMLElement>('[class*="appdetails_Container"]') ||
+    doc.querySelector<HTMLElement>('[class*="appdetailsplaysection_"]')?.parentElement;
+  if (!host) return;
+
+  const isSusp = session.state === "SUSPENDING";
+  const prog = session.op_progress;
+  const whenStr = formatSuspendedTimestamp(session.suspended_at_wall);
+  const sizeStr = session.slot_compressed_bytes > 0 ? formatBytes(session.slot_compressed_bytes) : "";
+  const text =
+    isSusp && prog?.active
+      ? `⏳ Suspending (${prog.stage_index}/${prog.stage_total}): ${prog.stage_label}${prog.eta_sec > 0 ? ` (~${Math.ceil(prog.eta_sec)}s left)` : ""}`
+      : session.bg_compressing
+        ? `🌙 Suspended on NVMe • ${whenStr} • Compressing…`
+        : `🌙 Suspended on NVMe • ${whenStr}${sizeStr ? ` • ${sizeStr}` : ""}`;
+
+  let pill = host.querySelector<HTMLElement>(`[data-sqr-dom-banner="${session.app_id}"]`);
+  if (!pill) {
+    existing.forEach((el) => el.remove());
+    const cs = doc.defaultView?.getComputedStyle(host);
+    if (cs && cs.position === "static") {
+      host.style.position = "relative";
+    }
+    pill = doc.createElement("div");
+    pill.dataset.sqrDomBanner = session.app_id;
+    Object.assign(pill.style, {
+      position: "absolute",
+      top: "14px",
+      right: "18px",
+      zIndex: "60",
+      pointerEvents: "none",
+      display: "flex",
+      alignItems: "center",
+      gap: "6px",
+      padding: "6px 12px",
+      borderRadius: "999px",
+      color: "#f0f6fc",
+      fontSize: "12px",
+      fontWeight: "600",
+      boxShadow: "0 4px 14px rgba(0, 0, 0, 0.50)",
+      backdropFilter: "blur(6px)",
+    });
+    host.appendChild(pill);
+  }
+
+  pill.textContent = text;
+  pill.style.background = isSusp ? "rgba(217, 119, 6, 0.92)" : "rgba(17, 29, 45, 0.90)";
+  pill.style.border = isSusp
+    ? "1px solid rgba(251, 191, 36, 0.85)"
+    : "1px solid rgba(103, 193, 245, 0.70)";
+}
+
+/**
+ * Overlay `🌙 Suspended` badges on Library / Home game capsule tiles across all Steam UI documents.
+ */
+function syncLibraryTileBadgesInDoc(doc: Document, sessions: Map<string, RemoteSessionInfo>): void {
+  doc.querySelectorAll<HTMLElement>("[data-sqr-tile-badge]").forEach((badge) => {
+    const aid = badge.dataset.sqrTileBadge || "";
+    const sess = sessions.get(aid);
+    if (!sess) {
+      badge.remove();
+    } else {
+      const isSusp = sess.state === "SUSPENDING";
+      badge.textContent = isSusp ? "⏳ Suspending…" : "🌙 Suspended";
+      badge.style.background = isSusp ? "rgba(217, 119, 6, 0.92)" : "rgba(17, 29, 45, 0.90)";
+    }
+  });
+
+  if (sessions.size === 0) return;
+
+  const imgs = doc.querySelectorAll<HTMLImageElement>("img[src*='/apps/'], img[src*='/assets/']");
+  imgs.forEach((img) => {
+    const m = img.src.match(APP_IMG_REGEX);
+    if (!m) return;
+    const aid = m[1];
+    const sess = sessions.get(aid);
+    if (!sess) return;
+
+    const parent = img.parentElement;
+    if (!parent || parent.querySelector(`[data-sqr-tile-badge="${aid}"]`)) return;
+
+    // Skip hero banners on the Game Details page & tiny sidebar icons
+    if (parent.closest('[class*="sharedappdetailsheader_"]')) return;
+    const rect = img.getBoundingClientRect();
+    if (rect.width > 0 && (rect.width < 65 || rect.width > 520)) return;
+
+    const cs = doc.defaultView?.getComputedStyle(parent);
+    if (cs && cs.position === "static") {
+      parent.style.position = "relative";
+    }
+
+    const badge = doc.createElement("div");
+    badge.dataset.sqrTileBadge = aid;
+    const isSusp = sess.state === "SUSPENDING";
+    badge.textContent = isSusp ? "⏳ Suspending…" : "🌙 Suspended";
+    Object.assign(badge.style, {
+      position: "absolute",
+      top: "6px",
+      left: "6px",
+      zIndex: "25",
+      pointerEvents: "none",
+      padding: "2px 7px",
+      borderRadius: "999px",
+      fontSize: "10px",
+      fontWeight: "700",
+      letterSpacing: "0.02em",
+      color: "#f0f6fc",
+      background: isSusp ? "rgba(217, 119, 6, 0.92)" : "rgba(17, 29, 45, 0.90)",
+      border: "1px solid rgba(103, 193, 245, 0.75)",
+      boxShadow: "0 2px 6px rgba(0, 0, 0, 0.55)",
+    });
+    parent.appendChild(badge);
+  });
+}
+
+function syncAllSteamUI(sessions: Map<string, RemoteSessionInfo>): void {
+  const docs = getSteamUIDocuments();
+  for (const doc of docs) {
+    syncLibraryTileBadgesInDoc(doc, sessions);
+    const activeAppId = detectActiveDetailAppId(doc);
+    const sess = activeAppId ? sessions.get(activeAppId) : undefined;
+    const label =
+      sess?.state === "SUSPENDED"
+        ? "🌙 Resume"
+        : sess?.state === "SUSPENDING"
+          ? "⏳ Suspending…"
+          : null;
+    syncPlayButtonLabelInDoc(doc, label);
+    syncDomDetailBannerInDoc(doc, sess);
   }
 }
 
@@ -155,39 +424,21 @@ const SuspendedGamePageOverlay: FC<{ appId: string }> = ({ appId }) => {
   );
 
   useEffect(() => {
+    routerReportedAppId = appId;
+    routerReportedAtMs = Date.now();
     const unsub = suspendedStore.subscribe((map) => {
       setSession(map.get(appId));
+      syncAllSteamUI(map);
     });
     void suspendedStore.refresh();
-    return unsub;
-  }, [appId]);
-
-  useEffect(() => {
-    const label =
-      session?.state === "SUSPENDED"
-        ? "Resume"
-        : session?.state === "SUSPENDING"
-          ? "Suspending…"
-          : null;
-
-    syncPlayButtonLabel(label);
-    if (!label) {
-      return () => syncPlayButtonLabel(null);
-    }
-
-    // Re-apply if Steam's React re-renders the action button while staying on the page
-    const obs = new MutationObserver(() => {
-      syncPlayButtonLabel(label);
-    });
-    obs.observe(document.body, { childList: true, subtree: true, characterData: true });
-    const interval = window.setInterval(() => syncPlayButtonLabel(label), 750);
-
     return () => {
-      obs.disconnect();
-      window.clearInterval(interval);
-      syncPlayButtonLabel(null);
+      unsub();
+      if (routerReportedAppId === appId) {
+        routerReportedAppId = null;
+      }
+      syncAllSteamUI(suspendedStore.getAll());
     };
-  }, [session?.state]);
+  }, [appId]);
 
   if (!session) {
     return null;
@@ -205,7 +456,7 @@ const SuspendedGamePageOverlay: FC<{ appId: string }> = ({ appId }) => {
         position: "absolute",
         top: "14px",
         right: "18px",
-        zIndex: 40,
+        zIndex: 60,
         pointerEvents: "none",
         display: "flex",
         alignItems: "center",
@@ -232,86 +483,39 @@ const SuspendedGamePageOverlay: FC<{ appId: string }> = ({ appId }) => {
       ) : (
         <span>
           Suspended on NVMe • {whenStr}
-          {sizeStr ? ` • ${sizeStr}` : ""}
+          {session.bg_compressing ? " • Compressing…" : sizeStr ? ` • ${sizeStr}` : ""}
         </span>
       )}
     </div>
   );
 };
 
-// Regex matching Steam library capsule image URLs containing `/apps/<appid>/` or `/assets/<appid>/`
-const APP_IMG_REGEX = /\/(?:apps|assets)\/(\d+)\//;
-
-function syncLibraryTileBadges(sessions: Map<string, RemoteSessionInfo>): void {
-  // Remove stale badges for apps no longer suspended
-  document.querySelectorAll<HTMLElement>("[data-sqr-tile-badge]").forEach((badge) => {
-    const aid = badge.dataset.sqrTileBadge || "";
-    const sess = sessions.get(aid);
-    if (!sess) {
-      badge.remove();
-    } else {
-      const isSusp = sess.state === "SUSPENDING";
-      badge.textContent = isSusp ? "⏳ Suspending…" : "🌙 Suspended";
-      badge.style.background = isSusp ? "rgba(217, 119, 6, 0.92)" : "rgba(17, 29, 45, 0.90)";
-    }
-  });
-
-  if (sessions.size === 0) return;
-
-  // Overlay a subtle pill badge on matching library capsule tiles
-  const imgs = document.querySelectorAll<HTMLImageElement>("img[src*='/apps/'], img[src*='/assets/']");
-  imgs.forEach((img) => {
-    const m = img.src.match(APP_IMG_REGEX);
-    if (!m) return;
-    const aid = m[1];
-    const sess = sessions.get(aid);
-    if (!sess) return;
-
-    const parent = img.parentElement;
-    if (!parent || parent.querySelector(`[data-sqr-tile-badge="${aid}"]`)) return;
-
-    // Only decorate actual library capsule tiles (skip tiny 16px/32px sidebar icons)
-    const rect = img.getBoundingClientRect();
-    if (rect.width > 0 && rect.width < 70) return;
-
-    const cs = window.getComputedStyle(parent);
-    if (cs.position === "static") {
-      parent.style.position = "relative";
-    }
-
-    const badge = document.createElement("div");
-    badge.dataset.sqrTileBadge = aid;
-    const isSusp = sess.state === "SUSPENDING";
-    badge.textContent = isSusp ? "⏳ Suspending…" : "🌙 Suspended";
-    Object.assign(badge.style, {
-      position: "absolute",
-      top: "6px",
-      left: "6px",
-      zIndex: "25",
-      pointerEvents: "none",
-      padding: "2px 7px",
-      borderRadius: "999px",
-      fontSize: "10px",
-      fontWeight: "700",
-      letterSpacing: "0.02em",
-      color: "#f0f6fc",
-      background: isSusp ? "rgba(217, 119, 6, 0.92)" : "rgba(17, 29, 45, 0.90)",
-      border: "1px solid rgba(103, 193, 245, 0.75)",
-      boxShadow: "0 2px 6px rgba(0, 0, 0, 0.55)",
-    });
-    parent.appendChild(badge);
-  });
-}
-
 let activeRoutePatch: any = null;
-let tileObserver: MutationObserver | null = null;
-let tileUnsub: (() => void) | null = null;
-let tileDebounce: number | null = null;
+let observers: MutationObserver[] = [];
+let observedDocs = new Set<Document>();
+let storeUnsub: (() => void) | null = null;
+let syncDebounce: number | null = null;
+let periodicSyncTimer: number | null = null;
+
+function ensureObserversAttached(scheduleSync: () => void): void {
+  if (typeof MutationObserver === "undefined") return;
+  for (const doc of getSteamUIDocuments()) {
+    if (!doc.body || observedDocs.has(doc)) continue;
+    try {
+      const obs = new MutationObserver(scheduleSync);
+      obs.observe(doc.body, { childList: true, subtree: true });
+      observers.push(obs);
+      observedDocs.add(doc);
+    } catch {
+      // Ignore documents that cannot be observed
+    }
+  }
+}
 
 export function installSteamPatches(): void {
   suspendedStore.start();
 
-  // 1. Patch `/library/app/:appid` Game Details route defensively
+  // 1. Patch `/library/app/:appid` Game Details route defensively (deep AppID search)
   try {
     activeRoutePatch = routerHook.addPatch(
       "/library/app/:appid",
@@ -324,13 +528,19 @@ export function installSteamPatches(): void {
           if (routeNode?.props?.renderFunc) {
             afterPatch(routeNode.props, "renderFunc", (_args: any[], ret: any) => {
               try {
+                const overviewNode = findInReactTree(
+                  ret,
+                  (x: any) => Boolean(x?.props?.overview?.appid)
+                );
                 const appId = String(
-                  ret?.props?.children?.props?.overview?.appid ??
+                  overviewNode?.props?.overview?.appid ??
+                    ret?.props?.children?.props?.overview?.appid ??
                     ret?.props?.overview?.appid ??
-                    window.location.pathname.match(/\/library\/app\/(\d+)/)?.[1] ??
                     ""
                 );
                 if (!appId || appId === "undefined") return ret;
+                routerReportedAppId = appId;
+                routerReportedAtMs = Date.now();
                 const container = findInReactTree(
                   ret,
                   (x: any) => Array.isArray(x?.props?.children) && x?.props?.children.length > 0
@@ -361,23 +571,26 @@ export function installSteamPatches(): void {
     activeRoutePatch = null;
   }
 
-  // 2. Install Library / Home capsule tile badge observer
+  // 2. Attach MutationObservers directly to Steam's visible SP window + periodic sync
   const scheduleSync = () => {
-    if (tileDebounce !== null) return;
-    tileDebounce = window.setTimeout(() => {
-      tileDebounce = null;
-      syncLibraryTileBadges(suspendedStore.getAll());
-    }, 250);
+    if (syncDebounce !== null) return;
+    syncDebounce = window.setTimeout(() => {
+      syncDebounce = null;
+      ensureObserversAttached(scheduleSync);
+      syncAllSteamUI(suspendedStore.getAll());
+    }, 180);
   };
 
-  tileUnsub = suspendedStore.subscribe(() => {
-    syncLibraryTileBadges(suspendedStore.getAll());
+  storeUnsub = suspendedStore.subscribe((map) => {
+    ensureObserversAttached(scheduleSync);
+    syncAllSteamUI(map);
   });
 
-  if (typeof MutationObserver !== "undefined" && document.body) {
-    tileObserver = new MutationObserver(scheduleSync);
-    tileObserver.observe(document.body, { childList: true, subtree: true });
-  }
+  ensureObserversAttached(scheduleSync);
+  periodicSyncTimer = window.setInterval(() => {
+    ensureObserversAttached(scheduleSync);
+    syncAllSteamUI(suspendedStore.getAll());
+  }, 650);
 }
 
 export function uninstallSteamPatches(): void {
@@ -389,19 +602,31 @@ export function uninstallSteamPatches(): void {
     }
     activeRoutePatch = null;
   }
-  if (tileObserver) {
-    tileObserver.disconnect();
-    tileObserver = null;
+  for (const obs of observers) {
+    try {
+      obs.disconnect();
+    } catch {
+      // Ignore
+    }
   }
-  if (tileUnsub) {
-    tileUnsub();
-    tileUnsub = null;
+  observers = [];
+  observedDocs.clear();
+  if (storeUnsub) {
+    storeUnsub();
+    storeUnsub = null;
   }
-  if (tileDebounce !== null) {
-    window.clearTimeout(tileDebounce);
-    tileDebounce = null;
+  if (syncDebounce !== null) {
+    window.clearTimeout(syncDebounce);
+    syncDebounce = null;
+  }
+  if (periodicSyncTimer !== null) {
+    window.clearInterval(periodicSyncTimer);
+    periodicSyncTimer = null;
   }
   suspendedStore.stop();
-  syncPlayButtonLabel(null);
-  document.querySelectorAll("[data-sqr-tile-badge]").forEach((el) => el.remove());
+  for (const doc of getSteamUIDocuments()) {
+    syncPlayButtonLabelInDoc(doc, null);
+    syncDomDetailBannerInDoc(doc, undefined);
+    doc.querySelectorAll("[data-sqr-tile-badge]").forEach((el) => el.remove());
+  }
 }

@@ -2,8 +2,10 @@
 #include "ipc_server.hpp"
 #include "layer_log.hpp"
 #include "layer_state.hpp"
+#include "vram_eviction.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -727,6 +729,13 @@ VKAPI_ATTR void VKAPI_CALL hook_vkDestroyInstance(
     if (inst && inst->dispatch.DestroyInstance && !inst->torn_down_for_freeze) {
         inst->dispatch.DestroyInstance(inst->real_instance, pAllocator);
     }
+    if (inst) {
+        std::lock_guard<std::mutex> lock(inst->state_mutex);
+        for (auto& [_, srec] : inst->surfaces) {
+            close_owned_surface_connections(srec.owned_xcb_connection, srec.owned_xlib_display);
+        }
+        inst->surfaces.clear();
+    }
 
     LayerRuntime::instance().unregister_instance(key);
     LayerRuntime::instance().stop_ipc_if_no_instances();
@@ -813,11 +822,12 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkEnumerateDeviceExtensionProperties(
             real_phys, pLayerName, pPropertyCount, pProperties);
     }
 
-    // Filter out opaque binary/shader-object extensions not yet reconstructible across FREEZE/THAW
+    // Filter out opaque binary/shader-object/DGC extensions not reconstructible across FREEZE/THAW
     // so VKD3D-Proton / DXVK cleanly use tracked VkPipeline + VkPipelineCache + shader_module_identifier.
     auto is_hidden_ext = [](const char* name) -> bool {
         return std::strcmp(name, "VK_KHR_pipeline_binary") == 0 ||
-               std::strcmp(name, "VK_EXT_shader_object") == 0;
+               std::strcmp(name, "VK_EXT_shader_object") == 0 ||
+               std::strcmp(name, "VK_EXT_device_generated_commands") == 0;
     };
 
     uint32_t raw_count = 0;
@@ -969,11 +979,15 @@ VKAPI_ATTR void VKAPI_CALL hook_vkDestroySurfaceKHR(
     }
 
     VkSurfaceKHR real_surface = surface;
+    void* owned_xcb = nullptr;
+    void* owned_xlib = nullptr;
     {
         std::lock_guard<std::mutex> lock(inst->state_mutex);
         auto it = inst->surfaces.find(surface);
         if (it != inst->surfaces.end()) {
             real_surface = it->second.real_handle;
+            owned_xcb = it->second.owned_xcb_connection;
+            owned_xlib = it->second.owned_xlib_display;
             inst->surfaces.erase(it);
         }
     }
@@ -981,6 +995,7 @@ VKAPI_ATTR void VKAPI_CALL hook_vkDestroySurfaceKHR(
     if (inst->dispatch.DestroySurfaceKHR && !inst->torn_down_for_freeze) {
         inst->dispatch.DestroySurfaceKHR(inst->real_instance, real_surface, pAllocator);
     }
+    close_owned_surface_connections(owned_xcb, owned_xlib);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL hook_vkGetPhysicalDeviceSurfaceSupportKHR(
@@ -1365,10 +1380,15 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueueSubmit(
             for (uint32_t j = 0; j < pSubmits[i].waitSemaphoreCount; ++j) {
                 VkSemaphore app_sem = pSubmits[i].pWaitSemaphores[j];
                 auto it = dev.semaphores.find(app_sem);
-                if (it != dev.semaphores.end() && it->second.acquired_pending) {
-                    // Consume stale post-thaw semaphore wait once to prevent deadlock
-                    it->second.acquired_pending = false;
-                    continue;
+                if (it != dev.semaphores.end()) {
+                    if (it->second.semaphore_type == VK_SEMAPHORE_TYPE_BINARY) {
+                        it->second.binary_signaled = false;
+                    }
+                    if (it->second.acquired_pending) {
+                        // Consume stale post-thaw semaphore wait once to prevent deadlock
+                        it->second.acquired_pending = false;
+                        continue;
+                    }
                 }
                 wait_sems[i].push_back(translate_handle(dev.semaphores, app_sem));
                 wait_stages[i].push_back(pSubmits[i].pWaitDstStageMask[j]);
@@ -1391,13 +1411,26 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueueSubmit(
 
             sig_sems[i].resize(pSubmits[i].signalSemaphoreCount);
             for (uint32_t j = 0; j < pSubmits[i].signalSemaphoreCount; ++j) {
-                sig_sems[i][j] = translate_handle(dev.semaphores, pSubmits[i].pSignalSemaphores[j]);
+                VkSemaphore app_sig = pSubmits[i].pSignalSemaphores[j];
+                auto sit = dev.semaphores.find(app_sig);
+                if (sit != dev.semaphores.end() && sit->second.semaphore_type == VK_SEMAPHORE_TYPE_BINARY) {
+                    sit->second.binary_signaled = true;
+                }
+                sig_sems[i][j] = translate_handle(dev.semaphores, app_sig);
             }
             translated_submits[i].pSignalSemaphores = sig_sems[i].empty() ? nullptr : sig_sems[i].data();
         }
     }
 
-    return dev.dispatch.QueueSubmit(wq->real, submitCount, translated_submits.data(), real_fence);
+    VkResult res = dev.dispatch.QueueSubmit(wq->real, submitCount, translated_submits.data(), real_fence);
+    auto& tel = LayerRuntime::instance().telemetry();
+    tel.submits.fetch_add(1, std::memory_order_relaxed);
+    tel.last_submit_res.store(static_cast<int32_t>(res), std::memory_order_relaxed);
+    if (res != VK_SUCCESS || LayerRuntime::instance().consume_post_thaw_trace()) {
+        SQR_LOG_INFO("[TRACE] vkQueueSubmit(q=%p, count=%u, fence=%p) -> VkResult=%d",
+                     static_cast<void*>(queue), submitCount, static_cast<void*>(fence), static_cast<int>(res));
+    }
+    return res;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueueSubmit2(
@@ -1422,9 +1455,14 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueueSubmit2(
             for (uint32_t j = 0; j < pSubmits[i].waitSemaphoreInfoCount; ++j) {
                 auto wi = pSubmits[i].pWaitSemaphoreInfos[j];
                 auto it = dev.semaphores.find(wi.semaphore);
-                if (it != dev.semaphores.end() && it->second.acquired_pending) {
-                    it->second.acquired_pending = false;
-                    continue;
+                if (it != dev.semaphores.end()) {
+                    if (it->second.semaphore_type == VK_SEMAPHORE_TYPE_BINARY) {
+                        it->second.binary_signaled = false;
+                    }
+                    if (it->second.acquired_pending) {
+                        it->second.acquired_pending = false;
+                        continue;
+                    }
                 }
                 wi.semaphore = translate_handle(dev.semaphores, wi.semaphore);
                 wait_infos[i].push_back(wi);
@@ -1450,13 +1488,29 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueueSubmit2(
                 pSubmits[i].pSignalSemaphoreInfos,
                 pSubmits[i].pSignalSemaphoreInfos + pSubmits[i].signalSemaphoreInfoCount);
             for (auto& si : sig_infos[i]) {
+                auto sit = dev.semaphores.find(si.semaphore);
+                if (sit != dev.semaphores.end() && sit->second.semaphore_type == VK_SEMAPHORE_TYPE_BINARY) {
+                    sit->second.binary_signaled = true;
+                }
                 si.semaphore = translate_handle(dev.semaphores, si.semaphore);
             }
             translated_submits[i].pSignalSemaphoreInfos = sig_infos[i].data();
         }
     }
 
-    return dev.dispatch.QueueSubmit2(wq->real, submitCount, translated_submits.data(), real_fence);
+    VkResult res = dev.dispatch.QueueSubmit2(wq->real, submitCount, translated_submits.data(), real_fence);
+    auto& tel = LayerRuntime::instance().telemetry();
+    tel.submits.fetch_add(1, std::memory_order_relaxed);
+    tel.last_submit_res.store(static_cast<int32_t>(res), std::memory_order_relaxed);
+    if (res != VK_SUCCESS || LayerRuntime::instance().consume_post_thaw_trace()) {
+        uint32_t wcnt = (submitCount > 0) ? pSubmits[0].waitSemaphoreInfoCount : 0;
+        uint32_t ccnt = (submitCount > 0) ? pSubmits[0].commandBufferInfoCount : 0;
+        uint32_t scnt = (submitCount > 0) ? pSubmits[0].signalSemaphoreInfoCount : 0;
+        SQR_LOG_INFO("[TRACE] vkQueueSubmit2(q=%p, count=%u, s0[w=%u cb=%u sig=%u], fence=%p) -> VkResult=%d",
+                     static_cast<void*>(queue), submitCount, wcnt, ccnt, scnt,
+                     static_cast<void*>(fence), static_cast<int>(res));
+    }
+    return res;
 }
 
 // ---------------------------------------------------------------------------
@@ -4281,28 +4335,97 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkResetFences(
     return dev.dispatch.ResetFences(wdev->real, fenceCount, real_fences.data());
 }
 
+namespace {
+
+constexpr uint64_t kFreezeSafeWaitSliceNs = 5'000'000ULL; // 5 ms slice so FREEZE never stalls 10s on waiters
+
+struct ScopedAtomicCounter {
+    std::atomic<uint32_t>& counter;
+    explicit ScopedAtomicCounter(std::atomic<uint32_t>& c) : counter(c) {
+        counter.fetch_add(1, std::memory_order_relaxed);
+    }
+    ~ScopedAtomicCounter() {
+        counter.fetch_sub(1, std::memory_order_relaxed);
+    }
+};
+
+struct SqrPresentWait2InfoKHR {
+    VkStructureType sType;
+    const void* pNext;
+    uint64_t presentId;
+    uint64_t timeout;
+};
+
+} // namespace
+
 VKAPI_ATTR VkResult VKAPI_CALL hook_vkWaitForFences(
     VkDevice device, uint32_t fenceCount, const VkFence* pFences, VkBool32 waitAll, uint64_t timeout) {
     auto* wdev = unwrap_dev(device);
     auto& dev = *wdev->device_data;
-    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+    auto& runtime = LayerRuntime::instance();
+    auto& tel = runtime.telemetry();
+    tel.wait_fences.fetch_add(1, std::memory_order_relaxed);
 
-    std::vector<VkFence> real_fences(fenceCount);
-    {
-        std::lock_guard<std::mutex> lock(dev.state_mutex);
-        for (uint32_t i = 0; i < fenceCount; ++i) {
-            auto it = dev.fences.find(pFences[i]);
-            if (it != dev.fences.end()) {
-                it->second.used_as_present_fence = false;
-                real_fences[i] = it->second.real_handle;
-            } else {
-                real_fences[i] = pFences[i];
+    auto run_once = [&](uint64_t slice_timeout) -> VkResult {
+        std::shared_lock<std::shared_mutex> gate(runtime.freeze_gate());
+        std::vector<VkFence> real_fences(fenceCount);
+        {
+            std::lock_guard<std::mutex> lock(dev.state_mutex);
+            for (uint32_t i = 0; i < fenceCount; ++i) {
+                auto it = dev.fences.find(pFences[i]);
+                if (it != dev.fences.end()) {
+                    it->second.used_as_present_fence = false;
+                    real_fences[i] = it->second.real_handle;
+                } else {
+                    real_fences[i] = pFences[i];
+                }
+            }
+        }
+        VkResult r = dev.dispatch.WaitForFences(wdev->real, fenceCount, real_fences.data(), waitAll, slice_timeout);
+        if (r == VK_SUCCESS) {
+            sync_gpu_to_shadow_mappings(dev);
+        }
+        return r;
+    };
+
+    VkResult res = VK_SUCCESS;
+    if (timeout == 0) {
+        res = run_once(0);
+    } else {
+        ScopedAtomicCounter active_guard(tel.active_wait_fences);
+        const bool infinite = (timeout == UINT64_MAX);
+        uint64_t remaining = timeout;
+        while (true) {
+            uint64_t slice = infinite ? kFreezeSafeWaitSliceNs : std::min(remaining, kFreezeSafeWaitSliceNs);
+            const auto t0 = std::chrono::steady_clock::now();
+            res = run_once(slice);
+            if (res != VK_TIMEOUT) {
+                break;
+            }
+            if (runtime.is_freeze_requested()) {
+                // Yield cleanly to FREEZE without charging frozen wall-clock time to the caller's timeout
+                std::shared_lock<std::shared_mutex> pause_gate(runtime.freeze_gate());
+                continue;
+            }
+            if (!infinite) {
+                const uint64_t elapsed = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - t0).count());
+                const uint64_t step = std::max(elapsed, slice);
+                if (step >= remaining) {
+                    res = VK_TIMEOUT;
+                    break;
+                }
+                remaining -= step;
             }
         }
     }
-    VkResult res = dev.dispatch.WaitForFences(wdev->real, fenceCount, real_fences.data(), waitAll, timeout);
-    if (res == VK_SUCCESS) {
-        sync_gpu_to_shadow_mappings(dev);
+
+    tel.last_wait_fence_res.store(static_cast<int32_t>(res), std::memory_order_relaxed);
+    if ((res != VK_SUCCESS && !(res == VK_TIMEOUT && timeout == 0)) || runtime.consume_post_thaw_trace()) {
+        SQR_LOG_INFO("[TRACE] vkWaitForFences(count=%u, waitAll=%u, timeout=%llu) -> VkResult=%d",
+                     fenceCount, static_cast<unsigned>(waitAll),
+                     static_cast<unsigned long long>(timeout), static_cast<int>(res));
     }
     return res;
 }
@@ -4370,6 +4493,100 @@ VKAPI_ATTR void VKAPI_CALL hook_vkDestroySemaphore(
     }
     if (!dev.torn_down_for_freeze) {
         dev.dispatch.DestroySemaphore(wdev->real, real_h, pAllocator);
+    }
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkWaitSemaphores(
+    VkDevice device, const VkSemaphoreWaitInfo* pWaitInfo, uint64_t timeout) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    auto& runtime = LayerRuntime::instance();
+    auto& tel = runtime.telemetry();
+    tel.wait_sems.fetch_add(1, std::memory_order_relaxed);
+
+    auto run_once = [&](uint64_t slice_timeout) -> VkResult {
+        std::shared_lock<std::shared_mutex> gate(runtime.freeze_gate());
+        auto fn = resolve_device_fn<PFN_vkWaitSemaphores>(dev, "vkWaitSemaphores");
+        if (!fn) {
+            fn = resolve_device_fn<PFN_vkWaitSemaphores>(dev, "vkWaitSemaphoresKHR");
+        }
+        if (!fn) {
+            return VK_ERROR_EXTENSION_NOT_PRESENT;
+        }
+        if (!pWaitInfo) {
+            return fn(wdev->real, nullptr, slice_timeout);
+        }
+        VkSemaphoreWaitInfo translated = *pWaitInfo;
+        std::vector<VkSemaphore> real_sems;
+        if (pWaitInfo->pSemaphores && pWaitInfo->semaphoreCount > 0) {
+            real_sems.resize(pWaitInfo->semaphoreCount);
+            std::lock_guard<std::mutex> lock(dev.state_mutex);
+            for (uint32_t i = 0; i < pWaitInfo->semaphoreCount; ++i) {
+                real_sems[i] = translate_handle(dev.semaphores, pWaitInfo->pSemaphores[i]);
+            }
+            translated.pSemaphores = real_sems.data();
+        }
+        VkResult r = fn(wdev->real, &translated, slice_timeout);
+        if (r == VK_SUCCESS) {
+            sync_gpu_to_shadow_mappings(dev);
+        }
+        return r;
+    };
+
+    VkResult res = VK_SUCCESS;
+    if (timeout == 0) {
+        res = run_once(0);
+    } else {
+        ScopedAtomicCounter active_guard(tel.active_wait_sems);
+        const bool infinite = (timeout == UINT64_MAX);
+        uint64_t remaining = timeout;
+        while (true) {
+            uint64_t slice = infinite ? kFreezeSafeWaitSliceNs : std::min(remaining, kFreezeSafeWaitSliceNs);
+            const auto t0 = std::chrono::steady_clock::now();
+            res = run_once(slice);
+            if (res != VK_TIMEOUT) {
+                break;
+            }
+            if (runtime.is_freeze_requested()) {
+                // Yield cleanly to FREEZE so writer lock never starves 10s waiting on GPU timeline semaphores!
+                std::shared_lock<std::shared_mutex> pause_gate(runtime.freeze_gate());
+                continue;
+            }
+            if (!infinite) {
+                const uint64_t elapsed = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - t0).count());
+                const uint64_t step = std::max(elapsed, slice);
+                if (step >= remaining) {
+                    res = VK_TIMEOUT;
+                    break;
+                }
+                remaining -= step;
+            }
+        }
+    }
+
+    tel.last_wait_sem_res.store(static_cast<int32_t>(res), std::memory_order_relaxed);
+    if ((res != VK_SUCCESS && !(res == VK_TIMEOUT && timeout == 0)) || runtime.consume_post_thaw_trace()) {
+        uint64_t target_val = (pWaitInfo && pWaitInfo->pValues && pWaitInfo->semaphoreCount > 0) ? pWaitInfo->pValues[0] : 0;
+        SQR_LOG_INFO("[TRACE] vkWaitSemaphores(count=%u, val0=%llu, timeout=%llu) -> VkResult=%d",
+                     pWaitInfo ? pWaitInfo->semaphoreCount : 0u,
+                     static_cast<unsigned long long>(target_val),
+                     static_cast<unsigned long long>(timeout),
+                     static_cast<int>(res));
+    }
+    return res;
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkCmdEndRendering2KHR(
+    VkCommandBuffer commandBuffer, const void* pRenderingEndInfo) {
+    auto* wcb = unwrap_cmd(commandBuffer);
+    auto& dev = *wcb->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+    using PfnCmdEndRendering2KHR = void (VKAPI_CALL*)(VkCommandBuffer, const void*);
+    auto fn = resolve_device_fn<PfnCmdEndRendering2KHR>(dev, "vkCmdEndRendering2KHR");
+    if (fn) {
+        fn(wcb->real, pRenderingEndInfo);
     }
 }
 
@@ -4605,35 +4822,85 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkAcquireNextImageKHR(
     VkSemaphore semaphore, VkFence fence, uint32_t* pImageIndex) {
     auto* wdev = unwrap_dev(device);
     auto& dev = *wdev->device_data;
-    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+    auto& runtime = LayerRuntime::instance();
+    auto& tel = runtime.telemetry();
+    tel.acquires.fetch_add(1, std::memory_order_relaxed);
 
-    VkSwapchainKHR real_sc = swapchain;
-    VkSemaphore real_sem = semaphore;
-    VkFence real_fence = fence;
-    {
-        std::lock_guard<std::mutex> lock(dev.state_mutex);
-        real_sc = translate_handle(dev.swapchains, swapchain);
-        real_sem = translate_handle(dev.semaphores, semaphore);
-        auto fit = dev.fences.find(fence);
-        if (fit != dev.fences.end()) {
-            fit->second.used_as_present_fence = true;
-            real_fence = fit->second.real_handle;
-        } else {
-            real_fence = fence;
+    auto run_once = [&](uint64_t slice_timeout) -> VkResult {
+        std::shared_lock<std::shared_mutex> gate(runtime.freeze_gate());
+        VkSwapchainKHR real_sc = swapchain;
+        VkSemaphore real_sem = semaphore;
+        VkFence real_fence = fence;
+        {
+            std::lock_guard<std::mutex> lock(dev.state_mutex);
+            real_sc = translate_handle(dev.swapchains, swapchain);
+            real_sem = translate_handle(dev.semaphores, semaphore);
+            auto fit = dev.fences.find(fence);
+            if (fit != dev.fences.end()) {
+                fit->second.used_as_present_fence = true;
+                real_fence = fit->second.real_handle;
+            } else {
+                real_fence = fence;
+            }
+            auto sit = dev.semaphores.find(semaphore);
+            if (sit != dev.semaphores.end()) {
+                sit->second.acquired_pending = false;
+            }
         }
-        auto sit = dev.semaphores.find(semaphore);
-        if (sit != dev.semaphores.end()) {
-            sit->second.acquired_pending = false;
+        VkResult r = dev.dispatch.AcquireNextImageKHR(
+            wdev->real, real_sc, slice_timeout, real_sem, real_fence, pImageIndex);
+        if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) {
+            std::lock_guard<std::mutex> lock(dev.state_mutex);
+            auto sc_it = dev.swapchains.find(swapchain);
+            if (sc_it != dev.swapchains.end()) {
+                sc_it->second.frame_acquired_in_flight = true;
+                sc_it->second.last_acquire_semaphore = semaphore;
+            }
+            auto sit = dev.semaphores.find(semaphore);
+            if (sit != dev.semaphores.end() && sit->second.semaphore_type == VK_SEMAPHORE_TYPE_BINARY) {
+                sit->second.binary_signaled = true;
+            }
+        }
+        return r;
+    };
+
+    VkResult res = VK_SUCCESS;
+    if (timeout == 0) {
+        res = run_once(0);
+    } else {
+        ScopedAtomicCounter active_guard(tel.active_acquires);
+        const bool infinite = (timeout == UINT64_MAX);
+        uint64_t remaining = timeout;
+        while (true) {
+            uint64_t slice = infinite ? kFreezeSafeWaitSliceNs : std::min(remaining, kFreezeSafeWaitSliceNs);
+            const auto t0 = std::chrono::steady_clock::now();
+            res = run_once(slice);
+            if (res != VK_TIMEOUT) {
+                break;
+            }
+            if (runtime.is_freeze_requested()) {
+                std::shared_lock<std::shared_mutex> pause_gate(runtime.freeze_gate());
+                continue;
+            }
+            if (!infinite) {
+                const uint64_t elapsed = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - t0).count());
+                const uint64_t step = std::max(elapsed, slice);
+                if (step >= remaining) {
+                    res = VK_TIMEOUT;
+                    break;
+                }
+                remaining -= step;
+            }
         }
     }
-    VkResult res = dev.dispatch.AcquireNextImageKHR(wdev->real, real_sc, timeout, real_sem, real_fence, pImageIndex);
-    if (res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR) {
-        std::lock_guard<std::mutex> lock(dev.state_mutex);
-        auto sc_it = dev.swapchains.find(swapchain);
-        if (sc_it != dev.swapchains.end()) {
-            sc_it->second.frame_acquired_in_flight = true;
-            sc_it->second.last_acquire_semaphore = semaphore;
-        }
+
+    tel.last_acquire_res.store(static_cast<int32_t>(res), std::memory_order_relaxed);
+    if ((res != VK_SUCCESS && !(res == VK_TIMEOUT && timeout == 0)) || runtime.consume_post_thaw_trace()) {
+        SQR_LOG_INFO("[TRACE] vkAcquireNextImageKHR(sc=%p, idx=%u, sem=%p, fence=%p) -> VkResult=%d",
+                     static_cast<void*>(swapchain), pImageIndex ? *pImageIndex : 0u,
+                     static_cast<void*>(semaphore), static_cast<void*>(fence), static_cast<int>(res));
     }
     return res;
 }
@@ -4642,39 +4909,93 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkAcquireNextImage2KHR(
     VkDevice device, const VkAcquireNextImageInfoKHR* pAcquireInfo, uint32_t* pImageIndex) {
     auto* wdev = unwrap_dev(device);
     auto& dev = *wdev->device_data;
-    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+    auto& runtime = LayerRuntime::instance();
+    auto& tel = runtime.telemetry();
+    tel.acquires.fetch_add(1, std::memory_order_relaxed);
 
-    auto fn = resolve_device_fn<PFN_vkAcquireNextImage2KHR>(dev, "vkAcquireNextImage2KHR");
-    if (!fn) {
-        return VK_ERROR_EXTENSION_NOT_PRESENT;
-    }
     if (!pAcquireInfo) {
-        return fn(wdev->real, nullptr, pImageIndex);
+        std::shared_lock<std::shared_mutex> gate(runtime.freeze_gate());
+        auto fn = resolve_device_fn<PFN_vkAcquireNextImage2KHR>(dev, "vkAcquireNextImage2KHR");
+        return fn ? fn(wdev->real, nullptr, pImageIndex) : VK_ERROR_EXTENSION_NOT_PRESENT;
     }
 
-    VkAcquireNextImageInfoKHR translated = *pAcquireInfo;
-    {
-        std::lock_guard<std::mutex> lock(dev.state_mutex);
-        translated.swapchain = translate_handle(dev.swapchains, pAcquireInfo->swapchain);
-        translated.semaphore = translate_handle(dev.semaphores, pAcquireInfo->semaphore);
-        auto fit = dev.fences.find(pAcquireInfo->fence);
-        if (fit != dev.fences.end()) {
-            fit->second.used_as_present_fence = true;
-            translated.fence = fit->second.real_handle;
+    auto run_once = [&](uint64_t slice_timeout) -> VkResult {
+        std::shared_lock<std::shared_mutex> gate(runtime.freeze_gate());
+        auto fn = resolve_device_fn<PFN_vkAcquireNextImage2KHR>(dev, "vkAcquireNextImage2KHR");
+        if (!fn) {
+            return VK_ERROR_EXTENSION_NOT_PRESENT;
         }
-        auto sit = dev.semaphores.find(pAcquireInfo->semaphore);
-        if (sit != dev.semaphores.end()) {
-            sit->second.acquired_pending = false;
+        VkAcquireNextImageInfoKHR translated = *pAcquireInfo;
+        translated.timeout = slice_timeout;
+        {
+            std::lock_guard<std::mutex> lock(dev.state_mutex);
+            translated.swapchain = translate_handle(dev.swapchains, pAcquireInfo->swapchain);
+            translated.semaphore = translate_handle(dev.semaphores, pAcquireInfo->semaphore);
+            auto fit = dev.fences.find(pAcquireInfo->fence);
+            if (fit != dev.fences.end()) {
+                fit->second.used_as_present_fence = true;
+                translated.fence = fit->second.real_handle;
+            }
+            auto sit = dev.semaphores.find(pAcquireInfo->semaphore);
+            if (sit != dev.semaphores.end()) {
+                sit->second.acquired_pending = false;
+            }
+        }
+        VkResult r = fn(wdev->real, &translated, pImageIndex);
+        if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) {
+            std::lock_guard<std::mutex> lock(dev.state_mutex);
+            auto sc_it = dev.swapchains.find(pAcquireInfo->swapchain);
+            if (sc_it != dev.swapchains.end()) {
+                sc_it->second.frame_acquired_in_flight = true;
+                sc_it->second.last_acquire_semaphore = pAcquireInfo->semaphore;
+            }
+            auto sit = dev.semaphores.find(pAcquireInfo->semaphore);
+            if (sit != dev.semaphores.end() && sit->second.semaphore_type == VK_SEMAPHORE_TYPE_BINARY) {
+                sit->second.binary_signaled = true;
+            }
+        }
+        return r;
+    };
+
+    const uint64_t timeout = pAcquireInfo->timeout;
+    VkResult res = VK_SUCCESS;
+    if (timeout == 0) {
+        res = run_once(0);
+    } else {
+        ScopedAtomicCounter active_guard(tel.active_acquires);
+        const bool infinite = (timeout == UINT64_MAX);
+        uint64_t remaining = timeout;
+        while (true) {
+            uint64_t slice = infinite ? kFreezeSafeWaitSliceNs : std::min(remaining, kFreezeSafeWaitSliceNs);
+            const auto t0 = std::chrono::steady_clock::now();
+            res = run_once(slice);
+            if (res != VK_TIMEOUT) {
+                break;
+            }
+            if (runtime.is_freeze_requested()) {
+                std::shared_lock<std::shared_mutex> pause_gate(runtime.freeze_gate());
+                continue;
+            }
+            if (!infinite) {
+                const uint64_t elapsed = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - t0).count());
+                const uint64_t step = std::max(elapsed, slice);
+                if (step >= remaining) {
+                    res = VK_TIMEOUT;
+                    break;
+                }
+                remaining -= step;
+            }
         }
     }
-    VkResult res = fn(wdev->real, &translated, pImageIndex);
-    if (res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR) {
-        std::lock_guard<std::mutex> lock(dev.state_mutex);
-        auto sc_it = dev.swapchains.find(pAcquireInfo->swapchain);
-        if (sc_it != dev.swapchains.end()) {
-            sc_it->second.frame_acquired_in_flight = true;
-            sc_it->second.last_acquire_semaphore = pAcquireInfo->semaphore;
-        }
+
+    tel.last_acquire_res.store(static_cast<int32_t>(res), std::memory_order_relaxed);
+    if ((res != VK_SUCCESS && !(res == VK_TIMEOUT && timeout == 0)) || runtime.consume_post_thaw_trace()) {
+        SQR_LOG_INFO("[TRACE] vkAcquireNextImage2KHR(sc=%p, idx=%u, sem=%p, fence=%p) -> VkResult=%d",
+                     static_cast<void*>(pAcquireInfo->swapchain), pImageIndex ? *pImageIndex : 0u,
+                     static_cast<void*>(pAcquireInfo->semaphore), static_cast<void*>(pAcquireInfo->fence),
+                     static_cast<int>(res));
     }
     return res;
 }
@@ -4683,10 +5004,13 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(
     VkQueue queue, const VkPresentInfoKHR* pPresentInfo) {
     auto* wq = unwrap_queue(queue);
     auto& dev = *wq->device_data;
-    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+    auto& runtime = LayerRuntime::instance();
+    auto& tel = runtime.telemetry();
+    std::shared_lock<std::shared_mutex> gate(runtime.freeze_gate());
 
     VkPresentInfoKHR translated = *pPresentInfo;
     std::vector<VkSemaphore> real_sems(pPresentInfo->waitSemaphoreCount);
+    std::vector<VkSemaphore> drain_sems;
     std::vector<VkSwapchainKHR> real_scs(pPresentInfo->swapchainCount);
     VkSwapchainPresentFenceInfoEXT fence_info_copy{};
     std::vector<VkFence> real_present_fences;
@@ -4695,7 +5019,19 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(
     {
         std::lock_guard<std::mutex> lock(dev.state_mutex);
         for (uint32_t i = 0; i < pPresentInfo->waitSemaphoreCount; ++i) {
-            real_sems[i] = translate_handle(dev.semaphores, pPresentInfo->pWaitSemaphores[i]);
+            VkSemaphore app_sem = pPresentInfo->pWaitSemaphores[i];
+            auto sit = dev.semaphores.find(app_sem);
+            if (sit != dev.semaphores.end()) {
+                real_sems[i] = sit->second.real_handle;
+                if (sit->second.semaphore_type == VK_SEMAPHORE_TYPE_BINARY) {
+                    if (sit->second.binary_signaled) {
+                        drain_sems.push_back(sit->second.real_handle);
+                    }
+                    sit->second.binary_signaled = false;
+                }
+            } else {
+                real_sems[i] = app_sem;
+            }
         }
         for (uint32_t i = 0; i < pPresentInfo->swapchainCount; ++i) {
             VkSwapchainKHR app_sc = pPresentInfo->pSwapchains[i];
@@ -4796,22 +5132,59 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(
     translated.pSwapchains = real_scs.empty() ? nullptr : real_scs.data();
 
     if (force_out_of_date) {
-        // Signal any VkSwapchainPresentFenceInfoEXT fences so DXVK/apps calling vkWaitForFences
-        // before recreating the swapchain never deadlock waiting on a skipped present!
+        if (pPresentInfo->pResults) {
+            for (uint32_t i = 0; i < pPresentInfo->swapchainCount; ++i) {
+                pPresentInfo->pResults[i] = VK_ERROR_OUT_OF_DATE_KHR;
+            }
+        }
+        // Drain any signaled binary wait semaphores AND signal any VkSwapchainPresentFenceInfoEXT fences
+        // so DXVK/VKD3D-Proton never leave binary semaphores dangling or deadlock waiting on present fences!
         if (dev.dispatch.QueueSubmit) {
-            for (VkFence rf : real_present_fences) {
-                if (rf != VK_NULL_HANDLE) {
-                    dev.dispatch.QueueSubmit(wq->real, 0, nullptr, rf);
+            VkFence first_fence = VK_NULL_HANDLE;
+            size_t fence_start = 0;
+            for (size_t i = 0; i < real_present_fences.size(); ++i) {
+                if (real_present_fences[i] != VK_NULL_HANDLE) {
+                    first_fence = real_present_fences[i];
+                    fence_start = i + 1;
+                    break;
+                }
+            }
+            if (!drain_sems.empty()) {
+                std::vector<VkPipelineStageFlags> stages(drain_sems.size(), VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+                VkSubmitInfo drain_si{};
+                drain_si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+                drain_si.waitSemaphoreCount = static_cast<uint32_t>(drain_sems.size());
+                drain_si.pWaitSemaphores = drain_sems.data();
+                drain_si.pWaitDstStageMask = stages.data();
+                dev.dispatch.QueueSubmit(wq->real, 1, &drain_si, first_fence);
+            } else if (first_fence != VK_NULL_HANDLE) {
+                dev.dispatch.QueueSubmit(wq->real, 0, nullptr, first_fence);
+            }
+            for (size_t i = fence_start; i < real_present_fences.size(); ++i) {
+                if (real_present_fences[i] != VK_NULL_HANDLE) {
+                    dev.dispatch.QueueSubmit(wq->real, 0, nullptr, real_present_fences[i]);
                 }
             }
         }
-        LayerRuntime::instance().increment_present_count();
+        tel.presents_ood.fetch_add(1, std::memory_order_relaxed);
+        tel.last_present_res.store(static_cast<int32_t>(VK_ERROR_OUT_OF_DATE_KHR), std::memory_order_relaxed);
+        SQR_LOG_INFO("[POST-THAW] vkQueuePresentKHR forced VK_ERROR_OUT_OF_DATE_KHR (drained=%zu wait sems, signaled=%zu fences)",
+                     drain_sems.size(), real_present_fences.size());
         return VK_ERROR_OUT_OF_DATE_KHR;
     }
 
     VkResult res = dev.dispatch.QueuePresentKHR(wq->real, &translated);
+    tel.last_present_res.store(static_cast<int32_t>(res), std::memory_order_relaxed);
     if (res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR) {
-        LayerRuntime::instance().increment_present_count();
+        tel.presents_ok.fetch_add(1, std::memory_order_relaxed);
+        runtime.increment_present_count();
+    } else if (res == VK_ERROR_OUT_OF_DATE_KHR) {
+        tel.presents_ood.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (res != VK_SUCCESS || runtime.consume_post_thaw_trace()) {
+        SQR_LOG_INFO("[TRACE] vkQueuePresentKHR(waitSems=%u, scs=%u, fences=%zu) -> VkResult=%d",
+                     pPresentInfo->waitSemaphoreCount, pPresentInfo->swapchainCount,
+                     real_present_fences.size(), static_cast<int>(res));
     }
     return res;
 }
@@ -4824,6 +5197,10 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkReleaseSwapchainImagesKHR(
 
     auto fn = reinterpret_cast<PFN_vkReleaseSwapchainImagesEXT>(
         dev.dispatch.GetDeviceProcAddr(wdev->real, "vkReleaseSwapchainImagesKHR"));
+    if (!fn) {
+        fn = reinterpret_cast<PFN_vkReleaseSwapchainImagesEXT>(
+            dev.dispatch.GetDeviceProcAddr(wdev->real, "vkReleaseSwapchainImagesEXT"));
+    }
     if (!fn) {
         return VK_ERROR_EXTENSION_NOT_PRESENT;
     }
@@ -4842,55 +5219,150 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkWaitForPresentKHR(
     VkDevice device, VkSwapchainKHR swapchain, uint64_t presentId, uint64_t timeout) {
     auto* wdev = unwrap_dev(device);
     auto& dev = *wdev->device_data;
-    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+    auto& runtime = LayerRuntime::instance();
+    auto& tel = runtime.telemetry();
 
-    VkSwapchainKHR real_sc = swapchain;
-    bool was_thawed = false;
-    {
-        std::lock_guard<std::mutex> lock(dev.state_mutex);
-        auto it = dev.swapchains.find(swapchain);
-        if (it != dev.swapchains.end()) {
-            real_sc = it->second.real_handle;
-            was_thawed = it->second.thawed_swapchain;
+    auto run_once = [&](uint64_t slice_timeout) -> VkResult {
+        std::shared_lock<std::shared_mutex> gate(runtime.freeze_gate());
+        VkSwapchainKHR real_sc = swapchain;
+        bool was_thawed = false;
+        {
+            std::lock_guard<std::mutex> lock(dev.state_mutex);
+            auto it = dev.swapchains.find(swapchain);
+            if (it != dev.swapchains.end()) {
+                real_sc = it->second.real_handle;
+                was_thawed = it->second.thawed_swapchain;
+            }
+        }
+        if (was_thawed) {
+            return VK_ERROR_OUT_OF_DATE_KHR;
+        }
+        auto fn = resolve_device_fn<PFN_vkWaitForPresentKHR>(dev, "vkWaitForPresentKHR");
+        if (!fn) {
+            return VK_ERROR_EXTENSION_NOT_PRESENT;
+        }
+        return fn(wdev->real, real_sc, presentId, slice_timeout);
+    };
+
+    VkResult res = VK_SUCCESS;
+    if (timeout == 0) {
+        res = run_once(0);
+    } else {
+        ScopedAtomicCounter active_guard(tel.active_wait_presents);
+        const bool infinite = (timeout == UINT64_MAX);
+        uint64_t remaining = timeout;
+        while (true) {
+            uint64_t slice = infinite ? kFreezeSafeWaitSliceNs : std::min(remaining, kFreezeSafeWaitSliceNs);
+            const auto t0 = std::chrono::steady_clock::now();
+            res = run_once(slice);
+            if (res != VK_TIMEOUT) {
+                break;
+            }
+            if (runtime.is_freeze_requested()) {
+                std::shared_lock<std::shared_mutex> pause_gate(runtime.freeze_gate());
+                continue;
+            }
+            if (!infinite) {
+                const uint64_t elapsed = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - t0).count());
+                const uint64_t step = std::max(elapsed, slice);
+                if (step >= remaining) {
+                    res = VK_TIMEOUT;
+                    break;
+                }
+                remaining -= step;
+            }
         }
     }
-    if (was_thawed) {
-        return VK_ERROR_OUT_OF_DATE_KHR;
+
+    if (res != VK_SUCCESS || runtime.consume_post_thaw_trace()) {
+        SQR_LOG_INFO("[TRACE] vkWaitForPresentKHR(sc=%p, presentId=%llu) -> VkResult=%d",
+                     static_cast<void*>(swapchain), static_cast<unsigned long long>(presentId),
+                     static_cast<int>(res));
     }
-    auto fn = reinterpret_cast<PFN_vkWaitForPresentKHR>(
-        dev.dispatch.GetDeviceProcAddr(wdev->real, "vkWaitForPresentKHR"));
-    if (!fn) {
-        return VK_ERROR_EXTENSION_NOT_PRESENT;
-    }
-    return fn(wdev->real, real_sc, presentId, timeout);
+    return res;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL hook_vkWaitForPresent2KHR(
     VkDevice device, VkSwapchainKHR swapchain, const void* pPresentWait2Info) {
     auto* wdev = unwrap_dev(device);
     auto& dev = *wdev->device_data;
-    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
-
+    auto& runtime = LayerRuntime::instance();
+    auto& tel = runtime.telemetry();
     using PFN_sqr_vkWaitForPresent2KHR = VkResult (VKAPI_CALL*)(VkDevice, VkSwapchainKHR, const void*);
-    VkSwapchainKHR real_sc = swapchain;
-    bool was_thawed = false;
-    {
-        std::lock_guard<std::mutex> lock(dev.state_mutex);
-        auto it = dev.swapchains.find(swapchain);
-        if (it != dev.swapchains.end()) {
-            real_sc = it->second.real_handle;
-            was_thawed = it->second.thawed_swapchain;
+
+    if (!pPresentWait2Info) {
+        std::shared_lock<std::shared_mutex> gate(runtime.freeze_gate());
+        auto fn = resolve_device_fn<PFN_sqr_vkWaitForPresent2KHR>(dev, "vkWaitForPresent2KHR");
+        return fn ? fn(wdev->real, translate_handle(dev.swapchains, swapchain), nullptr) : VK_ERROR_EXTENSION_NOT_PRESENT;
+    }
+
+    const auto* orig_info = static_cast<const SqrPresentWait2InfoKHR*>(pPresentWait2Info);
+    const uint64_t timeout = orig_info->timeout;
+
+    auto run_once = [&](uint64_t slice_timeout) -> VkResult {
+        std::shared_lock<std::shared_mutex> gate(runtime.freeze_gate());
+        VkSwapchainKHR real_sc = swapchain;
+        bool was_thawed = false;
+        {
+            std::lock_guard<std::mutex> lock(dev.state_mutex);
+            auto it = dev.swapchains.find(swapchain);
+            if (it != dev.swapchains.end()) {
+                real_sc = it->second.real_handle;
+                was_thawed = it->second.thawed_swapchain;
+            }
+        }
+        if (was_thawed) {
+            return VK_ERROR_OUT_OF_DATE_KHR;
+        }
+        auto fn = resolve_device_fn<PFN_sqr_vkWaitForPresent2KHR>(dev, "vkWaitForPresent2KHR");
+        if (!fn) {
+            return VK_ERROR_EXTENSION_NOT_PRESENT;
+        }
+        SqrPresentWait2InfoKHR sliced = *orig_info;
+        sliced.timeout = slice_timeout;
+        return fn(wdev->real, real_sc, &sliced);
+    };
+
+    VkResult res = VK_SUCCESS;
+    if (timeout == 0) {
+        res = run_once(0);
+    } else {
+        ScopedAtomicCounter active_guard(tel.active_wait_presents);
+        const bool infinite = (timeout == UINT64_MAX);
+        uint64_t remaining = timeout;
+        while (true) {
+            uint64_t slice = infinite ? kFreezeSafeWaitSliceNs : std::min(remaining, kFreezeSafeWaitSliceNs);
+            const auto t0 = std::chrono::steady_clock::now();
+            res = run_once(slice);
+            if (res != VK_TIMEOUT) {
+                break;
+            }
+            if (runtime.is_freeze_requested()) {
+                std::shared_lock<std::shared_mutex> pause_gate(runtime.freeze_gate());
+                continue;
+            }
+            if (!infinite) {
+                const uint64_t elapsed = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - t0).count());
+                const uint64_t step = std::max(elapsed, slice);
+                if (step >= remaining) {
+                    res = VK_TIMEOUT;
+                    break;
+                }
+                remaining -= step;
+            }
         }
     }
-    if (was_thawed) {
-        return VK_ERROR_OUT_OF_DATE_KHR;
+
+    if (res != VK_SUCCESS || runtime.consume_post_thaw_trace()) {
+        SQR_LOG_INFO("[TRACE] vkWaitForPresent2KHR(sc=%p, presentId=%llu) -> VkResult=%d",
+                     static_cast<void*>(swapchain), static_cast<unsigned long long>(orig_info->presentId),
+                     static_cast<int>(res));
     }
-    auto fn = reinterpret_cast<PFN_sqr_vkWaitForPresent2KHR>(
-        dev.dispatch.GetDeviceProcAddr(wdev->real, "vkWaitForPresent2KHR"));
-    if (!fn) {
-        return VK_ERROR_EXTENSION_NOT_PRESENT;
-    }
-    return fn(wdev->real, real_sc, pPresentWait2Info);
+    return res;
 }
 
 } // namespace sqr

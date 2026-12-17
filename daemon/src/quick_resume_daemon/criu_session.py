@@ -16,6 +16,7 @@ import os
 import shutil
 import signal
 import subprocess
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -30,7 +31,7 @@ from .health_guard import (
     prune_old_logs,
 )
 from .ipc_client import IpcStatus, LayerIpcClient, LifecycleState
-from .snapshot_store import SnapshotSlot, SnapshotStore, StageTimingsMs
+from .snapshot_store import SnapshotSlot, SnapshotStore, StageTimingsMs, _dir_size_bytes
 from .steam_ipc_proxy import SteamIpcProxy
 from .wayland_proxy import (
     GameProxyBundle,
@@ -210,12 +211,24 @@ class CriuGameSession:
         self.pre_suspend_present_count: int = 0
         self.session_sock_path: Optional[Path] = None
         self.persistent_log_path: Optional[Path] = None
+        self.live_logging: bool = False
+        self.live_log_path: Optional[Path] = None
+        self._live_stop: Optional[threading.Event] = None
+        self._live_thread: Optional[threading.Thread] = None
+        self._live_poll_lock = threading.Lock()
+        self._post_resume_watch_until: float = 0.0
+        self._last_stall_diag_ts: float = 0.0
         self.last_slot_raw_bytes: int = 0
         self.last_slot_compressed_bytes: int = 0
         self.last_slot_vram_evicted_bytes: int = 0
         self.last_compression_mb_per_sec: float = 0.0
         self.suspended_at_wall: float = 0.0
         self.game_on_microsd: bool = False
+        self.used_tcp_close_fallback: bool = False
+        self.bg_compressing: bool = False
+        self.last_error: str = ""
+        self._bg_compress_cancel: Optional[threading.Event] = None
+        self._bg_compress_thread: Optional[threading.Thread] = None
         self._op_progress: Dict[str, Any] = {
             "active": False,
             "operation": "",
@@ -339,6 +352,269 @@ class CriuGameSession:
     def _log(self, msg: str) -> None:
         if self._log_fn:
             self._log_fn(msg)
+
+    def _live_log(self, msg: str) -> None:
+        line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n"
+        lp = self.live_log_path
+        if lp is not None:
+            try:
+                lp.parent.mkdir(parents=True, exist_ok=True)
+                with lp.open("a", encoding="utf-8") as f:
+                    f.write(line)
+                    f.flush()
+            except OSError:
+                pass
+
+    def _resolve_ns_pid_to_host_pid(self, target_ns_pid: int) -> int:
+        if target_ns_pid <= 0 or self.pid <= 0:
+            return self.pid
+        for hpid in _collect_tree_pids(self.pid, include_ns_pids=False):
+            try:
+                st_txt = Path(f"/proc/{hpid}/status").read_text(encoding="utf-8", errors="ignore")
+                for line in st_txt.splitlines():
+                    if line.startswith("NSpid:"):
+                        toks = [int(t) for t in line.split()[1:] if t.isdigit()]
+                        if toks and toks[-1] == target_ns_pid:
+                            return hpid
+                        break
+            except OSError:
+                continue
+        return self.pid
+
+    def _get_tree_rss_mib(self) -> tuple[int, float]:
+        if self.pid <= 0:
+            return (0, 0.0)
+        pids = _collect_tree_pids(self.pid, include_ns_pids=False)
+        total_kb = 0
+        for p in pids:
+            try:
+                for ln in Path(f"/proc/{p}/status").read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if ln.startswith("VmRSS:"):
+                        parts = ln.split()
+                        if len(parts) >= 2 and parts[1].isdigit():
+                            total_kb += int(parts[1])
+                        break
+            except OSError:
+                continue
+        return (len(pids), round(total_kb / 1024.0, 1))
+
+    def _snapshot_proxy_bytes(self) -> Dict[str, tuple[int, int]]:
+        totals: Dict[str, tuple[int, int]] = {}
+        for name, prx in self.bundle.proxies.items():
+            c2u = 0
+            u2c = 0
+            try:
+                with prx._lock:
+                    for ch in prx._channels.values():
+                        c2u += int(getattr(ch, "bytes_c2u", 0) or 0)
+                        u2c += int(getattr(ch, "bytes_u2c", 0) or 0)
+            except Exception:
+                pass
+            totals[name] = (c2u, u2c)
+        return totals
+
+    def _capture_live_stall_diag(self, reason: str, proxy_deltas: Dict[str, tuple[int, int]]) -> None:
+        now = time.monotonic()
+        if (now - self._last_stall_diag_ts) < 12.0:
+            return
+        self._last_stall_diag_ts = now
+
+        diag_pid = self.pid
+        stem = self.ipc_socket.stem
+        if stem.startswith("layer-") and stem[6:].isdigit():
+            diag_pid = self._resolve_ns_pid_to_host_pid(int(stem[6:]))
+
+        px_str = ", ".join(
+            f"{k}(c2u=+{c}B u2c=+{u}B)"
+            for k, (c, u) in sorted(proxy_deltas.items())
+            if c > 0 or u > 0
+        ) or "idle"
+        header = (
+            f"LIVE STALL DETECTED ({reason}) | primary_host_pid={diag_pid} root_pid={self.pid} "
+            f"sock={self.ipc_socket.name} | proxy_activity=[{px_str}]"
+        )
+        self._log(header)
+        self._live_log(header)
+
+        if diag_pid > 0 and is_pid_alive(diag_pid):
+            try:
+                # Non-invasive read-only /proc/<pid>/task/*/wchan + syscall snapshot (does NOT pause game)
+                diag = self.runner.run(["diag", "--pid", str(diag_pid)], timeout=10.0)
+                diag_line = f"LIVE STALL DIAG (PID {diag_pid}): {json.dumps(diag)[:3500]}"
+                self._log(diag_line)
+                self._live_log(diag_line)
+            except Exception as exc:
+                self._live_log(f"LIVE STALL DIAG warning: {exc}")
+
+        if self.game_log.is_file():
+            try:
+                tail_lines = self.game_log.read_text(encoding="utf-8", errors="replace").splitlines()[-35:]
+                if tail_lines:
+                    self._live_log("--- game.log tail at stall ---\n" + "\n".join(tail_lines))
+            except OSError:
+                pass
+
+    def set_live_logging(self, enabled: bool) -> None:
+        self.live_logging = bool(enabled)
+        if self.live_logging:
+            if self.live_log_path is None:
+                plog_dir = get_persistent_log_dir()
+                stamp = time.strftime("%Y%m%d-%H%M%S")
+                self.live_log_path = plog_dir / f"live-{self.app_id}-{stamp}-{os.getpid()}.log"
+            self._live_log(
+                f"Live logging ENABLED for {self.title} (AppID {self.app_id}, state={self.state}, pid={self.pid})"
+            )
+            self._ensure_live_monitor_started()
+        else:
+            if self.live_log_path is not None:
+                self._live_log(f"Live logging DISABLED for {self.title}")
+
+    def _ensure_live_monitor_started(self) -> None:
+        if self._live_thread is not None and self._live_thread.is_alive():
+            return
+        stop_ev = threading.Event()
+        self._live_stop = stop_ev
+
+        def _monitor_loop() -> None:
+            prev_presents: Optional[int] = None
+            prev_ts = time.monotonic()
+            prev_px = self._snapshot_proxy_bytes()
+            zero_frame_secs = 0.0
+
+            while not stop_ev.is_set():
+                stop_ev.wait(2.0)
+                if stop_ev.is_set():
+                    break
+                now = time.monotonic()
+                watching = self.live_logging or (now < self._post_resume_watch_until)
+                if not watching or self.state != "RUNNING" or self.pid <= 0:
+                    prev_presents = None
+                    zero_frame_secs = 0.0
+                    prev_ts = now
+                    continue
+
+                with self._live_poll_lock:
+                    # Double-check state under lock so we NEVER poll layer IPC during SUSPENDING/CRIU dump!
+                    if self.state != "RUNNING" or self.pid <= 0:
+                        prev_presents = None
+                        zero_frame_secs = 0.0
+                        continue
+                    dt = max(0.1, now - prev_ts)
+                    prev_ts = now
+
+                    cur_px = self._snapshot_proxy_bytes()
+                    px_deltas: Dict[str, tuple[int, int]] = {}
+                    for k, (c, u) in cur_px.items():
+                        pc, pu = prev_px.get(k, (0, 0))
+                        px_deltas[k] = (max(0, c - pc), max(0, u - pu))
+                    prev_px = cur_px
+
+                    layer_st = None
+                    try:
+                        resp = LayerIpcClient(self.ipc_socket, timeout_seconds=1.0).get_status()
+                        layer_st = resp.layer_status
+                    except OSError:
+                        pass
+
+                    if layer_st is None:
+                        if self.live_logging:
+                            self._live_log(
+                                f"[LIVE] state={self.state} pid={self.pid} layer_ipc=UNREACHABLE ({self.ipc_socket.name})"
+                            )
+                        continue
+
+                    cur_pres = int(layer_st.present_count)
+                    d_pres = 0 if prev_presents is None else max(0, cur_pres - prev_presents)
+                    prev_presents = cur_pres
+                    fps = d_pres / dt
+                    proc_cnt, rss_mib = self._get_tree_rss_mib()
+                    vram_mib = round(int(layer_st.tracked_vram_bytes) / (1024 * 1024), 1)
+
+                    pulse_c, pulse_u = px_deltas.get("pulse", (0, 0))
+                    x11_c, x11_u = px_deltas.get("x11", (0, 0))
+                    audio_active = (pulse_c + pulse_u) > 0
+
+                    if self.live_logging:
+                        self._live_log(
+                            f"[LIVE] state={self.state} fps={fps:.1f} pres={cur_pres}(+{d_pres}) "
+                            f"sc={layer_st.tracked_swapchains} vram={vram_mib}MiB rss={rss_mib}MiB "
+                            f"procs={proc_cnt} drm_fds={layer_st.open_drm_fds} "
+                            f"x11=(+{x11_c}/+{x11_u}B) pulse=(+{pulse_c}/+{pulse_u}B)"
+                        )
+
+                    if layer_st.tracked_swapchains > 0 and d_pres == 0:
+                        zero_frame_secs += dt
+                        if zero_frame_secs >= 5.0:
+                            reason = (
+                                f"0 frames for {zero_frame_secs:.0f}s while audio active (pulse +{pulse_c + pulse_u}B)"
+                                if audio_active
+                                else f"0 frames for {zero_frame_secs:.0f}s (x11 +{x11_c + x11_u}B)"
+                            )
+                            self._capture_live_stall_diag(reason, px_deltas)
+                    else:
+                        zero_frame_secs = 0.0
+
+        t = threading.Thread(target=_monitor_loop, name=f"LiveLog-{self.app_id}", daemon=True)
+        self._live_thread = t
+        t.start()
+
+    def _stop_live_monitor(self) -> None:
+        ev = self._live_stop
+        th = self._live_thread
+        if ev is not None:
+            ev.set()
+        if th is not None and th.is_alive() and th is not threading.current_thread():
+            th.join(timeout=2.5)
+        self._live_stop = None
+        self._live_thread = None
+
+    def _cancel_bg_compress(self) -> None:
+        ev = self._bg_compress_cancel
+        th = self._bg_compress_thread
+        if ev is not None:
+            ev.set()
+        if th is not None and th.is_alive() and th is not threading.current_thread():
+            th.join(timeout=5.0)
+        self._bg_compress_cancel = None
+        self._bg_compress_thread = None
+        self.bg_compressing = False
+
+    def _save_criu_log(self, images_dir: Path, op: str) -> Optional[Path]:
+        """Preserve CRIU `dump.log` / `restore.log` into persistent logs for post-mortem diagnosis."""
+        src = images_dir / f"{op}.log"
+        if not src.is_file():
+            return None
+        try:
+            plog_dir = get_persistent_log_dir()
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            dst = plog_dir / f"criu-{self.app_id}-{op}-{stamp}.log"
+            shutil.copy2(src, dst)
+            try:
+                shutil.copy2(src, Path(f"/tmp/sleepymachine-last-criu-{op}.log"))
+            except OSError:
+                pass
+            return dst
+        except OSError:
+            return None
+
+    def _kill_process_tree(self, root_pid: int) -> None:
+        if root_pid <= 0:
+            return
+        pids = sorted(_collect_tree_pids(root_pid, include_ns_pids=False), reverse=True)
+        for p in pids:
+            try:
+                os.kill(p, signal.SIGTERM)
+            except OSError:
+                pass
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline and any(is_pid_alive(p) for p in pids):
+            time.sleep(0.05)
+        for p in pids:
+            if is_pid_alive(p):
+                try:
+                    os.kill(p, signal.SIGKILL)
+                except OSError:
+                    pass
 
     def _handle_steam_stop(self) -> None:
         """Called when Steam kills our sentinel PID (user clicked 'Stop' in Steam)."""
@@ -464,6 +740,7 @@ class CriuGameSession:
         store: SnapshotStore,
         codec: Optional[str] = None,
         game_on_microsd: bool = False,
+        background_compress: Optional[bool] = None,
     ) -> SuspendOutcome:
         if self.state != "RUNNING" or self.pid <= 0:
             return SuspendOutcome(ok=False, message=f"Session is not running (state={self.state})")
@@ -501,9 +778,11 @@ class CriuGameSession:
             f"{[hex(w) for w in win_ids]} | live Vulkan processes={len(live_layers)}"
         )
 
-        # Mark SUSPENDING BEFORE FREEZE so Desktop Tester / Decky / session_server stop polling
-        # `layer-*.sock` immediately — eliminating the CRIU "Runaway socket" dump race!
+        # Mark SUSPENDING BEFORE FREEZE so Desktop Tester / Decky / session_server / live monitor
+        # stop polling `layer-*.sock` immediately — eliminating the CRIU "Runaway socket" dump race!
         self.state = "SUSPENDING"
+        with self._live_poll_lock:
+            pass
         self.game_on_microsd = bool(game_on_microsd)
 
         # Estimate total suspend duration from live VRAM + RSS so UI can show a live countdown
@@ -656,11 +935,23 @@ class CriuGameSession:
 
         dump_res = self.runner.run(dump_args, timeout=120.0)
         timings.criu_dump_ms = float(dump_res.get("criu_dump_ms", 0.0))
+        nl_drain = dump_res.get("netlink_drain") or {}
+        if nl_drain.get("netlink_sockets"):
+            self._log(
+                f"Pre-dump netlink drain: sockets={nl_drain.get('netlink_sockets')}, "
+                f"packets={nl_drain.get('drained_packets')}, bytes={nl_drain.get('drained_bytes')}, "
+                f"attempts={dump_res.get('attempts', 1)}"
+            )
+        if dump_res.get("used_tcp_close_fallback"):
+            self._log("CRIU dump succeeded using --tcp-close fallback for external TCP socket(s).")
 
         if not dump_res.get("ok"):
             err_detail = str(dump_res.get("dump_log_errors") or dump_res.get("stderr") or dump_res.get("error") or "")
+            saved_log = self._save_criu_log(images_dir, "dump")
+            log_hint = f" (full log: {saved_log.name})" if saved_log else ""
             # Clean rollback: discard failed slot first so disk space never leaks, then resume proxies & thaw!
-            self._log(f"criu dump failed (rc={dump_res.get('returncode', -1)}): {err_detail[-600:]}")
+            self.last_error = f"criu dump failed (rc={dump_res.get('returncode', -1)}){log_hint}: {err_detail[-1200:]}"
+            self._log(f"criu dump failed (rc={dump_res.get('returncode', -1)}){log_hint}:\n{err_detail[-1500:]}")
             self._log(f"criu dump failed — rolling back and resuming {self.title} cleanly…")
             store.discard_slot(slot_id)
             self.steam_proxy.reconnect_and_resume()
@@ -684,10 +975,13 @@ class CriuGameSession:
             self._set_progress(active=False, stage="failed", stage_label="Suspend failed — rolled back")
             return SuspendOutcome(
                 ok=False,
-                message=f"criu dump failed (rc={dump_res.get('returncode', -1)})",
+                message=f"criu dump failed (rc={dump_res.get('returncode', -1)}){log_hint}",
                 timings=timings,
                 error_detail=err_detail,
             )
+
+        self.used_tcp_close_fallback = bool(dump_res.get("used_tcp_close_fallback", False))
+        self.last_error = ""
 
         # Verify process has genuinely exited (0 RAM / 0 VRAM)
         wait_gone_deadline = time.monotonic() + 2.0
@@ -695,57 +989,173 @@ class CriuGameSession:
             time.sleep(0.02)
         proc_gone = not is_pid_alive(self.pid)
 
-        # 7. Stream-compress CRIU checkpoint images to NVMe & enforce quota
+        # 7. Preserve dump.log if verbose logging or debug dir enabled, then compress to NVMe
         dbg_dir_env = os.environ.get("SQR_CRIU_DEBUG_DIR")
         if dbg_dir_env:
             dbg_p = Path(dbg_dir_env)
             dbg_p.mkdir(parents=True, exist_ok=True)
             if (images_dir / "dump.log").is_file():
                 shutil.copy2(images_dir / "dump.log", dbg_p / "dump.log")
+        elif store.config.verbose_logging:
+            self._save_criu_log(images_dir, "dump")
+
         if codec:
             store.update_config(compression=codec)
-        eff_codec = codec or store.config.compression or "zstd-1"
-        self._set_progress(
-            active=True,
-            operation="suspend",
-            stage="compress",
-            stage_label=f"Compressing snapshot to NVMe ({eff_codec})…",
-            stage_index=3,
-            stage_total=3,
-        )
-        slot.timings = timings
-        store.save_slot(slot)
-        slot = store.compress_slot(slot_id, remove_raw_images=True)
-        timings = slot.timings
+        eff_codec = codec or store.config.compression or "zstd-fast"
+        slot.compression = eff_codec
 
-        comp_mbps = (
-            (slot.raw_bytes / (1024 * 1024)) / (timings.compress_ms / 1000.0)
-            if timings.compress_ms > 0
-            else 0.0
+        use_bg = (
+            background_compress
+            if background_compress is not None
+            else (store.config.background_compression and os.environ.get("SQR_SYNC_COMPRESS") != "1")
         )
+
+        raw_bytes = _dir_size_bytes(images_dir)
         self.dumped_inodes = proxied_inodes
         self.dumped_nonblock_inodes = nonblock_inodes & proxied_inodes
         self.dumped_ext_devs = ext_devs
         self.had_unproxied_sockets = bool(unproxied)
         self.suspended_slot_id = slot.slot_id
-        self.last_slot_raw_bytes = slot.raw_bytes
-        self.last_slot_compressed_bytes = slot.size_bytes
-        self.last_slot_vram_evicted_bytes = vram_evicted
-        self.last_compression_mb_per_sec = round(comp_mbps, 1)
         self.suspended_at_wall = time.time()
-        self.state = "SUSPENDED"
-        self._set_progress(
-            active=False,
-            operation="suspend",
-            stage="done",
-            stage_label=f"Suspended ({slot.size_bytes / 1048576:.1f} MiB, {comp_mbps:.0f} MB/s)",
-            stage_index=3,
-            stage_total=3,
-            vram_bytes=vram_evicted,
-            raw_bytes=slot.raw_bytes,
-            compressed_bytes=slot.size_bytes,
-            compression_mb_per_sec=comp_mbps,
-        )
+
+        if eff_codec == "none":
+            slot.raw_bytes = raw_bytes
+            slot.size_bytes = raw_bytes
+            slot.archive_path = None
+            timings.compress_ms = 0.0
+            timings.total_suspend_ms = round(timings.freeze_ms + timings.criu_dump_ms, 2)
+            slot.timings = timings
+            store.save_slot(slot)
+            store.enforce_quota(incoming_bytes=0, protect_slot_id=slot_id)
+            self.last_slot_raw_bytes = raw_bytes
+            self.last_slot_compressed_bytes = raw_bytes
+            self.last_slot_vram_evicted_bytes = vram_evicted
+            self.last_compression_mb_per_sec = 0.0
+            self.state = "SUSPENDED"
+            self._set_progress(
+                active=False,
+                operation="suspend",
+                stage="done",
+                stage_label=f"Suspended raw ({raw_bytes / 1048576:.1f} MiB, instant)",
+                stage_index=3,
+                stage_total=3,
+                vram_bytes=vram_evicted,
+                raw_bytes=raw_bytes,
+                compressed_bytes=raw_bytes,
+                compression_mb_per_sec=0.0,
+            )
+            self._log(
+                f"SUSPEND COMPLETE (raw/instant): freeze={timings.freeze_ms:.0f}ms dump={timings.criu_dump_ms:.0f}ms "
+                f"total={timings.total_suspend_ms:.0f}ms size={raw_bytes / 1048576:.1f} MiB"
+            )
+        elif use_bg:
+            # Zero-wait instant sleep: process is already closed (0 B RAM/VRAM) and raw criu_images/
+            # is immediately resumable; compress in background at low priority to reclaim NVMe space!
+            slot.raw_bytes = raw_bytes
+            slot.size_bytes = raw_bytes
+            timings.compress_ms = 0.0
+            timings.total_suspend_ms = round(timings.freeze_ms + timings.criu_dump_ms, 2)
+            slot.timings = timings
+            store.save_slot(slot)
+            self.last_slot_raw_bytes = raw_bytes
+            self.last_slot_compressed_bytes = raw_bytes
+            self.last_slot_vram_evicted_bytes = vram_evicted
+            self.last_compression_mb_per_sec = 0.0
+            self.bg_compressing = True
+            self.state = "SUSPENDED"
+            self._set_progress(
+                active=False,
+                operation="suspend",
+                stage="done",
+                stage_label=f"Suspended (compressing {raw_bytes / 1048576:.0f} MiB in background…)",
+                stage_index=3,
+                stage_total=3,
+                vram_bytes=vram_evicted,
+                raw_bytes=raw_bytes,
+                compressed_bytes=raw_bytes,
+                compression_mb_per_sec=0.0,
+            )
+            self._log(
+                f"SUSPEND READY (zero-wait): freeze={timings.freeze_ms:.0f}ms dump={timings.criu_dump_ms:.0f}ms "
+                f"total={timings.total_suspend_ms:.0f}ms raw={raw_bytes / 1048576:.1f} MiB "
+                f"(starting background {eff_codec} compression…)"
+            )
+
+            cancel_ev = threading.Event()
+            self._bg_compress_cancel = cancel_ev
+
+            def _bg_worker() -> None:
+                try:
+                    cslot = store.compress_slot(
+                        slot_id,
+                        remove_raw_images=True,
+                        cancel_event=cancel_ev,
+                        low_priority=True,
+                    )
+                    if not cancel_ev.is_set():
+                        mbps = (
+                            (cslot.raw_bytes / (1024 * 1024)) / (cslot.timings.compress_ms / 1000.0)
+                            if cslot.timings.compress_ms > 0
+                            else 0.0
+                        )
+                        self.last_slot_compressed_bytes = cslot.size_bytes
+                        self.last_compression_mb_per_sec = round(mbps, 1)
+                        self._log(
+                            f"Background {eff_codec} compression done: {cslot.raw_bytes / 1048576:.1f} -> "
+                            f"{cslot.size_bytes / 1048576:.1f} MiB ({cslot.compression_ratio:.2f}x) "
+                            f"in {cslot.timings.compress_ms:.0f}ms ({mbps:.0f} MB/s)"
+                        )
+                except InterruptedError:
+                    self._log("Background compression cancelled cleanly for immediate resume.")
+                except Exception as exc:
+                    self._log(f"Background compression warning (raw snapshot remains intact): {exc}")
+                finally:
+                    self.bg_compressing = False
+
+            bg_t = threading.Thread(target=_bg_worker, name=f"BgCompress-{self.app_id}", daemon=True)
+            self._bg_compress_thread = bg_t
+            bg_t.start()
+        else:
+            self._set_progress(
+                active=True,
+                operation="suspend",
+                stage="compress",
+                stage_label=f"Compressing snapshot to NVMe ({eff_codec})…",
+                stage_index=3,
+                stage_total=3,
+            )
+            slot.timings = timings
+            store.save_slot(slot)
+            slot = store.compress_slot(slot_id, remove_raw_images=True)
+            timings = slot.timings
+
+            comp_mbps = (
+                (slot.raw_bytes / (1024 * 1024)) / (timings.compress_ms / 1000.0)
+                if timings.compress_ms > 0
+                else 0.0
+            )
+            self.last_slot_raw_bytes = slot.raw_bytes
+            self.last_slot_compressed_bytes = slot.size_bytes
+            self.last_slot_vram_evicted_bytes = vram_evicted
+            self.last_compression_mb_per_sec = round(comp_mbps, 1)
+            self.state = "SUSPENDED"
+            self._set_progress(
+                active=False,
+                operation="suspend",
+                stage="done",
+                stage_label=f"Suspended ({slot.size_bytes / 1048576:.1f} MiB, {comp_mbps:.0f} MB/s)",
+                stage_index=3,
+                stage_total=3,
+                vram_bytes=vram_evicted,
+                raw_bytes=slot.raw_bytes,
+                compressed_bytes=slot.size_bytes,
+                compression_mb_per_sec=comp_mbps,
+            )
+            self._log(
+                f"SUSPEND COMPLETE: freeze={timings.freeze_ms:.0f}ms dump={timings.criu_dump_ms:.0f}ms "
+                f"comp={timings.compress_ms:.0f}ms total={timings.total_suspend_ms:.0f}ms "
+                f"({slot.raw_bytes / 1048576:.1f} -> {slot.size_bytes / 1048576:.1f} MiB, {comp_mbps:.0f} MB/s)"
+            )
 
         return SuspendOutcome(
             ok=True,
@@ -767,6 +1177,9 @@ class CriuGameSession:
     def resume_from_disk(self, store: SnapshotStore, cleanup_slot: bool = True) -> ResumeOutcome:
         if self.state != "SUSPENDED" or not self.suspended_slot_id:
             return ResumeOutcome(ok=False, message=f"No suspended CRIU slot for {self.title}")
+
+        # Cancel any in-flight background compression so raw criu_images/ stays intact (0 ms decompress!)
+        self._cancel_bg_compress()
 
         slot_id = self.suspended_slot_id
         slot = store.get_slot(slot_id)
@@ -876,6 +1289,8 @@ class CriuGameSession:
         ]
         if self.had_unproxied_sockets:
             restore_args.append("--ext-unix-sk")
+        if self.used_tcp_close_fallback:
+            restore_args.append("--tcp-close")
         restore_res = self.runner.run(restore_args, timeout=120.0)
         handoff_thread.join(timeout=3.0)
         slot.timings.criu_restore_ms = float(restore_res.get("criu_restore_ms", 0.0))
@@ -887,13 +1302,17 @@ class CriuGameSession:
                 or restore_res.get("error")
                 or ""
             )
+            saved_log = self._save_criu_log(images_dir, "restore")
+            log_hint = f" (full log: {saved_log.name})" if saved_log else ""
+            self.last_error = f"criu restore failed (rc={restore_res.get('returncode', -1)}){log_hint}: {err_detail[-1200:]}"
+            self._log(f"criu restore failed (rc={restore_res.get('returncode', -1)}){log_hint}:\n{err_detail[-1500:]}")
             # Clean up decompressed raw images so failed restores don't leak multi-GiB disk space
-            if images_dir.exists() and slot.archive_path and Path(slot.archive_path).is_file():
+            if images_dir.exists() and slot.archive_path and Path(slot.archive_path).exists():
                 shutil.rmtree(images_dir, ignore_errors=True)
             self._set_progress(active=False, stage="failed", stage_label="Resume failed during memory restore")
             return ResumeOutcome(
                 ok=False,
-                message=f"criu restore failed (rc={restore_res.get('returncode', -1)})",
+                message=f"criu restore failed (rc={restore_res.get('returncode', -1)}){log_hint}",
                 timings=slot.timings,
                 error_detail=err_detail,
             )
@@ -929,27 +1348,55 @@ class CriuGameSession:
         thaw_targets = list(self._frozen_layer_sockets) if self._frozen_layer_sockets else [self.ipc_socket]
         t_thaw0 = time.perf_counter()
         th = None
+        def _cleanup_failed_thaw(reason: str, failed_sock: Optional[Path] = None) -> None:
+            self.last_error = reason
+            self._log(f"RESUME THAW FAILED: {reason}")
+            # Capture exact blocked syscall + thread backtraces of the actual stuck Vulkan process
+            # (not just ns PID 2 proton wrapper!) before killing the stuck restored tree.
+            if self.pid > 0 and is_pid_alive(self.pid):
+                diag_pid = self.pid
+                if failed_sock is not None:
+                    stem = failed_sock.stem  # e.g. "layer-98"
+                    if stem.startswith("layer-") and stem[6:].isdigit():
+                        diag_pid = self._resolve_ns_pid_to_host_pid(int(stem[6:]))
+                try:
+                    diag = self.runner.run(["diag", "--pid", str(diag_pid), "--bt"], timeout=20.0)
+                    self._log(f"THAW failure diag (PID {diag_pid}, root {self.pid}): {json.dumps(diag)[:3500]}")
+                except Exception as dexc:
+                    self._log(f"THAW diag warning: {dexc}")
+                self._kill_process_tree(self.pid)
+                self._log(f"Cleaned up stuck restored process tree (PID {self.pid}) so wineserver/locks do not leak.")
+                self.pid = 0
+            try:
+                self.steam_proxy.pause_and_disconnect_steam()
+                self.bundle.pause_all()
+            except Exception:
+                pass
+            if images_dir.exists() and slot.archive_path and Path(slot.archive_path).exists():
+                shutil.rmtree(images_dir, ignore_errors=True)
+            self._set_progress(active=False, stage="failed", stage_label="Resume failed during GPU restore")
+
         for sock_path in thaw_targets:
             c = LayerIpcClient(sock_path, timeout_seconds=45.0)
             try:
                 resp = c.thaw()
             except OSError as exc:
-                if images_dir.exists() and slot.archive_path and Path(slot.archive_path).is_file():
-                    shutil.rmtree(images_dir, ignore_errors=True)
-                self._set_progress(active=False, stage="failed", stage_label="Resume failed during GPU restore")
+                msg = f"Layer THAW IPC failed after restore on {sock_path.name}: {exc}"
+                _cleanup_failed_thaw(msg, failed_sock=sock_path)
                 return ResumeOutcome(
                     ok=False,
-                    message=f"Layer THAW IPC failed after restore on {sock_path.name}: {exc}",
+                    message=msg,
                     timings=slot.timings,
+                    error_detail=msg,
                 )
             if resp.status != IpcStatus.OK or resp.layer_status is None or resp.layer_status.lifecycle_state != LifecycleState.RUNNING:
-                if images_dir.exists() and slot.archive_path and Path(slot.archive_path).is_file():
-                    shutil.rmtree(images_dir, ignore_errors=True)
-                self._set_progress(active=False, stage="failed", stage_label="Resume failed during GPU restore")
+                msg = f"Layer THAW failed on {sock_path.name} (status={resp.status.name})"
+                _cleanup_failed_thaw(msg, failed_sock=sock_path)
                 return ResumeOutcome(
                     ok=False,
-                    message=f"Layer THAW failed on {sock_path.name} (status={resp.status.name})",
+                    message=msg,
                     timings=slot.timings,
+                    error_detail=msg,
                 )
             if sock_path == self.ipc_socket or th is None:
                 th = resp
@@ -969,19 +1416,27 @@ class CriuGameSession:
         show_windows(shown_wins, display=self.upstream_display)
         self.hidden_window_ids = []
 
-        # 8. Measure exact Warm-Up time to the first post-resume rendered frame!
+        # 8. Measure exact Warm-Up time to the first genuine post-resume rendered frame!
         baseline_frames = th.layer_status.present_count
-        first_frame_ms = round((time.perf_counter() - t_total0) * 1000.0, 2)
+        first_frame_ms = 0.0
+        first_frame_seen = False
         deadline = time.perf_counter() + 5.0
         while time.perf_counter() < deadline:
             try:
                 cur = client.get_status().layer_status
                 if cur is not None and cur.present_count > baseline_frames:
                     first_frame_ms = round((time.perf_counter() - t_total0) * 1000.0, 2)
+                    first_frame_seen = True
                     break
             except OSError:
                 break
-            time.sleep(0.005)
+            time.sleep(0.01)
+        if not first_frame_seen:
+            first_frame_ms = round((time.perf_counter() - t_total0) * 1000.0, 2)
+            self._log(
+                f"POST-RESUME WARNING: 0 real frames presented within 5s after THAW "
+                f"(baseline_presents={baseline_frames}, sock={self.ipc_socket.name})!"
+            )
 
         slot.timings.total_resume_ms = round(
             slot.timings.decompress_ms + slot.timings.criu_restore_ms + slot.timings.thaw_ms,
@@ -996,13 +1451,28 @@ class CriuGameSession:
             dbg_p.mkdir(parents=True, exist_ok=True)
             if (images_dir / "restore.log").is_file():
                 shutil.copy2(images_dir / "restore.log", dbg_p / "restore.log")
+        elif store.config.verbose_logging:
+            self._save_criu_log(images_dir, "restore")
         if cleanup_slot:
             store.discard_slot(slot_id)
         elif images_dir.exists():
             shutil.rmtree(images_dir, ignore_errors=True)
 
         self.suspended_slot_id = None
+        self.last_error = ""
         self.state = "RUNNING"
+        # Watch post-resume frame health for 20s (and immediately capture a stall diag if 0 frames arrived!)
+        self._post_resume_watch_until = time.monotonic() + 20.0
+        if self.live_logging or store.config.verbose_logging or not first_frame_seen:
+            if self.live_log_path is None and (self.live_logging or not first_frame_seen):
+                plog_dir = get_persistent_log_dir()
+                self.live_log_path = plog_dir / f"live-{self.app_id}-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}.log"
+            self._ensure_live_monitor_started()
+            if not first_frame_seen:
+                self._capture_live_stall_diag(
+                    "0 frames presented in first 5s after THAW",
+                    self._snapshot_proxy_bytes(),
+                )
         self._set_progress(
             active=False,
             operation="resume",
@@ -1011,10 +1481,21 @@ class CriuGameSession:
             stage_index=3,
             stage_total=3,
         )
+        frame_note = f"{first_frame_ms:.0f}ms" if first_frame_seen else f"NO_FRAME_IN_5S ({first_frame_ms:.0f}ms)"
+        self._log(
+            f"RESUME COMPLETE: decomp={slot.timings.decompress_ms:.0f}ms "
+            f"restore={slot.timings.criu_restore_ms:.0f}ms thaw={slot.timings.thaw_ms:.0f}ms "
+            f"total={slot.timings.total_resume_ms:.0f}ms 1st_frame={frame_note}"
+        )
 
         return ResumeOutcome(
             ok=True,
-            message=f"Resumed {self.title} in {slot.timings.total_resume_ms:.1f} ms (1st frame: {first_frame_ms:.1f} ms)",
+            message=(
+                f"Resumed {self.title} in {slot.timings.total_resume_ms:.1f} ms "
+                f"(1st frame: {first_frame_ms:.1f} ms)"
+                if first_frame_seen
+                else f"Resumed {self.title} in {slot.timings.total_resume_ms:.1f} ms (WARNING: no frame in 5s — check live logs)"
+            ),
             pid=self.pid,
             first_frame_ms=first_frame_ms,
             timings=slot.timings,
@@ -1025,6 +1506,8 @@ class CriuGameSession:
         if self.state == "CLOSED":
             return
         self.state = "CLOSED"
+        self._stop_live_monitor()
+        self._cancel_bg_compress()
         if discard_slot and store is not None and self.suspended_slot_id:
             try:
                 store.discard_slot(self.suspended_slot_id)

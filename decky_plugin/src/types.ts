@@ -94,8 +94,13 @@ export interface RemoteSessionInfo {
   compression_mb_per_sec: number;
   suspended_at_wall: number;
   game_on_microsd: boolean;
+  bg_compressing?: boolean;
+  last_error?: string;
   op_progress?: OperationProgress;
   persistent_log_path: string;
+  game_log_path?: string;
+  live_log_path?: string;
+  live_logging?: boolean;
   sentinel_pid: number;
   last_suspend: RemoteOperationResult | null;
   last_resume: RemoteOperationResult | null;
@@ -113,6 +118,7 @@ export interface RemoteOperationResult {
   compression_ratio?: number;
   timings?: StageTimingsMs;
   error_detail?: string;
+  auto_suspended_games?: string[];
 }
 
 export interface SystemHealthInfo {
@@ -130,9 +136,23 @@ export interface SystemHealthInfo {
   persistent_log_dir: string;
 }
 
+export interface UnmanagedRunningGame {
+  app_id: string;
+  title: string;
+  pids: number[];
+}
+
 export interface ResumePreflightResult {
   allowed: boolean;
   reasons: string[];
+  will_auto_suspend?: boolean;
+  needs_switch_confirm?: boolean;
+  other_managed_running?: Array<{
+    app_id: string;
+    title: string;
+    sock_path: string;
+  }>;
+  other_unmanaged_running?: UnmanagedRunningGame[];
   conflict: {
     has_running_conflict: boolean;
     reason: string;
@@ -182,9 +202,61 @@ export interface SlotListResponse {
 export interface DaemonConfig {
   snapshot_dir: string;
   quota_bytes: number;
-  compression: "zstd-1" | "lz4" | string;
+  compression: "zstd-fast" | "zstd-1" | "lz4" | "none" | string;
   developer_options_enabled: boolean;
+  background_compression?: boolean;
+  auto_suspend_on_switch?: boolean;
+  verbose_logging?: boolean;
+  live_logging?: boolean;
   last_benchmark: DiskBenchmarkResult | null;
+}
+
+export interface LogFileEntry {
+  name: string;
+  path: string;
+  category: "criu" | "vulkan_game" | "live" | "live_game" | "session" | "decky" | "wrapper" | "other" | string;
+  size_bytes: number;
+  mtime: number;
+}
+
+export interface LogListResponse {
+  log_dir: string;
+  logs: LogFileEntry[];
+  latest_error: string;
+  live_logging?: boolean;
+}
+
+export interface ClearLogsResult {
+  ok: boolean;
+  removed_files: number;
+  freed_bytes: number;
+  log_dir: string;
+  message?: string;
+}
+
+export interface LogTailResponse {
+  ok: boolean;
+  name: string;
+  path?: string;
+  lines: string[];
+  total_lines: number;
+  error_count: number;
+  last_error?: string;
+  text: string;
+}
+
+export interface DiagnosticReportExport {
+  ok: boolean;
+  path: string;
+  latest_path: string;
+  size_bytes: number;
+  text: string;
+}
+
+export interface ClipboardResult {
+  ok: boolean;
+  method: string;
+  message: string;
 }
 
 export interface RunningHookedGame {
@@ -209,6 +281,93 @@ export interface RunningHookedGame {
   game_storage_warning: string | null;
 }
 
+export interface ManagedGamesSummary {
+  enabled_count: number;
+  tracked_count: number;
+  wrapper_path: string;
+  wrapper_exists: boolean;
+}
+
+export interface ManagedLaunchRecord {
+  app_id: string;
+  title: string;
+  enabled: boolean;
+  before_launch_options: string;
+  after_launch_options: string;
+  last_restored_launch_options: string | null;
+  updated_at: number;
+}
+
+export type GameSupportStatus = "supported" | "unsupported_anticheat" | "unavailable" | string;
+export type GameFilterMode = "supported" | "enabled" | "all" | "unsupported";
+
+export interface InstalledSteamGame {
+  app_id: string;
+  title: string;
+  install_dir: string;
+  library_path: string;
+  size_on_disk: number;
+  last_played: number;
+  supported: boolean;
+  support_status: GameSupportStatus;
+  support_reason: string;
+  anticheat_vendors: string[];
+  anticheat_matches: string[];
+  game_on_microsd: boolean;
+  game_media_type: string;
+  enabled: boolean;
+  has_wrapper_in_steam: boolean;
+  current_launch_options: string;
+  saved_before_launch_options: string | null;
+  saved_after_launch_options: string | null;
+  has_custom_options: boolean;
+}
+
+export interface InstalledGamesResponse {
+  wrapper_path: string;
+  wrapper_exists: boolean;
+  ledger_path: string;
+  counts: {
+    total: number;
+    supported: number;
+    enabled: number;
+    unsupported: number;
+  };
+  games: InstalledSteamGame[];
+}
+
+export interface PrepareEnableGameResult {
+  ok: boolean;
+  app_id: string;
+  title?: string;
+  enabled?: boolean;
+  blocked_anticheat?: boolean;
+  anticheat_vendors?: string[];
+  before_launch_options?: string;
+  after_launch_options?: string;
+  previous_record?: ManagedLaunchRecord | null;
+  message: string;
+}
+
+export interface PrepareDisableGameResult {
+  ok: boolean;
+  app_id: string;
+  title?: string;
+  enabled?: boolean;
+  restored_launch_options?: string;
+  before_launch_options?: string;
+  after_launch_options?: string;
+  previous_record?: ManagedLaunchRecord | null;
+  message: string;
+}
+
+export interface LaunchOptionsLedgerResponse {
+  wrapper_path: string;
+  wrapper_exists: boolean;
+  ledger_path: string;
+  records: Record<string, ManagedLaunchRecord>;
+}
+
 export interface DashboardState {
   memory: SystemMemorySnapshot;
   storage: DriveInfo;
@@ -217,6 +376,8 @@ export interface DashboardState {
   slots: SlotListResponse;
   remote_sessions?: RemoteSessionInfo[];
   running_games: RunningHookedGame[];
+  unmanaged_running_games?: UnmanagedRunningGame[];
+  managed_games_summary?: ManagedGamesSummary;
 }
 
 export interface DiagnosticsInfo {

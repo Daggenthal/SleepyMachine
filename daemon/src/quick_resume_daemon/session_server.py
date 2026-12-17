@@ -100,8 +100,13 @@ class CriuSessionServer:
             "compression_mb_per_sec": self.session.last_compression_mb_per_sec,
             "suspended_at_wall": self.session.suspended_at_wall,
             "game_on_microsd": self.session.game_on_microsd,
+            "bg_compressing": self.session.bg_compressing,
+            "last_error": self.session.last_error,
             "op_progress": self.session.get_progress_snapshot(),
             "persistent_log_path": str(self.session.persistent_log_path) if self.session.persistent_log_path else "",
+            "game_log_path": str(self.session.game_log) if self.session.game_log else "",
+            "live_log_path": str(self.session.live_log_path) if self.session.live_log_path else "",
+            "live_logging": bool(self.session.live_logging),
             "sentinel_pid": self.session.steam_proxy.sentinel_pid,
             "last_suspend": self._last_suspend,
             "last_resume": self._last_resume,
@@ -113,13 +118,15 @@ class CriuSessionServer:
             return self._status_payload()
 
         if cmd == "SUSPEND":
-            codec = str(req.get("codec") or self.store.config.compression or "zstd-1")
+            codec = str(req.get("codec") or self.store.config.compression or "zstd-fast")
+            bg_opt = req.get("background_compress")
             with self._op_lock:
                 drv = inspect_storage(self.session.cwd) if self.session.cwd.exists() else None
                 out = self.session.suspend_to_disk(
                     store=self.store,
                     codec=codec,
                     game_on_microsd=bool(drv and drv.is_microsd),
+                    background_compress=bool(bg_opt) if bg_opt is not None else None,
                 )
                 payload = {
                     "ok": out.ok,
@@ -161,6 +168,15 @@ class CriuSessionServer:
                 self.session.terminate(store=self.store, discard_slot=discard_slot)
             self._stop_event.set()
             return {"ok": True, "message": f"Terminated {self.session.title}"}
+
+        if cmd == "SET_LIVE_LOGGING":
+            enabled = bool(req.get("enabled", False))
+            self.session.set_live_logging(enabled)
+            return {
+                "ok": True,
+                "live_logging": self.session.live_logging,
+                "live_log_path": str(self.session.live_log_path) if self.session.live_log_path else "",
+            }
 
         if cmd == "DISCARD":
             with self._op_lock:
@@ -280,6 +296,9 @@ class RemoteCriuSessionClient:
 
     def discard(self) -> Dict[str, Any]:
         return self._call({"cmd": "DISCARD"}, timeout=15.0)
+
+    def set_live_logging(self, enabled: bool) -> Dict[str, Any]:
+        return self._call({"cmd": "SET_LIVE_LOGGING", "enabled": bool(enabled)}, timeout=3.0)
 
 
 def discover_remote_sessions(sock_dir: Path = SESSION_SOCK_DIR) -> List[Dict[str, Any]]:

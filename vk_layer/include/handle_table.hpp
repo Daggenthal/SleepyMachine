@@ -499,6 +499,7 @@ struct SemaphoreRecord {
     VkSemaphoreType semaphore_type = VK_SEMAPHORE_TYPE_BINARY;
     uint64_t timeline_value = 0;
     bool acquired_pending = false;
+    bool binary_signaled = false;
 };
 
 // Generic helper to translate an app-facing non-dispatchable handle to its live RADV handle.

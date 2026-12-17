@@ -17,7 +17,7 @@ namespace sqr {
 
 namespace {
 
-constexpr VkDeviceSize kMaxStagingChunkBytes = 32ull * 1024ull * 1024ull; // 32 MiB chunk window
+constexpr VkDeviceSize kMaxStagingChunkBytes = 64ull * 1024ull * 1024ull; // 64 MiB per async DMA slot
 
 // RAII guard that sets STEAM_QUICK_RESUME_DISABLE=1 while THAW calls into libvulkan.so.1
 // so the newly created RADV VkInstance bypasses VK_LAYER_STEAM_QUICK_RESUME completely.
@@ -191,7 +191,73 @@ bool alias_drm_vma_to_app_va(void* real_ptr, void* app_va, size_t len) {
     return aliased == app_va;
 }
 
+void* open_private_xcb_connection() {
+    void* xcb_lib = dlopen("libxcb.so.1", RTLD_LAZY | RTLD_NOLOAD);
+    if (!xcb_lib) {
+        xcb_lib = dlopen("libxcb.so.1", RTLD_LAZY);
+    }
+    if (!xcb_lib) {
+        return nullptr;
+    }
+    using PfnXcbConnect = void* (*)(const char*, int*);
+    using PfnXcbConnHasErr = int (*)(void*);
+    using PfnXcbDisconnect = void (*)(void*);
+    auto fn_connect = reinterpret_cast<PfnXcbConnect>(dlsym(xcb_lib, "xcb_connect"));
+    auto fn_has_err = reinterpret_cast<PfnXcbConnHasErr>(dlsym(xcb_lib, "xcb_connection_has_error"));
+    auto fn_disconnect = reinterpret_cast<PfnXcbDisconnect>(dlsym(xcb_lib, "xcb_disconnect"));
+    if (!fn_connect || !fn_has_err || !fn_disconnect) {
+        return nullptr;
+    }
+    void* conn = fn_connect(nullptr, nullptr);
+    if (!conn) {
+        return nullptr;
+    }
+    if (fn_has_err(conn) != 0) {
+        fn_disconnect(conn);
+        return nullptr;
+    }
+    return conn;
+}
+
+void* open_private_xlib_display() {
+    void* x11_lib = dlopen("libX11.so.6", RTLD_LAZY | RTLD_NOLOAD);
+    if (!x11_lib) {
+        x11_lib = dlopen("libX11.so.6", RTLD_LAZY);
+    }
+    if (!x11_lib) {
+        return nullptr;
+    }
+    using PfnXOpenDisplay = void* (*)(const char*);
+    auto fn_open = reinterpret_cast<PfnXOpenDisplay>(dlsym(x11_lib, "XOpenDisplay"));
+    return fn_open ? fn_open(nullptr) : nullptr;
+}
+
 } // namespace
+
+void close_owned_surface_connections(void*& owned_xcb, void*& owned_xlib) {
+    if (owned_xcb) {
+        void* xcb_lib = dlopen("libxcb.so.1", RTLD_LAZY | RTLD_NOLOAD);
+        if (xcb_lib) {
+            using PfnXcbDisconnect = void (*)(void*);
+            auto fn_disconnect = reinterpret_cast<PfnXcbDisconnect>(dlsym(xcb_lib, "xcb_disconnect"));
+            if (fn_disconnect) {
+                fn_disconnect(owned_xcb);
+            }
+        }
+        owned_xcb = nullptr;
+    }
+    if (owned_xlib) {
+        void* x11_lib = dlopen("libX11.so.6", RTLD_LAZY | RTLD_NOLOAD);
+        if (x11_lib) {
+            using PfnXCloseDisplay = int (*)(void*);
+            auto fn_close = reinterpret_cast<PfnXCloseDisplay>(dlsym(x11_lib, "XCloseDisplay"));
+            if (fn_close) {
+                fn_close(owned_xlib);
+            }
+        }
+        owned_xlib = nullptr;
+    }
+}
 
 VramEvictionController& VramEvictionController::instance() {
     static VramEvictionController ctrl;
@@ -221,128 +287,176 @@ bool VramEvictionController::init_staging_context(
     }
 
     ctx.staging_size = std::min(std::max<VkDeviceSize>(requested_size, 4096), kMaxStagingChunkBytes);
-
-    VkBufferCreateInfo buf_ci{};
-    buf_ci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    buf_ci.size = ctx.staging_size;
-    buf_ci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    buf_ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-
-    VkResult res = dev.dispatch.CreateBuffer(dev.real_device, &buf_ci, nullptr, &ctx.staging_buf);
-    if (res != VK_SUCCESS) {
-        SQR_LOG_ERROR("vkCreateBuffer(staging) failed (VkResult=%d)", static_cast<int>(res));
-        return false;
-    }
-
-    VkMemoryRequirements mem_reqs{};
-    dev.dispatch.GetBufferMemoryRequirements(dev.real_device, ctx.staging_buf, &mem_reqs);
-
-    uint32_t mem_type_idx = 0;
-    VkMemoryPropertyFlags mem_flags = 0;
-    VkMemoryPropertyFlags preferred_flags =
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    if (prefer_cached) {
-        preferred_flags |= VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
-    }
-    if (!find_memory_type(
-            dev.memory_properties,
-            mem_reqs.memoryTypeBits,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
-            preferred_flags,
-            mem_type_idx,
-            mem_flags)) {
-        SQR_LOG_ERROR("No HOST_VISIBLE memory type available for VRAM staging buffer");
-        destroy_staging_context(dev, ctx);
-        return false;
-    }
-
-    ctx.is_host_coherent = (mem_flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
-
-    VkMemoryAllocateInfo alloc_ci{};
-    alloc_ci.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-    alloc_ci.allocationSize = mem_reqs.size;
-    alloc_ci.memoryTypeIndex = mem_type_idx;
-
-    res = dev.dispatch.AllocateMemory(dev.real_device, &alloc_ci, nullptr, &ctx.staging_mem);
-    if (res != VK_SUCCESS) {
-        SQR_LOG_ERROR("vkAllocateMemory(staging, %llu bytes) failed (VkResult=%d)",
-                      static_cast<unsigned long long>(mem_reqs.size), static_cast<int>(res));
-        destroy_staging_context(dev, ctx);
-        return false;
-    }
-
-    res = dev.dispatch.BindBufferMemory(dev.real_device, ctx.staging_buf, ctx.staging_mem, 0);
-    if (res != VK_SUCCESS) {
-        SQR_LOG_ERROR("vkBindBufferMemory(staging) failed (VkResult=%d)", static_cast<int>(res));
-        destroy_staging_context(dev, ctx);
-        return false;
-    }
-
-    res = dev.dispatch.MapMemory(dev.real_device, ctx.staging_mem, 0, mem_reqs.size, 0, &ctx.mapped_ptr);
-    if (res != VK_SUCCESS || !ctx.mapped_ptr) {
-        SQR_LOG_ERROR("vkMapMemory(staging) failed (VkResult=%d)", static_cast<int>(res));
-        destroy_staging_context(dev, ctx);
-        return false;
-    }
+    const uint32_t desired_slots = (requested_size > ctx.staging_size) ? 2u : 1u;
 
     VkCommandPoolCreateInfo pool_ci{};
     pool_ci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
     pool_ci.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT | VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
     pool_ci.queueFamilyIndex = ctx.queue_family_index;
 
-    res = dev.dispatch.CreateCommandPool(dev.real_device, &pool_ci, nullptr, &ctx.cmd_pool);
+    VkResult res = dev.dispatch.CreateCommandPool(dev.real_device, &pool_ci, nullptr, &ctx.cmd_pool);
     if (res != VK_SUCCESS) {
         SQR_LOG_ERROR("vkCreateCommandPool(staging) failed (VkResult=%d)", static_cast<int>(res));
         destroy_staging_context(dev, ctx);
         return false;
     }
 
-    VkCommandBufferAllocateInfo cb_ai{};
-    cb_ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    cb_ai.commandPool = ctx.cmd_pool;
-    cb_ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    cb_ai.commandBufferCount = 1;
+    ctx.slot_count = 0;
+    for (uint32_t s = 0; s < desired_slots; ++s) {
+        StagingSlot& slot = ctx.slots[s];
 
-    res = dev.dispatch.AllocateCommandBuffers(dev.real_device, &cb_ai, &ctx.cmd_buf);
-    if (res != VK_SUCCESS) {
-        SQR_LOG_ERROR("vkAllocateCommandBuffers(staging) failed (VkResult=%d)", static_cast<int>(res));
-        destroy_staging_context(dev, ctx);
-        return false;
+        VkBufferCreateInfo buf_ci{};
+        buf_ci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        buf_ci.size = ctx.staging_size;
+        buf_ci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        buf_ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+        res = dev.dispatch.CreateBuffer(dev.real_device, &buf_ci, nullptr, &slot.staging_buf);
+        if (res != VK_SUCCESS) {
+            if (s == 0) {
+                SQR_LOG_ERROR("vkCreateBuffer(staging) failed (VkResult=%d)", static_cast<int>(res));
+                destroy_staging_context(dev, ctx);
+                return false;
+            }
+            break;
+        }
+
+        VkMemoryRequirements mem_reqs{};
+        dev.dispatch.GetBufferMemoryRequirements(dev.real_device, slot.staging_buf, &mem_reqs);
+
+        uint32_t mem_type_idx = 0;
+        VkMemoryPropertyFlags mem_flags = 0;
+        VkMemoryPropertyFlags preferred_flags =
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        if (prefer_cached) {
+            preferred_flags |= VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        }
+        if (!find_memory_type(
+                dev.memory_properties,
+                mem_reqs.memoryTypeBits,
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+                preferred_flags,
+                mem_type_idx,
+                mem_flags)) {
+            if (s == 0) {
+                SQR_LOG_ERROR("No HOST_VISIBLE memory type available for VRAM staging buffer");
+                destroy_staging_context(dev, ctx);
+                return false;
+            }
+            dev.dispatch.DestroyBuffer(dev.real_device, slot.staging_buf, nullptr);
+            slot.staging_buf = VK_NULL_HANDLE;
+            break;
+        }
+
+        if (s == 0) {
+            ctx.is_host_coherent = (mem_flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+        }
+
+        VkMemoryAllocateInfo alloc_ci{};
+        alloc_ci.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        alloc_ci.allocationSize = mem_reqs.size;
+        alloc_ci.memoryTypeIndex = mem_type_idx;
+
+        res = dev.dispatch.AllocateMemory(dev.real_device, &alloc_ci, nullptr, &slot.staging_mem);
+        if (res != VK_SUCCESS) {
+            if (s == 0) {
+                SQR_LOG_ERROR("vkAllocateMemory(staging, %llu bytes) failed (VkResult=%d)",
+                              static_cast<unsigned long long>(mem_reqs.size), static_cast<int>(res));
+                destroy_staging_context(dev, ctx);
+                return false;
+            }
+            dev.dispatch.DestroyBuffer(dev.real_device, slot.staging_buf, nullptr);
+            slot.staging_buf = VK_NULL_HANDLE;
+            break;
+        }
+
+        res = dev.dispatch.BindBufferMemory(dev.real_device, slot.staging_buf, slot.staging_mem, 0);
+        if (res != VK_SUCCESS) {
+            if (s == 0) {
+                SQR_LOG_ERROR("vkBindBufferMemory(staging) failed (VkResult=%d)", static_cast<int>(res));
+                destroy_staging_context(dev, ctx);
+                return false;
+            }
+            dev.dispatch.FreeMemory(dev.real_device, slot.staging_mem, nullptr);
+            dev.dispatch.DestroyBuffer(dev.real_device, slot.staging_buf, nullptr);
+            slot.staging_mem = VK_NULL_HANDLE;
+            slot.staging_buf = VK_NULL_HANDLE;
+            break;
+        }
+
+        res = dev.dispatch.MapMemory(dev.real_device, slot.staging_mem, 0, mem_reqs.size, 0, &slot.mapped_ptr);
+        if (res != VK_SUCCESS || !slot.mapped_ptr) {
+            if (s == 0) {
+                SQR_LOG_ERROR("vkMapMemory(staging) failed (VkResult=%d)", static_cast<int>(res));
+                destroy_staging_context(dev, ctx);
+                return false;
+            }
+            dev.dispatch.FreeMemory(dev.real_device, slot.staging_mem, nullptr);
+            dev.dispatch.DestroyBuffer(dev.real_device, slot.staging_buf, nullptr);
+            slot.staging_mem = VK_NULL_HANDLE;
+            slot.staging_buf = VK_NULL_HANDLE;
+            break;
+        }
+
+        VkCommandBufferAllocateInfo cb_ai{};
+        cb_ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        cb_ai.commandPool = ctx.cmd_pool;
+        cb_ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cb_ai.commandBufferCount = 1;
+
+        res = dev.dispatch.AllocateCommandBuffers(dev.real_device, &cb_ai, &slot.cmd_buf);
+        if (res != VK_SUCCESS) {
+            if (s == 0) {
+                SQR_LOG_ERROR("vkAllocateCommandBuffers(staging) failed (VkResult=%d)", static_cast<int>(res));
+                destroy_staging_context(dev, ctx);
+                return false;
+            }
+            break;
+        }
+
+        VkFenceCreateInfo fence_ci{};
+        fence_ci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        res = dev.dispatch.CreateFence(dev.real_device, &fence_ci, nullptr, &slot.fence);
+        if (res != VK_SUCCESS) {
+            if (s == 0) {
+                SQR_LOG_ERROR("vkCreateFence(staging) failed (VkResult=%d)", static_cast<int>(res));
+                destroy_staging_context(dev, ctx);
+                return false;
+            }
+            break;
+        }
+
+        ctx.slot_count = s + 1;
     }
 
-    VkFenceCreateInfo fence_ci{};
-    fence_ci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-    res = dev.dispatch.CreateFence(dev.real_device, &fence_ci, nullptr, &ctx.fence);
-    if (res != VK_SUCCESS) {
-        SQR_LOG_ERROR("vkCreateFence(staging) failed (VkResult=%d)", static_cast<int>(res));
-        destroy_staging_context(dev, ctx);
-        return false;
-    }
-
-    return true;
+    return ctx.slot_count > 0;
 }
 
 void VramEvictionController::destroy_staging_context(DeviceData& dev, StagingContext& ctx) {
-    if (ctx.fence != VK_NULL_HANDLE && dev.dispatch.DestroyFence) {
-        dev.dispatch.DestroyFence(dev.real_device, ctx.fence, nullptr);
-        ctx.fence = VK_NULL_HANDLE;
+    for (uint32_t s = 0; s < 2; ++s) {
+        StagingSlot& slot = ctx.slots[s];
+        if (slot.fence != VK_NULL_HANDLE && dev.dispatch.DestroyFence) {
+            dev.dispatch.DestroyFence(dev.real_device, slot.fence, nullptr);
+            slot.fence = VK_NULL_HANDLE;
+        }
+        slot.cmd_buf = VK_NULL_HANDLE;
+        if (slot.mapped_ptr && slot.staging_mem != VK_NULL_HANDLE && dev.dispatch.UnmapMemory) {
+            dev.dispatch.UnmapMemory(dev.real_device, slot.staging_mem);
+            slot.mapped_ptr = nullptr;
+        }
+        if (slot.staging_buf != VK_NULL_HANDLE && dev.dispatch.DestroyBuffer) {
+            dev.dispatch.DestroyBuffer(dev.real_device, slot.staging_buf, nullptr);
+            slot.staging_buf = VK_NULL_HANDLE;
+        }
+        if (slot.staging_mem != VK_NULL_HANDLE && dev.dispatch.FreeMemory) {
+            dev.dispatch.FreeMemory(dev.real_device, slot.staging_mem, nullptr);
+            slot.staging_mem = VK_NULL_HANDLE;
+        }
     }
+    ctx.slot_count = 0;
     if (ctx.cmd_pool != VK_NULL_HANDLE && dev.dispatch.DestroyCommandPool) {
         dev.dispatch.DestroyCommandPool(dev.real_device, ctx.cmd_pool, nullptr);
         ctx.cmd_pool = VK_NULL_HANDLE;
-        ctx.cmd_buf = VK_NULL_HANDLE;
-    }
-    if (ctx.mapped_ptr && ctx.staging_mem != VK_NULL_HANDLE && dev.dispatch.UnmapMemory) {
-        dev.dispatch.UnmapMemory(dev.real_device, ctx.staging_mem);
-        ctx.mapped_ptr = nullptr;
-    }
-    if (ctx.staging_buf != VK_NULL_HANDLE && dev.dispatch.DestroyBuffer) {
-        dev.dispatch.DestroyBuffer(dev.real_device, ctx.staging_buf, nullptr);
-        ctx.staging_buf = VK_NULL_HANDLE;
-    }
-    if (ctx.staging_mem != VK_NULL_HANDLE && dev.dispatch.FreeMemory) {
-        dev.dispatch.FreeMemory(dev.real_device, ctx.staging_mem, nullptr);
-        ctx.staging_mem = VK_NULL_HANDLE;
     }
 }
 
@@ -356,24 +470,41 @@ sqr_ipc_status_t VramEvictionController::freeze(LayerRuntime& runtime) {
         return SQR_STATUS_ERR_INVALID_STATE;
     }
 
-    SQR_LOG_INFO("FREEZE started: acquiring freeze gate to pause GPU submissions...");
+    auto& tel = runtime.telemetry();
+    SQR_LOG_INFO(
+        "FREEZE started: signaling freeze_requested & acquiring freeze gate (active waiters: sem=%u fen=%u acq=%u pres=%u)...",
+        tel.active_wait_sems.load(std::memory_order_relaxed),
+        tel.active_wait_fences.load(std::memory_order_relaxed),
+        tel.active_acquires.load(std::memory_order_relaxed),
+        tel.active_wait_presents.load(std::memory_order_relaxed));
     runtime.set_lifecycle_state(SQR_STATE_FREEZING);
+    runtime.set_freeze_requested(true);
 
+    const auto t_freeze_start = std::chrono::steady_clock::now();
     active_freeze_lock_ = std::unique_lock<std::shared_mutex>(runtime.freeze_gate());
+    const double gate_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_freeze_start).count();
 
     auto devices = runtime.snapshot_all_devices();
-    SQR_LOG_INFO("FREEZE gate acquired. Active VkDevices: %zu", devices.size());
+    SQR_LOG_INFO("FREEZE gate acquired in %.1f ms. Active VkDevices: %zu", gate_ms, devices.size());
 
     for (const auto& dev : devices) {
+        const auto t_idle0 = std::chrono::steady_clock::now();
         if (dev->dispatch.DeviceWaitIdle) {
             VkResult idle_res = dev->dispatch.DeviceWaitIdle(dev->real_device);
             if (idle_res != VK_SUCCESS) {
                 SQR_LOG_ERROR("vkDeviceWaitIdle failed on device %p (VkResult=%d)",
                               static_cast<void*>(dev->real_device), static_cast<int>(idle_res));
+                runtime.set_freeze_requested(false);
+                if (active_freeze_lock_.owns_lock()) {
+                    active_freeze_lock_.unlock();
+                }
                 runtime.set_lifecycle_state(SQR_STATE_ERROR);
                 return SQR_STATUS_ERR_VULKAN;
             }
         }
+        const double wait_idle_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_idle0).count();
 
         // Snapshot fence signaled states and mid-flight swapchain acquire state before teardown.
         {
@@ -392,20 +523,33 @@ sqr_ipc_status_t VramEvictionController::freeze(LayerRuntime& runtime) {
                     auto sem_it = dev->semaphores.find(srec.last_acquire_semaphore);
                     if (sem_it != dev->semaphores.end()) {
                         sem_it->second.acquired_pending = true;
+                        sem_it->second.binary_signaled = true;
                     }
                 }
             }
         }
 
+        const auto t_evict0 = std::chrono::steady_clock::now();
         sqr_ipc_status_t evict_status = evict_device_memory(*dev);
+        const double evict_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_evict0).count();
         if (evict_status != SQR_STATUS_OK) {
             SQR_LOG_ERROR("VRAM eviction failed on device %p (status=%u)",
                           static_cast<void*>(dev->real_device), static_cast<unsigned>(evict_status));
+            runtime.set_freeze_requested(false);
+            if (active_freeze_lock_.owns_lock()) {
+                active_freeze_lock_.unlock();
+            }
             runtime.set_lifecycle_state(SQR_STATE_ERROR);
             return evict_status;
         }
 
+        const auto t_td0 = std::chrono::steady_clock::now();
         teardown_device_for_criu(*dev);
+        const double td_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_td0).count();
+        SQR_LOG_INFO("FREEZE device timings: wait_idle=%.1fms evict=%.1fms teardown=%.1fms",
+                     wait_idle_ms, evict_ms, td_ms);
     }
 
     auto instances = runtime.snapshot_all_instances();
@@ -413,10 +557,12 @@ sqr_ipc_status_t VramEvictionController::freeze(LayerRuntime& runtime) {
         teardown_instance_for_criu(*inst);
     }
 
+    const double total_freeze_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_freeze_start).count();
     uint32_t open_drm = LayerRuntime::count_open_drm_render_fds();
     uint32_t drm_vmas = LayerRuntime::count_drm_render_vmas();
-    SQR_LOG_INFO("FREEZE complete. Remaining open /dev/dri/renderD* fds: %u, VMAs: %u",
-                 open_drm, drm_vmas);
+    SQR_LOG_INFO("FREEZE complete in %.1f ms (gate=%.1f ms). Remaining open /dev/dri/renderD* fds: %u, VMAs: %u",
+                 total_freeze_ms, gate_ms, open_drm, drm_vmas);
 
     runtime.set_lifecycle_state(SQR_STATE_FROZEN);
     if (open_drm > 0 || drm_vmas > 0) {
@@ -611,68 +757,101 @@ sqr_ipc_status_t VramEvictionController::evict_device_local_allocation(
         return SQR_STATUS_ERR_OOM;
     }
 
-    VkDeviceSize offset = 0;
-    while (offset < copy_total) {
-        VkDeviceSize chunk = std::min(copy_total - offset, staging.staging_size);
+    // Double-buffered async pipelined DMA readback: GPU DMA of chunk N+1 overlaps CPU memcpy of chunk N!
+    const uint32_t num_slots = (staging.slot_count >= 2 && copy_total > staging.staging_size) ? 2u : 1u;
+    struct PendingRead {
+        bool active = false;
+        VkDeviceSize offset = 0;
+        VkDeviceSize size = 0;
+    };
+    PendingRead pending[2]{};
 
-        if (dev.dispatch.ResetCommandPool) {
-            dev.dispatch.ResetCommandPool(dev.real_device, staging.cmd_pool, 0);
+    auto submit_read = [&](uint32_t s, VkDeviceSize off, VkDeviceSize len) -> VkResult {
+        StagingSlot& slot = staging.slots[s];
+        if (dev.dispatch.ResetCommandBuffer) {
+            dev.dispatch.ResetCommandBuffer(slot.cmd_buf, 0);
         }
-
         VkCommandBufferBeginInfo begin_info{};
         begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        res = dev.dispatch.BeginCommandBuffer(staging.cmd_buf, &begin_info);
-        if (res != VK_SUCCESS) {
-            dev.dispatch.DestroyBuffer(dev.real_device, alias_buf, nullptr);
-            return SQR_STATUS_ERR_VULKAN;
-        }
+        VkResult r = dev.dispatch.BeginCommandBuffer(slot.cmd_buf, &begin_info);
+        if (r != VK_SUCCESS) return r;
 
         VkBufferCopy region{};
-        region.srcOffset = offset;
+        region.srcOffset = off;
         region.dstOffset = 0;
-        region.size = chunk;
-        dev.dispatch.CmdCopyBuffer(staging.cmd_buf, alias_buf, staging.staging_buf, 1, &region);
+        region.size = len;
+        dev.dispatch.CmdCopyBuffer(slot.cmd_buf, alias_buf, slot.staging_buf, 1, &region);
 
-        res = dev.dispatch.EndCommandBuffer(staging.cmd_buf);
-        if (res != VK_SUCCESS) {
-            dev.dispatch.DestroyBuffer(dev.real_device, alias_buf, nullptr);
-            return SQR_STATUS_ERR_VULKAN;
-        }
+        r = dev.dispatch.EndCommandBuffer(slot.cmd_buf);
+        if (r != VK_SUCCESS) return r;
 
         if (dev.dispatch.ResetFences) {
-            dev.dispatch.ResetFences(dev.real_device, 1, &staging.fence);
+            dev.dispatch.ResetFences(dev.real_device, 1, &slot.fence);
         }
-
         VkSubmitInfo submit_info{};
         submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         submit_info.commandBufferCount = 1;
-        submit_info.pCommandBuffers = &staging.cmd_buf;
-
-        res = dev.dispatch.QueueSubmit(staging.queue, 1, &submit_info, staging.fence);
-        if (res != VK_SUCCESS) {
-            dev.dispatch.DestroyBuffer(dev.real_device, alias_buf, nullptr);
-            return SQR_STATUS_ERR_VULKAN;
+        submit_info.pCommandBuffers = &slot.cmd_buf;
+        r = dev.dispatch.QueueSubmit(staging.queue, 1, &submit_info, slot.fence);
+        if (r == VK_SUCCESS) {
+            pending[s] = {true, off, len};
         }
+        return r;
+    };
 
-        res = dev.dispatch.WaitForFences(
-            dev.real_device, 1, &staging.fence, VK_TRUE, std::numeric_limits<uint64_t>::max());
-        if (res != VK_SUCCESS) {
-            dev.dispatch.DestroyBuffer(dev.real_device, alias_buf, nullptr);
-            return SQR_STATUS_ERR_VULKAN;
-        }
-
+    auto finish_read = [&](uint32_t s) -> VkResult {
+        if (!pending[s].active) return VK_SUCCESS;
+        StagingSlot& slot = staging.slots[s];
+        VkResult r = dev.dispatch.WaitForFences(
+            dev.real_device, 1, &slot.fence, VK_TRUE, std::numeric_limits<uint64_t>::max());
+        if (r != VK_SUCCESS) return r;
         if (!staging.is_host_coherent && dev.dispatch.InvalidateMappedMemoryRanges) {
             VkMappedMemoryRange range{};
             range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
-            range.memory = staging.staging_mem;
+            range.memory = slot.staging_mem;
             range.offset = 0;
             range.size = VK_WHOLE_SIZE;
             dev.dispatch.InvalidateMappedMemoryRanges(dev.real_device, 1, &range);
         }
+        std::memcpy(
+            rec.host_backup.data() + pending[s].offset,
+            slot.mapped_ptr,
+            static_cast<size_t>(pending[s].size));
+        pending[s].active = false;
+        return VK_SUCCESS;
+    };
 
-        std::memcpy(rec.host_backup.data() + offset, staging.mapped_ptr, static_cast<size_t>(chunk));
+    VkDeviceSize offset = 0;
+    uint32_t cur_slot = 0;
+    while (offset < copy_total) {
+        if (pending[cur_slot].active) {
+            res = finish_read(cur_slot);
+            if (res != VK_SUCCESS) {
+                dev.dispatch.DestroyBuffer(dev.real_device, alias_buf, nullptr);
+                return SQR_STATUS_ERR_VULKAN;
+            }
+        }
+        VkDeviceSize chunk = std::min(copy_total - offset, staging.staging_size);
+        res = submit_read(cur_slot, offset, chunk);
+        if (res != VK_SUCCESS) {
+            dev.dispatch.DestroyBuffer(dev.real_device, alias_buf, nullptr);
+            return SQR_STATUS_ERR_VULKAN;
+        }
         offset += chunk;
+        cur_slot = (cur_slot + 1u) % num_slots;
+    }
+
+    // Drain any remaining in-flight slots
+    for (uint32_t i = 0; i < num_slots; ++i) {
+        uint32_t s = (cur_slot + i) % num_slots;
+        if (pending[s].active) {
+            res = finish_read(s);
+            if (res != VK_SUCCESS) {
+                dev.dispatch.DestroyBuffer(dev.real_device, alias_buf, nullptr);
+                return SQR_STATUS_ERR_VULKAN;
+            }
+        }
     }
 
     dev.dispatch.DestroyBuffer(dev.real_device, alias_buf, nullptr);
@@ -1060,6 +1239,12 @@ void VramEvictionController::teardown_instance_for_criu(InstanceData& inst) {
         inst.torn_down_for_freeze = true;
     }
 
+    // Close any private X11/XCB connections opened during a prior THAW before CRIU dump
+    // so we leave zero extra sockets behind and X11Proxy closes their upstream channels cleanly.
+    for (auto& [_, rec] : inst.surfaces) {
+        close_owned_surface_connections(rec.owned_xcb_connection, rec.owned_xlib_display);
+    }
+
     // Flush all pending Wayland teardown requests to the compositor and drain all
     // incoming replies (including wl_display.delete_id) out of the kernel socket
     // buffers into libwayland-client user-space memory before CRIU dump.
@@ -1104,6 +1289,7 @@ sqr_ipc_status_t VramEvictionController::thaw(LayerRuntime& runtime) {
         return SQR_STATUS_ERR_INVALID_STATE;
     }
 
+    const auto t_thaw_start = std::chrono::steady_clock::now();
     runtime.set_lifecycle_state(SQR_STATE_THAWING);
     SQR_LOG_INFO("THAW started: reconstructing Vulkan stack and uploading evicted VRAM...");
 
@@ -1152,13 +1338,19 @@ sqr_ipc_status_t VramEvictionController::thaw(LayerRuntime& runtime) {
         }
     }
 
+    const uint32_t trace_budget =
+        is_live_logging_enabled() ? 48u : (get_log_level() >= LogLevel::Debug ? 20u : 0u);
+    runtime.set_freeze_requested(false);
+    runtime.bump_thaw_generation(trace_budget);
     runtime.set_lifecycle_state(SQR_STATE_RUNNING);
     if (active_freeze_lock_.owns_lock()) {
         active_freeze_lock_.unlock();
     }
 
-    SQR_LOG_INFO("THAW complete! Resumed rendering (open DRM render fds: %u)",
-                 LayerRuntime::count_open_drm_render_fds());
+    const double total_thaw_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_thaw_start).count();
+    SQR_LOG_INFO("THAW complete in %.1f ms! Resumed rendering (open DRM render fds: %u, post_thaw_trace=%u)",
+                 total_thaw_ms, LayerRuntime::count_open_drm_render_fds(), trace_budget);
     return SQR_STATUS_OK;
 }
 
@@ -1181,9 +1373,29 @@ sqr_ipc_status_t VramEvictionController::restore_instance(
     app_info.apiVersion = inst.create_snapshot.api_version;
 
     std::vector<const char*> exts;
-    exts.reserve(inst.create_snapshot.enabled_extensions.size());
+    exts.reserve(inst.create_snapshot.enabled_extensions.size() + 1);
+    bool has_xcb_ext = false;
     for (const auto& e : inst.create_snapshot.enabled_extensions) {
+        if (e == VK_KHR_XCB_SURFACE_EXTENSION_NAME) {
+            has_xcb_ext = true;
+        }
         exts.push_back(e.c_str());
+    }
+
+    // If this instance owns any Xlib/Xcb surface, prefer enabling VK_KHR_xcb_surface so THAW can
+    // recreate the surface on a private xcb_connection_t* — completely avoiding libX11 LockDisplay /
+    // XlibOwnsEventQueue deadlocks with Wine's X11 thread during vkCreateSwapchainKHR!
+    bool has_x11_surface = false;
+    for (const auto& [_, srec] : inst.surfaces) {
+        if (srec.platform == SurfacePlatform::Xlib || srec.platform == SurfacePlatform::Xcb) {
+            has_x11_surface = true;
+            break;
+        }
+    }
+    bool added_xcb_ext = false;
+    if (has_x11_surface && !has_xcb_ext) {
+        exts.push_back(VK_KHR_XCB_SURFACE_EXTENSION_NAME);
+        added_xcb_ext = true;
     }
 
     std::vector<const char*> layers;
@@ -1203,6 +1415,12 @@ sqr_ipc_status_t VramEvictionController::restore_instance(
 
     VkInstance new_inst = VK_NULL_HANDLE;
     VkResult res = loader_create_instance(&ci, nullptr, &new_inst);
+    if (res == VK_ERROR_EXTENSION_NOT_PRESENT && added_xcb_ext) {
+        exts.pop_back();
+        ci.enabledExtensionCount = static_cast<uint32_t>(exts.size());
+        ci.ppEnabledExtensionNames = exts.empty() ? nullptr : exts.data();
+        res = loader_create_instance(&ci, nullptr, &new_inst);
+    }
     if (res != VK_SUCCESS || new_inst == VK_NULL_HANDLE) {
         SQR_LOG_ERROR("THAW: vkCreateInstance failed (VkResult=%d)", static_cast<int>(res));
         return SQR_STATUS_ERR_VULKAN;
@@ -1234,6 +1452,7 @@ sqr_ipc_status_t VramEvictionController::restore_instance(
 
     // Recreate WSI surfaces
     for (auto& [_, srec] : inst.surfaces) {
+        close_owned_surface_connections(srec.owned_xcb_connection, srec.owned_xlib_display);
         VkSurfaceKHR new_surf = VK_NULL_HANDLE;
         if (srec.platform == SurfacePlatform::Wayland && inst.dispatch.CreateWaylandSurfaceKHR) {
             VkWaylandSurfaceCreateInfoKHR wci{};
@@ -1241,18 +1460,58 @@ sqr_ipc_status_t VramEvictionController::restore_instance(
             wci.display = static_cast<struct wl_display*>(srec.wayland_display);
             wci.surface = static_cast<struct wl_surface*>(srec.wayland_surface);
             res = inst.dispatch.CreateWaylandSurfaceKHR(new_inst, &wci, nullptr, &new_surf);
-        } else if (srec.platform == SurfacePlatform::Xcb && inst.dispatch.CreateXcbSurfaceKHR) {
-            VkXcbSurfaceCreateInfoKHR xci{};
-            xci.sType = VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR;
-            xci.connection = static_cast<xcb_connection_t*>(srec.xcb_connection);
-            xci.window = static_cast<xcb_window_t>(srec.xcb_window);
-            res = inst.dispatch.CreateXcbSurfaceKHR(new_inst, &xci, nullptr, &new_surf);
-        } else if (srec.platform == SurfacePlatform::Xlib && inst.dispatch.CreateXlibSurfaceKHR) {
-            VkXlibSurfaceCreateInfoKHR xlci{};
-            xlci.sType = VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR;
-            xlci.dpy = static_cast<Display*>(srec.xlib_dpy);
-            xlci.window = static_cast<Window>(srec.xlib_window);
-            res = inst.dispatch.CreateXlibSurfaceKHR(new_inst, &xlci, nullptr, &new_surf);
+        } else if (srec.platform == SurfacePlatform::Xcb || srec.platform == SurfacePlatform::Xlib) {
+            const uint32_t win_xid = (srec.platform == SurfacePlatform::Xcb)
+                                         ? srec.xcb_window
+                                         : static_cast<uint32_t>(srec.xlib_window);
+            res = VK_ERROR_INITIALIZATION_FAILED;
+            // 1. Prefer a private dedicated xcb_connection_t* so WSI never touches Wine's/app's
+            //    shared Display* (prevents LockDisplay / XlibOwnsEventQueue deadlocks on THAW!).
+            if (win_xid != 0 && inst.dispatch.CreateXcbSurfaceKHR) {
+                void* priv_conn = open_private_xcb_connection();
+                if (priv_conn) {
+                    VkXcbSurfaceCreateInfoKHR xci{};
+                    xci.sType = VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR;
+                    xci.connection = static_cast<xcb_connection_t*>(priv_conn);
+                    xci.window = static_cast<xcb_window_t>(win_xid);
+                    res = inst.dispatch.CreateXcbSurfaceKHR(new_inst, &xci, nullptr, &new_surf);
+                    if (res == VK_SUCCESS && new_surf != VK_NULL_HANDLE) {
+                        srec.owned_xcb_connection = priv_conn;
+                        SQR_LOG_INFO("THAW: Recreated X11 VkSurfaceKHR via private XCB conn %p (win=0x%x)",
+                                     priv_conn, win_xid);
+                    } else {
+                        void* dummy_xlib = nullptr;
+                        close_owned_surface_connections(priv_conn, dummy_xlib);
+                    }
+                }
+            }
+            // 2. Fallback for Xlib surfaces: try a private Display*, else original srec.xlib_dpy
+            if (new_surf == VK_NULL_HANDLE && srec.platform == SurfacePlatform::Xlib &&
+                inst.dispatch.CreateXlibSurfaceKHR) {
+                void* priv_dpy = open_private_xlib_display();
+                VkXlibSurfaceCreateInfoKHR xlci{};
+                xlci.sType = VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR;
+                xlci.dpy = static_cast<Display*>(priv_dpy ? priv_dpy : srec.xlib_dpy);
+                xlci.window = static_cast<Window>(srec.xlib_window);
+                res = inst.dispatch.CreateXlibSurfaceKHR(new_inst, &xlci, nullptr, &new_surf);
+                if (res == VK_SUCCESS && new_surf != VK_NULL_HANDLE && priv_dpy) {
+                    srec.owned_xlib_display = priv_dpy;
+                    SQR_LOG_INFO("THAW: Recreated Xlib VkSurfaceKHR via private Display %p (win=0x%lx)",
+                                 priv_dpy, srec.xlib_window);
+                } else if (priv_dpy) {
+                    void* dummy_xcb = nullptr;
+                    close_owned_surface_connections(dummy_xcb, priv_dpy);
+                }
+            }
+            // 3. Fallback for Xcb surfaces: original srec.xcb_connection
+            if (new_surf == VK_NULL_HANDLE && srec.platform == SurfacePlatform::Xcb &&
+                inst.dispatch.CreateXcbSurfaceKHR) {
+                VkXcbSurfaceCreateInfoKHR xci{};
+                xci.sType = VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR;
+                xci.connection = static_cast<xcb_connection_t*>(srec.xcb_connection);
+                xci.window = static_cast<xcb_window_t>(srec.xcb_window);
+                res = inst.dispatch.CreateXcbSurfaceKHR(new_inst, &xci, nullptr, &new_surf);
+            }
         }
         if (res != VK_SUCCESS || new_surf == VK_NULL_HANDLE) {
             SQR_LOG_ERROR("THAW: failed to recreate VkSurfaceKHR (VkResult=%d)", static_cast<int>(res));
@@ -1293,53 +1552,78 @@ sqr_ipc_status_t VramEvictionController::upload_device_local_allocation(
         return SQR_STATUS_ERR_VULKAN;
     }
 
+    // Double-buffered async pipelined DMA upload: CPU memcpy of chunk N+1 overlaps GPU upload of chunk N!
+    const uint32_t num_slots = (staging.slot_count >= 2 && copy_total > staging.staging_size) ? 2u : 1u;
+    bool in_flight[2] = {false, false};
     VkDeviceSize offset = 0;
+    uint32_t cur_slot = 0;
+
     while (offset < copy_total) {
+        StagingSlot& slot = staging.slots[cur_slot];
+        if (in_flight[cur_slot]) {
+            dev.dispatch.WaitForFences(
+                dev.real_device, 1, &slot.fence, VK_TRUE, std::numeric_limits<uint64_t>::max());
+            in_flight[cur_slot] = false;
+        }
+
         VkDeviceSize chunk = std::min(copy_total - offset, staging.staging_size);
-        std::memcpy(staging.mapped_ptr, rec.host_backup.data() + offset, static_cast<size_t>(chunk));
+        std::memcpy(slot.mapped_ptr, rec.host_backup.data() + offset, static_cast<size_t>(chunk));
 
         if (!staging.is_host_coherent && dev.dispatch.FlushMappedMemoryRanges) {
             VkMappedMemoryRange range{};
             range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
-            range.memory = staging.staging_mem;
+            range.memory = slot.staging_mem;
             range.offset = 0;
             range.size = VK_WHOLE_SIZE;
             dev.dispatch.FlushMappedMemoryRanges(dev.real_device, 1, &range);
         }
 
-        if (dev.dispatch.ResetCommandPool) {
-            dev.dispatch.ResetCommandPool(dev.real_device, staging.cmd_pool, 0);
+        if (dev.dispatch.ResetCommandBuffer) {
+            dev.dispatch.ResetCommandBuffer(slot.cmd_buf, 0);
         }
 
         VkCommandBufferBeginInfo begin_info{};
         begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        dev.dispatch.BeginCommandBuffer(staging.cmd_buf, &begin_info);
+        dev.dispatch.BeginCommandBuffer(slot.cmd_buf, &begin_info);
 
         VkBufferCopy region{};
         region.srcOffset = 0;
         region.dstOffset = offset;
         region.size = chunk;
-        dev.dispatch.CmdCopyBuffer(staging.cmd_buf, staging.staging_buf, alias_buf, 1, &region);
-        dev.dispatch.EndCommandBuffer(staging.cmd_buf);
+        dev.dispatch.CmdCopyBuffer(slot.cmd_buf, slot.staging_buf, alias_buf, 1, &region);
+        dev.dispatch.EndCommandBuffer(slot.cmd_buf);
 
         if (dev.dispatch.ResetFences) {
-            dev.dispatch.ResetFences(dev.real_device, 1, &staging.fence);
+            dev.dispatch.ResetFences(dev.real_device, 1, &slot.fence);
         }
 
         VkSubmitInfo submit_info{};
         submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         submit_info.commandBufferCount = 1;
-        submit_info.pCommandBuffers = &staging.cmd_buf;
+        submit_info.pCommandBuffers = &slot.cmd_buf;
 
-        res = dev.dispatch.QueueSubmit(staging.queue, 1, &submit_info, staging.fence);
+        res = dev.dispatch.QueueSubmit(staging.queue, 1, &submit_info, slot.fence);
         if (res != VK_SUCCESS) {
+            for (uint32_t s = 0; s < num_slots; ++s) {
+                if (in_flight[s]) {
+                    dev.dispatch.WaitForFences(
+                        dev.real_device, 1, &staging.slots[s].fence, VK_TRUE, std::numeric_limits<uint64_t>::max());
+                }
+            }
             dev.dispatch.DestroyBuffer(dev.real_device, alias_buf, nullptr);
             return SQR_STATUS_ERR_VULKAN;
         }
-        dev.dispatch.WaitForFences(
-            dev.real_device, 1, &staging.fence, VK_TRUE, std::numeric_limits<uint64_t>::max());
+        in_flight[cur_slot] = true;
         offset += chunk;
+        cur_slot = (cur_slot + 1u) % num_slots;
+    }
+
+    for (uint32_t s = 0; s < num_slots; ++s) {
+        if (in_flight[s]) {
+            dev.dispatch.WaitForFences(
+                dev.real_device, 1, &staging.slots[s].fence, VK_TRUE, std::numeric_limits<uint64_t>::max());
+        }
     }
 
     dev.dispatch.DestroyBuffer(dev.real_device, alias_buf, nullptr);
@@ -1383,31 +1667,35 @@ void VramEvictionController::transition_restored_images(DeviceData& dev, Staging
         return;
     }
 
-    if (dev.dispatch.ResetCommandPool) {
-        dev.dispatch.ResetCommandPool(dev.real_device, staging.cmd_pool, 0);
+    if (staging.slot_count == 0) {
+        return;
+    }
+    StagingSlot& slot = staging.slots[0];
+    if (dev.dispatch.ResetCommandBuffer) {
+        dev.dispatch.ResetCommandBuffer(slot.cmd_buf, 0);
     }
     VkCommandBufferBeginInfo bi{};
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    dev.dispatch.BeginCommandBuffer(staging.cmd_buf, &bi);
+    dev.dispatch.BeginCommandBuffer(slot.cmd_buf, &bi);
     dev.dispatch.CmdPipelineBarrier(
-        staging.cmd_buf,
+        slot.cmd_buf,
         VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
         0, 0, nullptr, 0, nullptr,
         static_cast<uint32_t>(barriers.size()), barriers.data());
-    dev.dispatch.EndCommandBuffer(staging.cmd_buf);
+    dev.dispatch.EndCommandBuffer(slot.cmd_buf);
 
     if (dev.dispatch.ResetFences) {
-        dev.dispatch.ResetFences(dev.real_device, 1, &staging.fence);
+        dev.dispatch.ResetFences(dev.real_device, 1, &slot.fence);
     }
     VkSubmitInfo si{};
     si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
     si.commandBufferCount = 1;
-    si.pCommandBuffers = &staging.cmd_buf;
-    dev.dispatch.QueueSubmit(staging.queue, 1, &si, staging.fence);
+    si.pCommandBuffers = &slot.cmd_buf;
+    dev.dispatch.QueueSubmit(staging.queue, 1, &si, slot.fence);
     dev.dispatch.WaitForFences(
-        dev.real_device, 1, &staging.fence, VK_TRUE, std::numeric_limits<uint64_t>::max());
+        dev.real_device, 1, &slot.fence, VK_TRUE, std::numeric_limits<uint64_t>::max());
 }
 
 void VramEvictionController::replay_recorded_command_buffer(DeviceData& dev, WrappedCommandBuffer& wcb) {
@@ -1794,6 +2082,8 @@ sqr_ipc_status_t VramEvictionController::restore_device(
             SQR_LOG_ERROR("THAW: vkCreateSwapchainKHR failed (VkResult=%d)", static_cast<int>(res));
             return SQR_STATUS_ERR_VULKAN;
         }
+        SQR_LOG_INFO("THAW: step 6 recreated VkSwapchainKHR %p (%ux%u)",
+                     static_cast<void*>(screc.real_handle), sci.imageExtent.width, sci.imageExtent.height);
 
         uint32_t img_count = 0;
         dev.dispatch.GetSwapchainImagesKHR(new_dev, screc.real_handle, &img_count, nullptr);
@@ -2475,14 +2765,20 @@ sqr_ipc_status_t VramEvictionController::restore_device(
     }
 
     // 18. Recreate VkFences (preserving pre-freeze signaled state) & VkSemaphores
+    uint32_t fences_signaled = 0;
     for (auto& [_, frec] : dev.fences) {
         VkFenceCreateInfo fci{};
         fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
         fci.flags = frec.signaled_at_freeze ? VK_FENCE_CREATE_SIGNALED_BIT : 0;
+        if (frec.signaled_at_freeze) {
+            ++fences_signaled;
+        }
         res = dev.dispatch.CreateFence(new_dev, &fci, nullptr, &frec.real_handle);
         if (res != VK_SUCCESS) return SQR_STATUS_ERR_VULKAN;
     }
 
+    std::vector<VkSemaphore> binary_sems_to_resignal;
+    uint32_t timeline_sems_restored = 0;
     for (auto& [_, srec] : dev.semaphores) {
         VkSemaphoreCreateInfo sci{};
         sci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
@@ -2493,9 +2789,38 @@ sqr_ipc_status_t VramEvictionController::restore_device(
             stci.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
             stci.initialValue = srec.timeline_value;
             sci.pNext = &stci;
+            ++timeline_sems_restored;
         }
         res = dev.dispatch.CreateSemaphore(new_dev, &sci, nullptr, &srec.real_handle);
         if (res != VK_SUCCESS) return SQR_STATUS_ERR_VULKAN;
+        if (srec.semaphore_type == VK_SEMAPHORE_TYPE_BINARY &&
+            (srec.binary_signaled || srec.acquired_pending)) {
+            binary_sems_to_resignal.push_back(srec.real_handle);
+        }
+    }
+
+    // Re-signal any binary semaphores that were already signaled at FREEZE (e.g. acquired swapchain
+    // image or cross-queue signal) so post-THAW QueueSubmit / QueuePresent never deadlocks waiting on them!
+    uint32_t binary_resignaled = 0;
+    if (!binary_sems_to_resignal.empty() && dev.dispatch.QueueSubmit) {
+        VkQueue sig_q = VK_NULL_HANDLE;
+        uint32_t sig_fam = 0;
+        if (pick_transfer_queue(dev, sig_q, sig_fam) && sig_q != VK_NULL_HANDLE) {
+            VkSubmitInfo sig_si{};
+            sig_si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+            sig_si.signalSemaphoreCount = static_cast<uint32_t>(binary_sems_to_resignal.size());
+            sig_si.pSignalSemaphores = binary_sems_to_resignal.data();
+            if (dev.dispatch.QueueSubmit(sig_q, 1, &sig_si, VK_NULL_HANDLE) == VK_SUCCESS) {
+                binary_resignaled = static_cast<uint32_t>(binary_sems_to_resignal.size());
+                for (auto& [_, srec] : dev.semaphores) {
+                    if (srec.semaphore_type == VK_SEMAPHORE_TYPE_BINARY &&
+                        (srec.binary_signaled || srec.acquired_pending)) {
+                        srec.binary_signaled = true;
+                        srec.acquired_pending = false;
+                    }
+                }
+            }
+        }
     }
 
     for (auto& [_, qprec] : dev.query_pools) {
@@ -2508,16 +2833,21 @@ sqr_ipc_status_t VramEvictionController::restore_device(
         if (res != VK_SUCCESS) return SQR_STATUS_ERR_VULKAN;
     }
 
-    SQR_LOG_INFO("THAW: Restored VkDevice %p (%llu bytes uploaded to VRAM, %zu pipelines, %zu cmdbufs)",
+    SQR_LOG_INFO("THAW: Restored VkDevice %p (%llu bytes uploaded to VRAM, %zu pipelines, %zu cmdbufs, %u/%zu fences signaled, %u timeline sems, %u binary sems re-signaled)",
                  static_cast<void*>(new_dev),
                  static_cast<unsigned long long>(uploaded_bytes),
                  dev.pipelines.size(),
-                 dev.command_buffers.size());
+                 dev.command_buffers.size(),
+                 fences_signaled,
+                 dev.fences.size(),
+                 timeline_sems_restored,
+                 binary_resignaled);
     return SQR_STATUS_OK;
 }
 
 sqr_ipc_status_t VramEvictionController::abort_freeze(LayerRuntime& runtime) {
     SQR_LOG_WARN("ABORT_FREEZE requested from state=%u", static_cast<unsigned>(runtime.lifecycle_state()));
+    runtime.set_freeze_requested(false);
     if (active_freeze_lock_.owns_lock()) {
         active_freeze_lock_.unlock();
     }

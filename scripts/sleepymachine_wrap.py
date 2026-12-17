@@ -40,6 +40,7 @@ from quick_resume_daemon.criu_session import CriuGameSession, PrivilegedCriuRunn
 from quick_resume_daemon.health_guard import (  # noqa: E402
     check_same_app_conflict,
     check_thermal_and_fan_health,
+    find_running_steam_games,
     get_persistent_log_dir,
     prune_old_logs,
 )
@@ -141,6 +142,12 @@ def _serve_session(spec_path: Path) -> int:
     for w in tf.warnings:
         _log(f"HEALTH WARNING: {w}")
 
+    # Preserve Steam's launch env (DISPLAY, WAYLAND_DISPLAY, GAMESCOPE_WAYLAND_DISPLAY,
+    # XAUTHORITY, Steam Overlay LD_PRELOAD, Steam Input, Proton, etc.) BEFORE constructing
+    # CriuGameSession so GameProxyBundle binds to Steam's exact upstream display!
+    for k, v in extra_env.items():
+        os.environ[k] = v
+
     session = CriuGameSession(
         title=title,
         app_id=app_id,
@@ -153,14 +160,23 @@ def _serve_session(spec_path: Path) -> int:
     session.persistent_log_path = persistent_log_path
 
     try:
-        # Preserve Steam's launch env (Steam Overlay LD_PRELOAD, Steam Input, Proton, etc.)
-        # while allowing CriuGameSession to override proxies + prepend libsqr_steam_shim.so
-        for k, v in extra_env.items():
-            os.environ[k] = v
         os.environ.setdefault("DXVK_LOG_LEVEL", "warn")
         os.environ.setdefault("DXVK_LOG_PATH", "none")
+        if store.config.verbose_logging or store.config.live_logging:
+            os.environ.setdefault("STEAM_QUICK_RESUME_LOG", "debug")
+        if store.config.live_logging:
+            os.environ["STEAM_QUICK_RESUME_LIVE_LOG"] = "1"
+            os.environ.setdefault("VKD3D_DEBUG", "warn")
+            _log("Live-logging mode ENABLED (STEAM_QUICK_RESUME_LIVE_LOG=1, STEAM_QUICK_RESUME_LOG=debug, VKD3D_DEBUG=warn)")
         if Path("/tmp/sqr-wine-debug").exists():
             os.environ["WINEDEBUG"] = "+err,+seh"
+
+        # Disable Gamescope's optional XWayland-bypass WSI layer by default so Gaming Mode
+        # renders cleanly via Gamescope XWayland DRI3 and never deadlocks inside
+        # Gamescope WSI's `CreateXlibSurfaceKHR` (`xcb_get_property_reply`) during THAW!
+        if os.environ.get("SQR_KEEP_GAMESCOPE_WSI") != "1":
+            os.environ["DISABLE_GAMESCOPE_WSI"] = "1"
+            os.environ.pop("ENABLE_GAMESCOPE_WSI", None)
 
         launch_cmd, is_proton = _unwrap_for_criu(cmd)
         if is_proton:
@@ -187,6 +203,8 @@ def _serve_session(spec_path: Path) -> int:
             _log(f"Stripped Steam launcher wrapper(s) for CRIU: {launch_cmd[0]}")
 
         session.launch(cmd=launch_cmd, use_zink=use_zink, wait_ipc_timeout=35.0)
+        if store.config.live_logging:
+            session.set_live_logging(True)
 
         # Wait up to 15s for SteamIpcProxy to register the sentinel PID with Steam
         # (Proton games take several seconds to boot wineserver + steam.exe + Game.exe)
@@ -272,35 +290,55 @@ def main() -> int:
         elif conflict.suspended_sessions and not conflict.has_running_conflict:
             susp_sock = Path(str(conflict.suspended_sessions[0]["sock_path"]))
             plog = get_persistent_log_dir() / f"wrap-{app_id}.log"
+
+            def _wlog(msg: str) -> None:
+                try:
+                    with plog.open("a", encoding="utf-8") as lf:
+                        lf.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n")
+                except OSError:
+                    pass
+
+            _wlog(f"Steam Play detected existing SUSPENDED session {susp_sock.name} for AppID {app_id} — auto-resuming...")
+            # Xbox Series X style Quick Switch: if another SleepyMachine-managed game is running,
+            # automatically put it to sleep on NVMe BEFORE resuming this game!
             try:
-                with plog.open("a", encoding="utf-8") as lf:
-                    lf.write(
-                        f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Steam Play detected existing SUSPENDED "
-                        f"session {susp_sock.name} for AppID {app_id} — auto-resuming...\n"
+                store_dir = Path(
+                    os.environ.get(
+                        "STEAM_QUICK_RESUME_STORE",
+                        str(Path.home() / ".local" / "share" / "steam-quick-resume" / "snapshots"),
                     )
-            except OSError:
-                pass
+                )
+                cfg = SnapshotStore(store_dir).config
+                if cfg.auto_suspend_on_switch:
+                    other = find_running_steam_games(remote_sessions=existing_sessions, exclude_app_id=app_id)
+                    for other_sess in other.get("managed_running", []):
+                        osock = Path(str(other_sess["sock_path"]))
+                        _wlog(
+                            f"Quick Switch: auto-suspending active game {other_sess.get('title')} "
+                            f"(AppID {other_sess.get('app_id')}) before resuming AppID {app_id}..."
+                        )
+                        sres = RemoteCriuSessionClient(osock, timeout=120.0).suspend(codec=cfg.compression)
+                        _wlog(f"Quick Switch auto-suspend result: ok={sres.get('ok')} msg={sres.get('message')}")
+            except Exception as exc:
+                _wlog(f"Quick Switch pre-suspend warning: {exc}")
+
             try:
                 rcli = RemoteCriuSessionClient(susp_sock, timeout=120.0)
                 rres = rcli.resume()
                 if rres.get("ok"):
+                    _wlog(f"Auto-resume succeeded: {rres.get('message')}")
                     sess_sock_path = susp_sock
                 else:
                     # Cleanly discard the failed suspended session so the fresh launch has no conflict
-                    try:
-                        with plog.open("a", encoding="utf-8") as lf:
-                            lf.write(
-                                f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Auto-resume failed "
-                                f"({rres.get('message')}); discarding stale session and launching fresh.\n"
-                            )
-                    except OSError:
-                        pass
+                    _wlog(
+                        f"Auto-resume failed ({rres.get('message')}); discarding stale session and launching fresh."
+                    )
                     try:
                         rcli.discard()
                     except OSError:
                         pass
-            except OSError:
-                pass
+            except OSError as exc:
+                _wlog(f"Auto-resume IPC error: {exc}")
 
     # 3. Hand off to detached SleepyMachine session host so Steam Overlay/Proton/Input are preserved
     #    and Steam tracks only SteamIpcProxy's ephemeral sentinel PID!

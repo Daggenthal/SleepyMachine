@@ -21,15 +21,19 @@ Runs every managed game inside its own isolated PID + mount namespace:
 from __future__ import annotations
 
 import argparse
+import ctypes
+import errno
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
 import time
+from collections import deque
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Deque, Dict, List, Optional, Set
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "daemon" / "src"))
@@ -218,21 +222,175 @@ def _cmd_launch(args: argparse.Namespace) -> int:
     )
 
 
+def _collect_tree_pids(root_pid: int) -> List[int]:
+    """Return `root_pid` and all descendant host PIDs."""
+    children: Dict[int, List[int]] = {}
+    proc = Path("/proc")
+    try:
+        entries = list(proc.iterdir())
+    except OSError:
+        return [root_pid]
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        try:
+            stat_text = (entry / "stat").read_text(encoding="utf-8", errors="ignore")
+            rparen = stat_text.rfind(")")
+            if rparen < 0:
+                continue
+            ppid = int(stat_text[rparen + 2 :].split()[1])
+            children.setdefault(ppid, []).append(pid)
+        except (OSError, ValueError, IndexError):
+            continue
+    out: List[int] = []
+    seen: Set[int] = set()
+    q: Deque[int] = deque([root_pid])
+    while q:
+        cur = q.popleft()
+        if cur not in seen:
+            seen.add(cur)
+            out.append(cur)
+            q.extend(children.get(cur, ()))
+    return out
+
+
+def _read_netlink_inodes() -> Set[int]:
+    """Parse `/proc/net/netlink` and return all open AF_NETLINK socket inodes."""
+    inodes: Set[int] = set()
+    try:
+        lines = Path("/proc/net/netlink").read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        return inodes
+    for line in lines[1:]:
+        parts = line.split()
+        if len(parts) >= 10 and parts[9].isdigit():
+            inodes.add(int(parts[9]))
+        elif len(parts) >= 9 and parts[-1].isdigit():
+            inodes.add(int(parts[-1]))
+    return inodes
+
+
+def _drain_tree_netlink_sockets(root_pid: int) -> Dict[str, int]:
+    """Drain unread packets from all AF_NETLINK sockets in `root_pid`'s process tree.
+
+    In SteamOS Gaming Mode, Steam Input / Gamescope / udev emit `NETLINK_KOBJECT_UEVENT`
+    hotplug broadcasts (virtual controllers, uinput, action-set switches). Wine's
+    `winebus.sys` / `services.exe` and SDL2 keep AF_NETLINK sockets open; any unread
+    bytes in their kernel receive queue cause CRIU (`criu/sk-netlink.c:77`) to abort with:
+        `Error (criu/sk-netlink.c:77): netlink: The socket has data to read`
+
+    Using Linux `pidfd_open(2)` + `pidfd_getfd(2)` (kernel 5.6+), root duplicates each
+    target AF_NETLINK fd and drains queued packets non-blockingly (`MSG_DONTWAIT`)
+    while leaving the socket open and intact for CRIU to dump & restore natively.
+    """
+    stats = {"netlink_sockets": 0, "drained_packets": 0, "drained_bytes": 0, "errors": 0}
+    netlink_inodes = _read_netlink_inodes()
+    if not netlink_inodes:
+        return stats
+
+    # Linux x86_64 syscall numbers for pidfd_open(434) and pidfd_getfd(438)
+    SYS_PIDFD_OPEN = 434
+    SYS_PIDFD_GETFD = 438
+    try:
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        libc.syscall.restype = ctypes.c_long
+    except OSError:
+        return stats
+
+    pids = _collect_tree_pids(root_pid)
+    drained_inodes: Set[int] = set()
+    for pid in pids:
+        fd_dir = Path(f"/proc/{pid}/fd")
+        try:
+            fd_entries = list(fd_dir.iterdir())
+        except OSError:
+            continue
+
+        matching_fds: List[tuple[int, int]] = []
+        for entry in fd_entries:
+            if not entry.name.isdigit():
+                continue
+            try:
+                target = os.readlink(entry)
+            except OSError:
+                continue
+            if not (target.startswith("socket:[") and target.endswith("]")):
+                continue
+            try:
+                ino = int(target[8:-1])
+            except ValueError:
+                continue
+            if ino in netlink_inodes and ino not in drained_inodes:
+                matching_fds.append((int(entry.name), ino))
+
+        if not matching_fds:
+            continue
+
+        pidfd = int(libc.syscall(ctypes.c_long(SYS_PIDFD_OPEN), ctypes.c_int(pid), ctypes.c_uint(0)))
+        if pidfd < 0:
+            stats["errors"] += 1
+            continue
+        try:
+            for fd_num, ino in matching_fds:
+                if ino in drained_inodes:
+                    continue
+                dup_fd = int(
+                    libc.syscall(
+                        ctypes.c_long(SYS_PIDFD_GETFD),
+                        ctypes.c_int(pidfd),
+                        ctypes.c_int(fd_num),
+                        ctypes.c_uint(0),
+                    )
+                )
+                if dup_fd < 0:
+                    stats["errors"] += 1
+                    continue
+                drained_inodes.add(ino)
+                stats["netlink_sockets"] += 1
+                try:
+                    sock_obj = socket.socket(fileno=dup_fd)
+                    try:
+                        for _ in range(2048):
+                            try:
+                                data = sock_obj.recv(65536, socket.MSG_DONTWAIT)
+                            except OSError as exc:
+                                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                                    break
+                                stats["errors"] += 1
+                                break
+                            if not data:
+                                break
+                            stats["drained_packets"] += 1
+                            stats["drained_bytes"] += len(data)
+                    finally:
+                        sock_obj.close()
+                except OSError:
+                    try:
+                        os.close(dup_fd)
+                    except OSError:
+                        pass
+                    stats["errors"] += 1
+        finally:
+            try:
+                os.close(pidfd)
+            except OSError:
+                pass
+
+    return stats
+
+
 def _cmd_dump(args: argparse.Namespace) -> int:
     if os.geteuid() != 0:
         return _emit({"ok": False, "error": "dump requires root"}, 1)
 
     images_dir = Path(args.images_dir)
-    if images_dir.exists():
-        shutil.rmtree(images_dir)
-    images_dir.mkdir(parents=True, exist_ok=True)
-
     empty_plugins_dir = Path(args.empty_plugins_dir)
     empty_plugins_dir.mkdir(parents=True, exist_ok=True)
 
     ns_pid = args.ns_pid
     if ns_pid is not None and ns_pid > 0:
-        criu_cmd: List[str] = [
+        base_cmd: List[str] = [
             "nsenter",
             f"--mount=/proc/{args.pid}/ns/mnt",
             f"--pid=/proc/{args.pid}/ns/pid",
@@ -248,6 +406,7 @@ def _cmd_dump(args: argparse.Namespace) -> int:
             "--shell-job",
             "--file-locks",
             "--tcp-established",
+            "--skip-in-flight",
             "--ghost-limit",
             "128M",
             "--log-file",
@@ -255,7 +414,7 @@ def _cmd_dump(args: argparse.Namespace) -> int:
             "-v4",
         ]
     else:
-        criu_cmd = [
+        base_cmd = [
             "nsenter",
             f"--mount=/proc/{args.pid}/ns/mnt",
             "--",
@@ -270,6 +429,7 @@ def _cmd_dump(args: argparse.Namespace) -> int:
             "--shell-job",
             "--file-locks",
             "--tcp-established",
+            "--skip-in-flight",
             "--ghost-limit",
             "128M",
             "--log-file",
@@ -277,33 +437,85 @@ def _cmd_dump(args: argparse.Namespace) -> int:
             "-v4",
         ]
     if args.ext_unix_sk:
-        criu_cmd.append("--ext-unix-sk")
+        base_cmd.append("--ext-unix-sk")
     for ext in args.external or []:
-        criu_cmd.extend(["--external", ext])
+        base_cmd.extend(["--external", ext])
 
-    t0 = time.perf_counter()
-    res = subprocess.run(criu_cmd, capture_output=True, text=True)
-    dump_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    total_drain = {"netlink_sockets": 0, "drained_packets": 0, "drained_bytes": 0, "errors": 0}
+    max_attempts = 3
+    attempts = 0
+    res: Optional[subprocess.CompletedProcess[str]] = None
+    dump_ms = 0.0
+    dump_log_tail = ""
+    used_tcp_close = False
 
+    for attempt in range(1, max_attempts + 1):
+        attempts = attempt
+        if images_dir.exists():
+            shutil.rmtree(images_dir)
+        images_dir.mkdir(parents=True, exist_ok=True)
+
+        # Drain AF_NETLINK receive queues right before `criu dump` (fixes Gaming Mode uevent error)
+        dstat = _drain_tree_netlink_sockets(args.pid)
+        total_drain["netlink_sockets"] = max(total_drain["netlink_sockets"], dstat["netlink_sockets"])
+        total_drain["drained_packets"] += dstat["drained_packets"]
+        total_drain["drained_bytes"] += dstat["drained_bytes"]
+        total_drain["errors"] += dstat["errors"]
+
+        criu_cmd = list(base_cmd)
+        if used_tcp_close:
+            # Replace --tcp-established with --tcp-close only on fallback for broken external TCP sockets
+            criu_cmd = [("--tcp-close" if tok == "--tcp-established" else tok) for tok in criu_cmd]
+
+        t0 = time.perf_counter()
+        res = subprocess.run(criu_cmd, capture_output=True, text=True)
+        dump_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+        dump_log_tail = ""
+        dump_log = images_dir / "dump.log"
+        if dump_log.is_file():
+            try:
+                lines = dump_log.read_text(encoding="utf-8", errors="replace").splitlines()
+                err_lines = [ln for ln in lines if "Error" in ln or "Warn" in ln]
+                dump_log_tail = "\n".join(err_lines[-45:] if err_lines else lines[-45:])
+            except OSError:
+                pass
+
+        if res.returncode == 0:
+            break
+
+        # Retry automatically if a netlink uevent arrived during the dump window
+        if "sk-netlink.c" in dump_log_tail or "netlink: The socket has data to read" in dump_log_tail:
+            if attempt < max_attempts:
+                time.sleep(0.05)
+                continue
+
+        # Retry once with --tcp-close if an external remote TCP socket failed TCP_REPAIR
+        if (
+            not used_tcp_close
+            and attempt < max_attempts
+            and ("sk-inet.c" in dump_log_tail or "sk-tcp.c" in dump_log_tail)
+            and "57343" not in dump_log_tail
+        ):
+            used_tcp_close = True
+            time.sleep(0.05)
+            continue
+
+        break
+
+    assert res is not None
     if args.chown_uid is not None and args.chown_gid is not None:
         _chown_tree(images_dir, args.chown_uid, args.chown_gid)
-
-    dump_log_tail = ""
-    dump_log = images_dir / "dump.log"
-    if dump_log.is_file():
-        try:
-            lines = dump_log.read_text(encoding="utf-8", errors="replace").splitlines()
-            err_lines = [ln for ln in lines if "Error" in ln or "Warn" in ln]
-            dump_log_tail = "\n".join(err_lines[-25:] if err_lines else lines[-25:])
-        except OSError:
-            pass
 
     return _emit(
         {
             "ok": res.returncode == 0,
             "returncode": res.returncode,
             "criu_dump_ms": dump_ms,
-            "stderr": res.stderr[-1500:],
+            "attempts": attempts,
+            "netlink_drain": total_drain,
+            "used_tcp_close_fallback": used_tcp_close,
+            "stderr": res.stderr[-2500:],
             "dump_log_errors": dump_log_tail,
         },
         0 if res.returncode == 0 else res.returncode,
@@ -349,7 +561,12 @@ def _cmd_restore(args: argparse.Namespace) -> int:
             received_fds.append(dfd)
             inherit_args.extend(["--inherit-fd", f"fd[{dfd}]:file[{int(mnt_id_s):x}:{int(ino_s):x}]"])
 
-        extra_flags = ["--shell-job", "--file-locks", "--tcp-established", "--restore-detached"]
+        extra_flags = [
+            "--shell-job",
+            "--file-locks",
+            "--tcp-close" if getattr(args, "tcp_close", False) else "--tcp-established",
+            "--restore-detached",
+        ]
         if args.ext_unix_sk:
             extra_flags.append("--ext-unix-sk")
 
@@ -484,7 +701,7 @@ def _cmd_restore(args: argparse.Namespace) -> int:
         try:
             lines = restore_log.read_text(encoding="utf-8", errors="replace").splitlines()
             err_lines = [ln for ln in lines if "Error" in ln or "Warn" in ln]
-            restore_log_tail = "\n".join(err_lines[-25:] if err_lines else lines[-25:])
+            restore_log_tail = "\n".join(err_lines[-45:] if err_lines else lines[-45:])
         except OSError:
             pass
 
@@ -521,19 +738,66 @@ def _cmd_diag(args: argparse.Namespace) -> int:
     except OSError as exc:
         out["syscall_error"] = str(exc)
     try:
+        out["comm"] = Path(f"/proc/{pid}/comm").read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        pass
+    try:
         out["wchan"] = Path(f"/proc/{pid}/wchan").read_text(encoding="utf-8", errors="replace").strip()
     except OSError:
         pass
+    # Collect per-thread comm + wchan + syscall (always works across PID namespaces!)
+    threads_summary: List[Dict[str, str]] = []
+    task_dir = Path(f"/proc/{pid}/task")
+    if task_dir.is_dir():
+        for tdir in sorted(task_dir.iterdir(), key=lambda p: p.name)[:32]:
+            if not tdir.name.isdigit():
+                continue
+            try:
+                tcomm = (tdir / "comm").read_text(encoding="utf-8", errors="replace").strip()
+                twchan = (tdir / "wchan").read_text(encoding="utf-8", errors="replace").strip()
+                tsc = (tdir / "syscall").read_text(encoding="utf-8", errors="replace").strip().split()[:2]
+                threads_summary.append({"tid": tdir.name, "comm": tcomm, "wchan": twchan, "sc": " ".join(tsc)})
+            except OSError:
+                continue
+    if threads_summary:
+        out["threads"] = threads_summary
     if getattr(args, "bt", False):
+        # If target runs in a child PID namespace, enter its PID+mount ns so gdb resolves all threads reliably!
+        ns_pid_val = pid
+        try:
+            for line in Path(f"/proc/{pid}/status").read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.startswith("NSpid:"):
+                    toks = [int(t) for t in line.split()[1:] if t.isdigit()]
+                    if len(toks) >= 2:
+                        ns_pid_val = toks[-1]
+                    break
+        except OSError:
+            pass
+        if ns_pid_val != pid:
+            gdb_cmd = [
+                "nsenter",
+                f"--pid=/proc/{pid}/ns/pid",
+                "--mount=/proc/{pid}/ns/mnt".format(pid=pid),
+                "--fork",
+                "--",
+                "gdb",
+                "-batch",
+                "-ex",
+                "thread apply all bt 12",
+                "-p",
+                str(ns_pid_val),
+            ]
+        else:
+            gdb_cmd = ["gdb", "-batch", "-ex", "thread apply all bt 12", "-p", str(pid)]
         g = subprocess.run(
-            ["gdb", "-batch", "-ex", "thread apply all bt 12", "-p", str(pid)],
+            gdb_cmd,
             capture_output=True,
             text=True,
             timeout=25,
         )
         matched = []
         for blk in g.stdout.split("\nThread "):
-            if any(k in blk for k in ("dxvk-", "UnityGfx", "VkLayer", "vkWait", "vkAcquire", "vkQueue", "winevulkan", "xcb")):
+            if any(k in blk for k in ("dxvk-", "UnityGfx", "VkLayer", "vkWait", "vkAcquire", "vkQueue", "winevulkan", "xcb", "wsi_", "CreateSwapchain", "SqrIpc")):
                 matched.append("Thread " + blk[:1600])
         out["bt"] = matched
         if g.stderr.strip():
@@ -575,6 +839,7 @@ def main() -> int:
     p_restore.add_argument("--ns-pid", type=int, default=2)
     p_restore.add_argument("--fd-handoff", default=None)
     p_restore.add_argument("--ext-unix-sk", action="store_true")
+    p_restore.add_argument("--tcp-close", action="store_true")
     p_restore.add_argument("--external-dev", action="append", default=[])
     p_restore.add_argument("--chown-uid", type=int, default=None)
     p_restore.add_argument("--chown-gid", type=int, default=None)

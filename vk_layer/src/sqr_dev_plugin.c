@@ -33,7 +33,12 @@ static int is_supported_input_chr(const char *path) {
     return (strncmp(path, "/dev/hidraw", 11) == 0) ||
            (strncmp(path, "/dev/input/", 11) == 0) ||
            (strncmp(path, "/dev/bus/usb/", 13) == 0) ||
-           (strcmp(path, "/dev/uinput") == 0);
+           (strncmp(path, "/dev/snd/", 9) == 0) ||
+           (strncmp(path, "/dev/video", 10) == 0) ||
+           (strncmp(path, "/dev/media", 10) == 0) ||
+           (strcmp(path, "/dev/uinput") == 0) ||
+           (strcmp(path, "/dev/uhid") == 0) ||
+           (strcmp(path, "/dev/rfkill") == 0);
 }
 
 static int sqr_dev_init(int stage) {

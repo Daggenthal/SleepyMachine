@@ -50,6 +50,7 @@ mkdir -p "${STAGE_PLUGIN}/dist" "${STAGE_PLUGIN}/py_modules"
 cp "${PLUGIN_SRC}/plugin.json" "${PLUGIN_SRC}/package.json" "${PLUGIN_SRC}/main.py" "${STAGE_PLUGIN}/"
 cp "${PLUGIN_SRC}/dist/index.js" "${STAGE_PLUGIN}/dist/"
 cp -r "${ROOT_DIR}/daemon/src/quick_resume_daemon" "${STAGE_PLUGIN}/py_modules/"
+printf '%s\n' "${ROOT_DIR}/scripts/sleepymachine-wrap" > "${STAGE_PLUGIN}/wrapper_path.txt"
 # Strip __pycache__ from staged bundle
 find "${STAGE_PLUGIN}" -type d -name "__pycache__" -exec rm -rf {} +
 

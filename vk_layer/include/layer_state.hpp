@@ -174,6 +174,10 @@ struct SurfaceRecord {
     uint32_t xcb_window = 0;
     void* xlib_dpy = nullptr;
     unsigned long xlib_window = 0;
+    // Private X11/XCB connection opened by THAW so vkCreateSwapchainKHR & WSI layers
+    // never contend with Wine's/app's shared Display* (LockDisplay / XlibOwnsEventQueue).
+    void* owned_xcb_connection = nullptr;
+    void* owned_xlib_display = nullptr;
 };
 
 struct InstanceCreateSnapshot {
@@ -200,6 +204,47 @@ struct InstanceData {
     std::unordered_map<std::string, PFN_vkVoidFunction> ext_fn_cache;
     bool torn_down_for_freeze = false;
     bool recreated_via_loader = false;
+};
+
+// Uninitialized byte buffer for fast multi-GiB VRAM eviction without wasted zero-fill page faults.
+class RawByteBuffer {
+public:
+    RawByteBuffer() = default;
+    RawByteBuffer(RawByteBuffer&&) noexcept = default;
+    RawByteBuffer& operator=(RawByteBuffer&&) noexcept = default;
+    RawByteBuffer(const RawByteBuffer&) = delete;
+    RawByteBuffer& operator=(const RawByteBuffer&) = delete;
+
+    void resize(size_t new_size) {
+        if (new_size == 0) {
+            clear();
+            return;
+        }
+        if (new_size > capacity_) {
+            data_ = std::make_unique_for_overwrite<uint8_t[]>(new_size);
+            capacity_ = new_size;
+        }
+        size_ = new_size;
+    }
+
+    void clear() noexcept { size_ = 0; }
+
+    void shrink_to_fit() noexcept {
+        if (size_ == 0) {
+            data_.reset();
+            capacity_ = 0;
+        }
+    }
+
+    uint8_t* data() noexcept { return data_.get(); }
+    const uint8_t* data() const noexcept { return data_.get(); }
+    size_t size() const noexcept { return size_; }
+    bool empty() const noexcept { return size_ == 0; }
+
+private:
+    std::unique_ptr<uint8_t[]> data_;
+    size_t size_ = 0;
+    size_t capacity_ = 0;
 };
 
 struct MemoryAllocationRecord {
@@ -229,8 +274,8 @@ struct MemoryAllocationRecord {
     VkDeviceSize mapped_offset = 0;
     VkDeviceSize mapped_size = 0;
 
-    // Host RAM backup populated during FREEZE and uploaded during THAW
-    std::vector<uint8_t> host_backup;
+    // Host RAM backup populated during FREEZE and uploaded during THAW (uninitialized allocation)
+    RawByteBuffer host_backup;
     bool evicted = false;
 };
 
@@ -337,6 +382,28 @@ struct DeviceData {
     bool torn_down_for_freeze = false;
 };
 
+struct LiveTelemetry {
+    std::atomic<uint64_t> submits{0};
+    std::atomic<uint64_t> acquires{0};
+    std::atomic<uint64_t> presents_ok{0};
+    std::atomic<uint64_t> presents_ood{0};
+    std::atomic<uint64_t> wait_sems{0};
+    std::atomic<uint64_t> wait_fences{0};
+
+    std::atomic<uint32_t> active_wait_sems{0};
+    std::atomic<uint32_t> active_wait_fences{0};
+    std::atomic<uint32_t> active_acquires{0};
+    std::atomic<uint32_t> active_wait_presents{0};
+
+    std::atomic<int32_t> last_present_res{0};
+    std::atomic<int32_t> last_acquire_res{0};
+    std::atomic<int32_t> last_submit_res{0};
+    std::atomic<int32_t> last_wait_sem_res{0};
+    std::atomic<int32_t> last_wait_fence_res{0};
+
+    std::atomic<uint32_t> post_thaw_trace_budget{0};
+};
+
 class IpcServer;
 
 class LayerRuntime {
@@ -357,6 +424,31 @@ public:
     std::vector<std::shared_ptr<DeviceData>> snapshot_all_devices();
 
     std::shared_mutex& freeze_gate() { return freeze_gate_; }
+
+    bool is_freeze_requested() const {
+        return freeze_requested_.load(std::memory_order_acquire);
+    }
+    void set_freeze_requested(bool requested) {
+        freeze_requested_.store(requested, std::memory_order_release);
+    }
+    uint64_t thaw_generation() const {
+        return thaw_generation_.load(std::memory_order_acquire);
+    }
+    void bump_thaw_generation(uint32_t trace_budget) {
+        thaw_generation_.fetch_add(1, std::memory_order_acq_rel);
+        telemetry_.post_thaw_trace_budget.store(trace_budget, std::memory_order_release);
+    }
+    bool consume_post_thaw_trace() {
+        uint32_t cur = telemetry_.post_thaw_trace_budget.load(std::memory_order_relaxed);
+        while (cur > 0) {
+            if (telemetry_.post_thaw_trace_budget.compare_exchange_weak(
+                    cur, cur - 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    LiveTelemetry& telemetry() { return telemetry_; }
 
     sqr_layer_lifecycle_state_t lifecycle_state() const {
         return static_cast<sqr_layer_lifecycle_state_t>(lifecycle_state_.load(std::memory_order_acquire));
@@ -403,8 +495,11 @@ private:
     std::unordered_map<WrappedDevice*, std::shared_ptr<DeviceData>> devices_;
 
     std::shared_mutex freeze_gate_;
+    std::atomic<bool> freeze_requested_{false};
+    std::atomic<uint64_t> thaw_generation_{0};
     std::atomic<uint32_t> lifecycle_state_{SQR_STATE_RUNNING};
     std::atomic<uint64_t> present_count_{0};
+    LiveTelemetry telemetry_{};
 
     std::mutex ipc_mutex_;
     std::unique_ptr<IpcServer> ipc_server_;
@@ -740,6 +835,10 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateSemaphore(
     const VkAllocationCallbacks* pAllocator, VkSemaphore* pSemaphore);
 VKAPI_ATTR void VKAPI_CALL hook_vkDestroySemaphore(
     VkDevice device, VkSemaphore semaphore, const VkAllocationCallbacks* pAllocator);
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkWaitSemaphores(
+    VkDevice device, const VkSemaphoreWaitInfo* pWaitInfo, uint64_t timeout);
+VKAPI_ATTR void VKAPI_CALL hook_vkCmdEndRendering2KHR(
+    VkCommandBuffer commandBuffer, const void* pRenderingEndInfo);
 
 VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateQueryPool(
     VkDevice device, const VkQueryPoolCreateInfo* pCreateInfo,

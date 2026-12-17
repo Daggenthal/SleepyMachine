@@ -14,7 +14,9 @@ from quick_resume_daemon.orchestrator import QuickResumeOrchestrator  # noqa: E4
 from quick_resume_daemon.snapshot_store import (  # noqa: E402
     SnapshotStore,
     compress_images_dir,
+    compress_images_dir_fast,
     decompress_images_archive,
+    decompress_images_bundle,
 )
 from quick_resume_daemon.storage_manager import (  # noqa: E402
     GIB,
@@ -123,6 +125,52 @@ class TestStorageAndCompression(unittest.TestCase):
             assert res.guardrail is not None
             self.assertFalse(res.guardrail.allowed)
             self.assertEqual(store.list_slots(), [])
+
+    def test_direct_per_file_compression_all_codecs_and_zero_wait_decompress(self) -> None:
+        for codec in ("zstd-fast", "zstd-1", "lz4", "none"):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                store_dir = Path(tmpdir) / "snapshots"
+                store = SnapshotStore(store_dir)
+                store.update_config(compression=codec)
+                slot = store.register_slot("slot_fast", "413150", "Stardew Valley", 4242, size_bytes=0)
+                img_dir = Path(slot.images_dir)
+                # Create a 3 MiB large pages file + tiny metadata file
+                big = (b"VULKAN_VRAM_DIRECT_TEST_01234567" * 1024 + b"\x00" * 32768) * 48
+                (img_dir / "pages-1.img").write_bytes(big)
+                (img_dir / "inventory.img").write_bytes(b"INV_HEADER")
+                (img_dir / "core-2.img").write_bytes(b"CORE_DATA")
+
+                cslot = store.compress_slot("slot_fast", remove_raw_images=True)
+                self.assertEqual(cslot.raw_bytes, len(big) + 10 + 9)
+                if codec == "none":
+                    self.assertEqual(cslot.size_bytes, cslot.raw_bytes)
+                    self.assertIsNone(cslot.archive_path)
+                    self.assertTrue((img_dir / "inventory.img").is_file())
+                else:
+                    self.assertLess(cslot.size_bytes, cslot.raw_bytes)
+                    self.assertIsNotNone(cslot.archive_path)
+                    self.assertFalse(img_dir.exists())
+
+                dslot = store.decompress_slot("slot_fast")
+                self.assertEqual((Path(dslot.images_dir) / "pages-1.img").read_bytes(), big)
+                self.assertEqual((Path(dslot.images_dir) / "inventory.img").read_bytes(), b"INV_HEADER")
+                self.assertEqual((Path(dslot.images_dir) / "core-2.img").read_bytes(), b"CORE_DATA")
+
+    def test_cancellable_direct_compression_leaves_raw_intact(self) -> None:
+        import threading
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            src = root / "criu_images"
+            src.mkdir()
+            (src / "pages-1.img").write_bytes(b"\x55" * (3 * 1024 * 1024))
+            (src / "inventory.img").write_bytes(b"INV")
+            cancel = threading.Event()
+            cancel.set()
+            with self.assertRaises(InterruptedError):
+                compress_images_dir_fast(src, root / "checkpoint.bundle", codec="zstd-fast", cancel_event=cancel)
+            self.assertFalse((root / "checkpoint.bundle").exists())
+            self.assertTrue((src / "inventory.img").is_file())
 
 
 if __name__ == "__main__":
