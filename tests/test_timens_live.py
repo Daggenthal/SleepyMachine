@@ -25,6 +25,19 @@ class TestTimeNamespaceLive(unittest.TestCase):
         self.assertIn("--libdir", cmd)
         self.assertIn("/tmp/images/.empty_plugins", cmd)
 
+    def test_system_sleep_boottime_advances_independently_of_monotonic(self) -> None:
+        # Simulate 20s awake + 3600s host Sleep Mode (CLOCK_BOOTTIME advances 3620s, CLOCK_MONOTONIC 20s)
+        offset = compute_restore_clock_offset(
+            suspended_at_monotonic=1000.0,
+            resumed_at_monotonic=1020.0,
+            suspended_at_boottime=5000.0,
+            resumed_at_boottime=8620.0,
+        )
+        self.assertEqual(offset.monotonic_offset_sec, -20)
+        self.assertEqual(offset.boottime_offset_sec, -3620)
+        cmd = build_criu_restore_cmd(Path("/tmp/images"), clock_offset=offset)
+        self.assertEqual(cmd[:6], ["unshare", "--time", "--monotonic", "-20", "--boottime", "-3620"])
+
     def test_live_unshare_time_monotonic_and_boottime_offset(self) -> None:
         if not shutil.which("unshare"):
             self.skipTest("unshare binary not found")

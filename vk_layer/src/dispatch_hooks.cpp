@@ -3923,9 +3923,10 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkBeginCommandBuffer(
     wcb->replay_ops.clear();
     wcb->begin_flags = pBeginInfo ? pBeginInfo->flags : 0;
     // Only record replayable streams for static/reusable primary command buffers (e.g. vkcube).
-    // ONE_TIME_SUBMIT frame command buffers (DXVK/VKD3D-Proton/UE5) use dynamic rendering &
-    // descriptor buffers and are discarded after submission; replaying partial subsets would crash RADV.
+    // ONE_TIME_SUBMIT frame command buffers and VK_EXT_descriptor_buffer engines (VKD3D-Proton/DX12/UE5)
+    // record dynamic per-frame command lists that are never statically re-submitted across frames.
     wcb->replayable =
+        !wcb->device_data->desc_buf_capture_replay_enabled &&
         (wcb->begin_flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) == 0 &&
         wcb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     return wcb->device_data->dispatch.BeginCommandBuffer(wcb->real, pBeginInfo);
@@ -3961,28 +3962,36 @@ VKAPI_ATTR void VKAPI_CALL hook_vkCmdBeginRenderPass(
 
     wcb->inside_render_pass = true;
     if (wcb->replayable) {
-        VkRenderPass app_rp = pRenderPassBegin->renderPass;
-        VkFramebuffer app_fb = pRenderPassBegin->framebuffer;
-        VkRect2D render_area = pRenderPassBegin->renderArea;
-        std::vector<VkClearValue> clears;
-        if (pRenderPassBegin->pClearValues && pRenderPassBegin->clearValueCount > 0) {
-            clears.assign(
-                pRenderPassBegin->pClearValues, pRenderPassBegin->pClearValues + pRenderPassBegin->clearValueCount);
+        if (wcb->replay_ops.size() >= WrappedCommandBuffer::kMaxReplayOps) {
+            wcb->invalidate_replay();
+        } else {
+            VkRenderPass app_rp = pRenderPassBegin->renderPass;
+            VkFramebuffer app_fb = pRenderPassBegin->framebuffer;
+            VkRect2D render_area = pRenderPassBegin->renderArea;
+            std::vector<VkClearValue> clears;
+            if (pRenderPassBegin->pClearValues && pRenderPassBegin->clearValueCount > 0) {
+                clears.assign(
+                    pRenderPassBegin->pClearValues, pRenderPassBegin->pClearValues + pRenderPassBegin->clearValueCount);
+            }
+            wcb->replay_ops.push_back(
+                [app_rp, app_fb, render_area, clears = std::move(clears), contents](DeviceData& d, VkCommandBuffer cb) -> bool {
+                    VkRenderPass real_rp = VK_NULL_HANDLE;
+                    VkFramebuffer real_fb = VK_NULL_HANDLE;
+                    if (!try_translate_handle(d.render_passes, app_rp, real_rp) ||
+                        !try_translate_handle(d.framebuffers, app_fb, real_fb)) {
+                        return false;
+                    }
+                    VkRenderPassBeginInfo rpbi{};
+                    rpbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+                    rpbi.renderPass = real_rp;
+                    rpbi.framebuffer = real_fb;
+                    rpbi.renderArea = render_area;
+                    rpbi.clearValueCount = static_cast<uint32_t>(clears.size());
+                    rpbi.pClearValues = clears.empty() ? nullptr : clears.data();
+                    d.dispatch.CmdBeginRenderPass(cb, &rpbi, contents);
+                    return true;
+                });
         }
-        wcb->replay_ops.push_back(
-            [app_rp, app_fb, render_area, clears = std::move(clears), contents](DeviceData& d, VkCommandBuffer cb) {
-                auto rpit = d.render_passes.find(app_rp);
-                auto fbit = d.framebuffers.find(app_fb);
-                if (rpit == d.render_passes.end() || fbit == d.framebuffers.end()) return;
-                VkRenderPassBeginInfo rpbi{};
-                rpbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-                rpbi.renderPass = rpit->second.real_handle;
-                rpbi.framebuffer = fbit->second.real_handle;
-                rpbi.renderArea = render_area;
-                rpbi.clearValueCount = static_cast<uint32_t>(clears.size());
-                rpbi.pClearValues = clears.empty() ? nullptr : clears.data();
-                d.dispatch.CmdBeginRenderPass(cb, &rpbi, contents);
-            });
     }
 
     VkRenderPassBeginInfo translated = *pRenderPassBegin;
@@ -4001,9 +4010,14 @@ VKAPI_ATTR void VKAPI_CALL hook_vkCmdEndRenderPass(VkCommandBuffer commandBuffer
 
     wcb->inside_render_pass = false;
     if (wcb->replayable) {
-        wcb->replay_ops.push_back([](DeviceData& d, VkCommandBuffer cb) {
-            d.dispatch.CmdEndRenderPass(cb);
-        });
+        if (wcb->replay_ops.size() >= WrappedCommandBuffer::kMaxReplayOps) {
+            wcb->invalidate_replay();
+        } else {
+            wcb->replay_ops.push_back([](DeviceData& d, VkCommandBuffer cb) -> bool {
+                d.dispatch.CmdEndRenderPass(cb);
+                return true;
+            });
+        }
     }
 
     wcb->device_data->dispatch.CmdEndRenderPass(wcb->real);
@@ -4017,11 +4031,16 @@ VKAPI_ATTR void VKAPI_CALL hook_vkCmdBindPipeline(
     if (wcb->discard_until_reset) return;
 
     if (wcb->replayable) {
-        wcb->replay_ops.push_back([pipelineBindPoint, pipeline](DeviceData& d, VkCommandBuffer cb) {
-            auto pit = d.pipelines.find(pipeline);
-            if (pit == d.pipelines.end()) return;
-            d.dispatch.CmdBindPipeline(cb, pipelineBindPoint, pit->second.real_handle);
-        });
+        if (wcb->replay_ops.size() >= WrappedCommandBuffer::kMaxReplayOps) {
+            wcb->invalidate_replay();
+        } else {
+            wcb->replay_ops.push_back([pipelineBindPoint, pipeline](DeviceData& d, VkCommandBuffer cb) -> bool {
+                VkPipeline real_p = VK_NULL_HANDLE;
+                if (!try_translate_handle(d.pipelines, pipeline, real_p)) return false;
+                d.dispatch.CmdBindPipeline(cb, pipelineBindPoint, real_p);
+                return true;
+            });
+        }
     }
 
     VkPipeline real_pipe = pipeline;
@@ -4042,30 +4061,33 @@ VKAPI_ATTR void VKAPI_CALL hook_vkCmdBindDescriptorSets(
     if (wcb->discard_until_reset) return;
 
     if (wcb->replayable) {
-        std::vector<VkDescriptorSet> saved_sets;
-        if (pDescriptorSets && descriptorSetCount > 0) {
-            saved_sets.assign(pDescriptorSets, pDescriptorSets + descriptorSetCount);
+        if (wcb->replay_ops.size() >= WrappedCommandBuffer::kMaxReplayOps) {
+            wcb->invalidate_replay();
+        } else {
+            std::vector<VkDescriptorSet> saved_sets;
+            if (pDescriptorSets && descriptorSetCount > 0) {
+                saved_sets.assign(pDescriptorSets, pDescriptorSets + descriptorSetCount);
+            }
+            std::vector<uint32_t> saved_offsets;
+            if (pDynamicOffsets && dynamicOffsetCount > 0) {
+                saved_offsets.assign(pDynamicOffsets, pDynamicOffsets + dynamicOffsetCount);
+            }
+            wcb->replay_ops.push_back(
+                [pipelineBindPoint, layout, firstSet, saved_sets = std::move(saved_sets),
+                 saved_offsets = std::move(saved_offsets)](DeviceData& d, VkCommandBuffer cb) -> bool {
+                    VkPipelineLayout real_pl = VK_NULL_HANDLE;
+                    if (!try_translate_handle(d.pipeline_layouts, layout, real_pl)) return false;
+                    std::vector<VkDescriptorSet> rsets(saved_sets.size());
+                    for (size_t i = 0; i < saved_sets.size(); ++i) {
+                        if (!try_translate_handle(d.descriptor_sets, saved_sets[i], rsets[i])) return false;
+                    }
+                    d.dispatch.CmdBindDescriptorSets(
+                        cb, pipelineBindPoint, real_pl, firstSet,
+                        static_cast<uint32_t>(rsets.size()), rsets.empty() ? nullptr : rsets.data(),
+                        static_cast<uint32_t>(saved_offsets.size()), saved_offsets.empty() ? nullptr : saved_offsets.data());
+                    return true;
+                });
         }
-        std::vector<uint32_t> saved_offsets;
-        if (pDynamicOffsets && dynamicOffsetCount > 0) {
-            saved_offsets.assign(pDynamicOffsets, pDynamicOffsets + dynamicOffsetCount);
-        }
-        wcb->replay_ops.push_back(
-            [pipelineBindPoint, layout, firstSet, saved_sets = std::move(saved_sets),
-             saved_offsets = std::move(saved_offsets)](DeviceData& d, VkCommandBuffer cb) {
-                auto plit = d.pipeline_layouts.find(layout);
-                if (plit == d.pipeline_layouts.end()) return;
-                std::vector<VkDescriptorSet> rsets(saved_sets.size());
-                for (size_t i = 0; i < saved_sets.size(); ++i) {
-                    auto dsit = d.descriptor_sets.find(saved_sets[i]);
-                    if (dsit == d.descriptor_sets.end()) return;
-                    rsets[i] = dsit->second.real_handle;
-                }
-                d.dispatch.CmdBindDescriptorSets(
-                    cb, pipelineBindPoint, plit->second.real_handle, firstSet,
-                    static_cast<uint32_t>(rsets.size()), rsets.empty() ? nullptr : rsets.data(),
-                    static_cast<uint32_t>(saved_offsets.size()), saved_offsets.empty() ? nullptr : saved_offsets.data());
-            });
     }
 
     VkPipelineLayout real_layout = layout;
@@ -4089,13 +4111,18 @@ VKAPI_ATTR void VKAPI_CALL hook_vkCmdSetViewport(
     if (wcb->discard_until_reset) return;
 
     if (wcb->replayable) {
-        std::vector<VkViewport> vps;
-        if (pViewports && viewportCount > 0) {
-            vps.assign(pViewports, pViewports + viewportCount);
+        if (wcb->replay_ops.size() >= WrappedCommandBuffer::kMaxReplayOps) {
+            wcb->invalidate_replay();
+        } else {
+            std::vector<VkViewport> vps;
+            if (pViewports && viewportCount > 0) {
+                vps.assign(pViewports, pViewports + viewportCount);
+            }
+            wcb->replay_ops.push_back([firstViewport, vps = std::move(vps)](DeviceData& d, VkCommandBuffer cb) -> bool {
+                d.dispatch.CmdSetViewport(cb, firstViewport, static_cast<uint32_t>(vps.size()), vps.data());
+                return true;
+            });
         }
-        wcb->replay_ops.push_back([firstViewport, vps = std::move(vps)](DeviceData& d, VkCommandBuffer cb) {
-            d.dispatch.CmdSetViewport(cb, firstViewport, static_cast<uint32_t>(vps.size()), vps.data());
-        });
     }
 
     wcb->device_data->dispatch.CmdSetViewport(wcb->real, firstViewport, viewportCount, pViewports);
@@ -4108,13 +4135,18 @@ VKAPI_ATTR void VKAPI_CALL hook_vkCmdSetScissor(
     if (wcb->discard_until_reset) return;
 
     if (wcb->replayable) {
-        std::vector<VkRect2D> scs;
-        if (pScissors && scissorCount > 0) {
-            scs.assign(pScissors, pScissors + scissorCount);
+        if (wcb->replay_ops.size() >= WrappedCommandBuffer::kMaxReplayOps) {
+            wcb->invalidate_replay();
+        } else {
+            std::vector<VkRect2D> scs;
+            if (pScissors && scissorCount > 0) {
+                scs.assign(pScissors, pScissors + scissorCount);
+            }
+            wcb->replay_ops.push_back([firstScissor, scs = std::move(scs)](DeviceData& d, VkCommandBuffer cb) -> bool {
+                d.dispatch.CmdSetScissor(cb, firstScissor, static_cast<uint32_t>(scs.size()), scs.data());
+                return true;
+            });
         }
-        wcb->replay_ops.push_back([firstScissor, scs = std::move(scs)](DeviceData& d, VkCommandBuffer cb) {
-            d.dispatch.CmdSetScissor(cb, firstScissor, static_cast<uint32_t>(scs.size()), scs.data());
-        });
     }
 
     wcb->device_data->dispatch.CmdSetScissor(wcb->real, firstScissor, scissorCount, pScissors);
@@ -4128,13 +4160,13 @@ VKAPI_ATTR void VKAPI_CALL hook_vkCmdDraw(
     if (wcb->discard_until_reset) return;
 
     if (wcb->replayable) {
-        if (!wcb->inside_render_pass) {
-            wcb->replayable = false;
-            wcb->replay_ops.clear();
+        if (!wcb->inside_render_pass || wcb->replay_ops.size() >= WrappedCommandBuffer::kMaxReplayOps) {
+            wcb->invalidate_replay();
         } else {
             wcb->replay_ops.push_back(
-                [vertexCount, instanceCount, firstVertex, firstInstance](DeviceData& d, VkCommandBuffer cb) {
+                [vertexCount, instanceCount, firstVertex, firstInstance](DeviceData& d, VkCommandBuffer cb) -> bool {
                     d.dispatch.CmdDraw(cb, vertexCount, instanceCount, firstVertex, firstInstance);
+                    return true;
                 });
         }
     }
@@ -4153,42 +4185,43 @@ VKAPI_ATTR void VKAPI_CALL hook_vkCmdPipelineBarrier(
     if (wcb->discard_until_reset) return;
 
     if (wcb->replayable) {
-        std::vector<VkMemoryBarrier> saved_mb;
-        std::vector<VkBufferMemoryBarrier> saved_bb;
-        std::vector<VkImageMemoryBarrier> saved_ib;
-        if (pMemoryBarriers && memoryBarrierCount > 0) {
-            saved_mb.assign(pMemoryBarriers, pMemoryBarriers + memoryBarrierCount);
-            for (auto& m : saved_mb) m.pNext = nullptr;
+        if (wcb->replay_ops.size() >= WrappedCommandBuffer::kMaxReplayOps) {
+            wcb->invalidate_replay();
+        } else {
+            std::vector<VkMemoryBarrier> saved_mb;
+            std::vector<VkBufferMemoryBarrier> saved_bb;
+            std::vector<VkImageMemoryBarrier> saved_ib;
+            if (pMemoryBarriers && memoryBarrierCount > 0) {
+                saved_mb.assign(pMemoryBarriers, pMemoryBarriers + memoryBarrierCount);
+                for (auto& m : saved_mb) m.pNext = nullptr;
+            }
+            if (pBufferMemoryBarriers && bufferMemoryBarrierCount > 0) {
+                saved_bb.assign(pBufferMemoryBarriers, pBufferMemoryBarriers + bufferMemoryBarrierCount);
+                for (auto& b : saved_bb) b.pNext = nullptr;
+            }
+            if (pImageMemoryBarriers && imageMemoryBarrierCount > 0) {
+                saved_ib.assign(pImageMemoryBarriers, pImageMemoryBarriers + imageMemoryBarrierCount);
+                for (auto& im : saved_ib) im.pNext = nullptr;
+            }
+            wcb->replay_ops.push_back(
+                [srcStageMask, dstStageMask, dependencyFlags, saved_mb = std::move(saved_mb),
+                 saved_bb = std::move(saved_bb), saved_ib = std::move(saved_ib)](DeviceData& d, VkCommandBuffer cb) -> bool {
+                    auto bb = saved_bb;
+                    for (auto& b : bb) {
+                        if (!try_translate_handle(d.buffers, b.buffer, b.buffer)) return false;
+                    }
+                    auto ib = saved_ib;
+                    for (auto& im : ib) {
+                        if (!try_translate_handle(d.images, im.image, im.image)) return false;
+                    }
+                    d.dispatch.CmdPipelineBarrier(
+                        cb, srcStageMask, dstStageMask, dependencyFlags,
+                        static_cast<uint32_t>(saved_mb.size()), saved_mb.empty() ? nullptr : saved_mb.data(),
+                        static_cast<uint32_t>(bb.size()), bb.empty() ? nullptr : bb.data(),
+                        static_cast<uint32_t>(ib.size()), ib.empty() ? nullptr : ib.data());
+                    return true;
+                });
         }
-        if (pBufferMemoryBarriers && bufferMemoryBarrierCount > 0) {
-            saved_bb.assign(pBufferMemoryBarriers, pBufferMemoryBarriers + bufferMemoryBarrierCount);
-            for (auto& b : saved_bb) b.pNext = nullptr;
-        }
-        if (pImageMemoryBarriers && imageMemoryBarrierCount > 0) {
-            saved_ib.assign(pImageMemoryBarriers, pImageMemoryBarriers + imageMemoryBarrierCount);
-            for (auto& im : saved_ib) im.pNext = nullptr;
-        }
-        wcb->replay_ops.push_back(
-            [srcStageMask, dstStageMask, dependencyFlags, saved_mb = std::move(saved_mb),
-             saved_bb = std::move(saved_bb), saved_ib = std::move(saved_ib)](DeviceData& d, VkCommandBuffer cb) {
-                auto bb = saved_bb;
-                for (auto& b : bb) {
-                    auto bit = d.buffers.find(b.buffer);
-                    if (bit == d.buffers.end()) return;
-                    b.buffer = bit->second.real_handle;
-                }
-                auto ib = saved_ib;
-                for (auto& im : ib) {
-                    auto iit = d.images.find(im.image);
-                    if (iit == d.images.end()) return;
-                    im.image = iit->second.real_handle;
-                }
-                d.dispatch.CmdPipelineBarrier(
-                    cb, srcStageMask, dstStageMask, dependencyFlags,
-                    static_cast<uint32_t>(saved_mb.size()), saved_mb.empty() ? nullptr : saved_mb.data(),
-                    static_cast<uint32_t>(bb.size()), bb.empty() ? nullptr : bb.data(),
-                    static_cast<uint32_t>(ib.size()), ib.empty() ? nullptr : ib.data());
-            });
     }
 
     std::vector<VkBufferMemoryBarrier> real_bb(
@@ -4226,19 +4259,26 @@ VKAPI_ATTR void VKAPI_CALL hook_vkCmdCopyBuffer(
     if (wcb->discard_until_reset) return;
 
     if (wcb->replayable) {
-        std::vector<VkBufferCopy> regions;
-        if (pRegions && regionCount > 0) {
-            regions.assign(pRegions, pRegions + regionCount);
+        if (wcb->replay_ops.size() >= WrappedCommandBuffer::kMaxReplayOps) {
+            wcb->invalidate_replay();
+        } else {
+            std::vector<VkBufferCopy> regions;
+            if (pRegions && regionCount > 0) {
+                regions.assign(pRegions, pRegions + regionCount);
+            }
+            wcb->replay_ops.push_back(
+                [srcBuffer, dstBuffer, regions = std::move(regions)](DeviceData& d, VkCommandBuffer cb) -> bool {
+                    VkBuffer rsrc = VK_NULL_HANDLE, rdst = VK_NULL_HANDLE;
+                    if (!try_translate_handle(d.buffers, srcBuffer, rsrc) ||
+                        !try_translate_handle(d.buffers, dstBuffer, rdst)) {
+                        return false;
+                    }
+                    d.dispatch.CmdCopyBuffer(
+                        cb, rsrc, rdst,
+                        static_cast<uint32_t>(regions.size()), regions.empty() ? nullptr : regions.data());
+                    return true;
+                });
         }
-        wcb->replay_ops.push_back(
-            [srcBuffer, dstBuffer, regions = std::move(regions)](DeviceData& d, VkCommandBuffer cb) {
-                auto sit = d.buffers.find(srcBuffer);
-                auto dit = d.buffers.find(dstBuffer);
-                if (sit == d.buffers.end() || dit == d.buffers.end()) return;
-                d.dispatch.CmdCopyBuffer(
-                    cb, sit->second.real_handle, dit->second.real_handle,
-                    static_cast<uint32_t>(regions.size()), regions.empty() ? nullptr : regions.data());
-            });
     }
 
     VkBuffer real_src = srcBuffer;
@@ -4260,19 +4300,27 @@ VKAPI_ATTR void VKAPI_CALL hook_vkCmdCopyBufferToImage(
     if (wcb->discard_until_reset) return;
 
     if (wcb->replayable) {
-        std::vector<VkBufferImageCopy> regions;
-        if (pRegions && regionCount > 0) {
-            regions.assign(pRegions, pRegions + regionCount);
+        if (wcb->replay_ops.size() >= WrappedCommandBuffer::kMaxReplayOps) {
+            wcb->invalidate_replay();
+        } else {
+            std::vector<VkBufferImageCopy> regions;
+            if (pRegions && regionCount > 0) {
+                regions.assign(pRegions, pRegions + regionCount);
+            }
+            wcb->replay_ops.push_back(
+                [srcBuffer, dstImage, dstImageLayout, regions = std::move(regions)](DeviceData& d, VkCommandBuffer cb) -> bool {
+                    VkBuffer rsrc = VK_NULL_HANDLE;
+                    VkImage rdst = VK_NULL_HANDLE;
+                    if (!try_translate_handle(d.buffers, srcBuffer, rsrc) ||
+                        !try_translate_handle(d.images, dstImage, rdst)) {
+                        return false;
+                    }
+                    d.dispatch.CmdCopyBufferToImage(
+                        cb, rsrc, rdst,
+                        dstImageLayout, static_cast<uint32_t>(regions.size()), regions.empty() ? nullptr : regions.data());
+                    return true;
+                });
         }
-        wcb->replay_ops.push_back(
-            [srcBuffer, dstImage, dstImageLayout, regions = std::move(regions)](DeviceData& d, VkCommandBuffer cb) {
-                auto sit = d.buffers.find(srcBuffer);
-                auto dit = d.images.find(dstImage);
-                if (sit == d.buffers.end() || dit == d.images.end()) return;
-                d.dispatch.CmdCopyBufferToImage(
-                    cb, sit->second.real_handle, dit->second.real_handle,
-                    dstImageLayout, static_cast<uint32_t>(regions.size()), regions.empty() ? nullptr : regions.data());
-            });
     }
 
     VkBuffer real_src = srcBuffer;
@@ -4633,6 +4681,9 @@ VKAPI_ATTR void VKAPI_CALL hook_vkCmdEndRendering2KHR(
     auto& dev = *wcb->device_data;
     std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
     if (wcb->discard_until_reset) return;
+    if (wcb->replayable) {
+        wcb->invalidate_replay();
+    }
     using PfnCmdEndRendering2KHR = void (VKAPI_CALL*)(VkCommandBuffer, const void*);
     auto fn = resolve_device_fn<PfnCmdEndRendering2KHR>(dev, "vkCmdEndRendering2KHR");
     if (fn) {

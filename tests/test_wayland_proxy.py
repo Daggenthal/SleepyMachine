@@ -193,6 +193,28 @@ class TestWaylandSocketProxy(unittest.TestCase):
                 proxy.stop()
                 upstream_srv.close()
 
+    def test_bundle_synthesizes_eof_socket_when_upstream_closed_during_sleep(self) -> None:
+        from quick_resume_daemon.wayland_proxy import GameProxyBundle
+
+        with tempfile.TemporaryDirectory() as td:
+            bundle = GameProxyBundle(session_dir=Path(td), uid=os.getuid())
+            missing_ino = 987654321
+            inode_to_sock, criu_args, pass_fds = bundle.prepare_restore_inherit_fds(
+                allowed_inodes={missing_ino},
+                nonblock_inodes={missing_ino},
+            )
+            try:
+                self.assertIn(missing_ino, inode_to_sock)
+                cli_sock = inode_to_sock[missing_ino]
+                self.assertFalse(cli_sock.getblocking())
+                self.assertIn(f"fd[{cli_sock.fileno()}]:socket:[{missing_ino}]", criu_args)
+                self.assertIn(cli_sock.fileno(), pass_fds)
+                # Peer end was closed, so restored process sees clean EOF instead of CRIU failure
+                self.assertEqual(cli_sock.recv(16), b"")
+            finally:
+                for s in inode_to_sock.values():
+                    s.close()
+
 
 if __name__ == "__main__":
     unittest.main()

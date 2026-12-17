@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set
 
-from .criu_controller import compute_restore_clock_offset
+from .criu_controller import compute_restore_clock_offset, read_boottime_seconds
 from .health_guard import (
     check_resume_memory_headroom,
     check_same_app_conflict,
@@ -202,6 +202,7 @@ class CriuGameSession:
         self.state: str = "NEW"  # NEW | RUNNING | SUSPENDED | CLOSED
         self.suspended_slot_id: Optional[str] = None
         self.suspended_at_monotonic: float = 0.0
+        self.suspended_at_boottime: float = 0.0
         self.hidden_window_ids: List[int] = []
         self._pre_launch_windows: Set[int] = set()
         self.dumped_inodes: Set[int] = set()
@@ -1170,6 +1171,7 @@ class CriuGameSession:
             empty_plugins_dir.mkdir(parents=True, exist_ok=True)
 
         self.suspended_at_monotonic = time.monotonic()
+        self.suspended_at_boottime = read_boottime_seconds()
         slot.suspended_at_monotonic = self.suspended_at_monotonic
 
         # 6. Run privileged `criu dump` (exits/kills the game process upon success -> 0 RAM, 0 VRAM!)
@@ -1593,12 +1595,17 @@ class CriuGameSession:
         )
         handoff_path, handoff_thread = self.bundle.start_fd_handoff_server(inode_to_sock)
 
-        # 3. Compute exact CLONE_NEWTIME clock offset
+        # 3. Compute exact CLONE_NEWTIME clock offsets (both CLOCK_MONOTONIC & CLOCK_BOOTTIME for system sleep!)
         if os.environ.get("SQR_OFFSET_ZERO") == "1":
             offset_sec = 0
+            boottime_offset_sec = 0
         else:
-            offset = compute_restore_clock_offset(self.suspended_at_monotonic or slot.suspended_at_monotonic)
+            offset = compute_restore_clock_offset(
+                self.suspended_at_monotonic or slot.suspended_at_monotonic,
+                suspended_at_boottime=self.suspended_at_boottime or None,
+            )
             offset_sec = offset.monotonic_offset_sec if offset.monotonic_offset_sec != 0 else -1
+            boottime_offset_sec = offset.boottime_offset_sec if offset.boottime_offset_sec != 0 else offset_sec
 
         # 4. Run privileged `criu restore` with exact `--inherit-fd fd[N]:socket:[INO]`
         restore_args = [
@@ -1606,6 +1613,7 @@ class CriuGameSession:
             "--images-dir", str(images_dir),
             "--empty-plugins-dir", str(empty_plugins_dir),
             "--offset-sec", str(offset_sec),
+            "--boottime-offset-sec", str(boottime_offset_sec),
             "--ns-pid", str(self.ns_pid),
             "--fd-handoff", str(handoff_path),
             "--chown-uid", str(self.uid),

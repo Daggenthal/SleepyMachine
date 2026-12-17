@@ -62,7 +62,7 @@ private:
     sqr_ipc_status_t upload_device_local_allocation(
         DeviceData& dev, StagingContext& staging, MemoryAllocationRecord& rec);
     void transition_restored_images(DeviceData& dev, StagingContext& staging);
-    void replay_recorded_command_buffer(DeviceData& dev, WrappedCommandBuffer& wcb);
+    int replay_recorded_command_buffer(DeviceData& dev, WrappedCommandBuffer& wcb);
 
     std::unique_lock<std::shared_mutex> active_freeze_lock_;
 };

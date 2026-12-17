@@ -1118,22 +1118,37 @@ void VramEvictionController::teardown_device_for_criu(DeviceData& dev) {
     }
 
     if (dev.dispatch.DestroySwapchainKHR) {
-        for (const auto& [_, rec] : dev.swapchains) {
-            dev.dispatch.DestroySwapchainKHR(dev.real_device, rec.real_handle, nullptr);
+        for (auto& [_, rec] : dev.swapchains) {
+            if (rec.real_handle != VK_NULL_HANDLE) {
+                dev.dispatch.DestroySwapchainKHR(dev.real_device, rec.real_handle, nullptr);
+                rec.real_handle = VK_NULL_HANDLE;
+            }
         }
     }
 
     if (dev.dispatch.DestroyFramebuffer) {
-        for (const auto& [_, rec] : dev.framebuffers)
-            dev.dispatch.DestroyFramebuffer(dev.real_device, rec.real_handle, nullptr);
+        for (auto& [_, rec] : dev.framebuffers) {
+            if (rec.real_handle != VK_NULL_HANDLE) {
+                dev.dispatch.DestroyFramebuffer(dev.real_device, rec.real_handle, nullptr);
+                rec.real_handle = VK_NULL_HANDLE;
+            }
+        }
     }
     if (dev.dispatch.DestroyPipeline) {
-        for (const auto& [_, rec] : dev.pipelines)
-            dev.dispatch.DestroyPipeline(dev.real_device, rec.real_handle, nullptr);
+        for (auto& [_, rec] : dev.pipelines) {
+            if (rec.real_handle != VK_NULL_HANDLE) {
+                dev.dispatch.DestroyPipeline(dev.real_device, rec.real_handle, nullptr);
+                rec.real_handle = VK_NULL_HANDLE;
+            }
+        }
     }
     if (dev.dispatch.DestroyPipelineLayout) {
-        for (const auto& [_, rec] : dev.pipeline_layouts)
-            dev.dispatch.DestroyPipelineLayout(dev.real_device, rec.real_handle, nullptr);
+        for (auto& [_, rec] : dev.pipeline_layouts) {
+            if (rec.real_handle != VK_NULL_HANDLE) {
+                dev.dispatch.DestroyPipelineLayout(dev.real_device, rec.real_handle, nullptr);
+                rec.real_handle = VK_NULL_HANDLE;
+            }
+        }
     }
     if (dev.dispatch.GetPipelineCacheData && !dev.pipeline_caches.empty()) {
         size_t snapped_caches = 0;
@@ -1168,78 +1183,146 @@ void VramEvictionController::teardown_device_for_criu(DeviceData& dev) {
         }
     }
     if (dev.dispatch.DestroyPipelineCache) {
-        for (const auto& [_, rec] : dev.pipeline_caches)
-            dev.dispatch.DestroyPipelineCache(dev.real_device, rec.real_handle, nullptr);
-    }
-    if (dev.dispatch.DestroyRenderPass) {
-        for (const auto& [_, rec] : dev.render_passes)
-            dev.dispatch.DestroyRenderPass(dev.real_device, rec.real_handle, nullptr);
-    }
-    if (dev.dispatch.DestroyShaderModule) {
-        for (const auto& [_, rec] : dev.shader_modules)
-            dev.dispatch.DestroyShaderModule(dev.real_device, rec.real_handle, nullptr);
-    }
-    if (dev.dispatch.DestroyDescriptorUpdateTemplate) {
-        for (const auto& [_, rec] : dev.descriptor_update_templates)
-            dev.dispatch.DestroyDescriptorUpdateTemplate(dev.real_device, rec.real_handle, nullptr);
-    }
-    if (dev.dispatch.DestroyPrivateDataSlot) {
-        for (const auto& [_, rec] : dev.private_data_slots) {
+        for (auto& [_, rec] : dev.pipeline_caches) {
             if (rec.real_handle != VK_NULL_HANDLE) {
-                dev.dispatch.DestroyPrivateDataSlot(dev.real_device, rec.real_handle, nullptr);
+                dev.dispatch.DestroyPipelineCache(dev.real_device, rec.real_handle, nullptr);
+                rec.real_handle = VK_NULL_HANDLE;
             }
         }
     }
+    if (dev.dispatch.DestroyRenderPass) {
+        for (auto& [_, rec] : dev.render_passes) {
+            if (rec.real_handle != VK_NULL_HANDLE) {
+                dev.dispatch.DestroyRenderPass(dev.real_device, rec.real_handle, nullptr);
+                rec.real_handle = VK_NULL_HANDLE;
+            }
+        }
+    }
+    if (dev.dispatch.DestroyShaderModule) {
+        for (auto& [_, rec] : dev.shader_modules) {
+            if (rec.real_handle != VK_NULL_HANDLE) {
+                dev.dispatch.DestroyShaderModule(dev.real_device, rec.real_handle, nullptr);
+                rec.real_handle = VK_NULL_HANDLE;
+            }
+        }
+    }
+    if (dev.dispatch.DestroyDescriptorUpdateTemplate) {
+        for (auto& [_, rec] : dev.descriptor_update_templates) {
+            if (rec.real_handle != VK_NULL_HANDLE) {
+                dev.dispatch.DestroyDescriptorUpdateTemplate(dev.real_device, rec.real_handle, nullptr);
+                rec.real_handle = VK_NULL_HANDLE;
+            }
+        }
+    }
+    if (dev.dispatch.DestroyPrivateDataSlot) {
+        for (auto& [_, rec] : dev.private_data_slots) {
+            if (rec.real_handle != VK_NULL_HANDLE) {
+                dev.dispatch.DestroyPrivateDataSlot(dev.real_device, rec.real_handle, nullptr);
+                rec.real_handle = VK_NULL_HANDLE;
+            }
+        }
+    }
+    for (auto& [_, dsrec] : dev.descriptor_sets) {
+        dsrec.real_handle = VK_NULL_HANDLE;
+    }
     if (dev.dispatch.DestroyDescriptorPool) {
-        for (const auto& [_, rec] : dev.descriptor_pools)
-            dev.dispatch.DestroyDescriptorPool(dev.real_device, rec.real_handle, nullptr);
+        for (auto& [_, rec] : dev.descriptor_pools) {
+            if (rec.real_handle != VK_NULL_HANDLE) {
+                dev.dispatch.DestroyDescriptorPool(dev.real_device, rec.real_handle, nullptr);
+                rec.real_handle = VK_NULL_HANDLE;
+            }
+        }
     }
     if (dev.dispatch.DestroyDescriptorSetLayout) {
-        for (const auto& [_, rec] : dev.descriptor_set_layouts)
-            dev.dispatch.DestroyDescriptorSetLayout(dev.real_device, rec.real_handle, nullptr);
+        for (auto& [_, rec] : dev.descriptor_set_layouts) {
+            if (rec.real_handle != VK_NULL_HANDLE) {
+                dev.dispatch.DestroyDescriptorSetLayout(dev.real_device, rec.real_handle, nullptr);
+                rec.real_handle = VK_NULL_HANDLE;
+            }
+        }
+    }
+    for (auto& wcb : dev.command_buffers) {
+        wcb->real = VK_NULL_HANDLE;
     }
     if (dev.dispatch.DestroyCommandPool) {
-        for (const auto& [_, rec] : dev.command_pools)
-            dev.dispatch.DestroyCommandPool(dev.real_device, rec.real_handle, nullptr);
+        for (auto& [_, rec] : dev.command_pools) {
+            if (rec.real_handle != VK_NULL_HANDLE) {
+                dev.dispatch.DestroyCommandPool(dev.real_device, rec.real_handle, nullptr);
+                rec.real_handle = VK_NULL_HANDLE;
+            }
+        }
     }
     if (dev.dispatch.DestroyImageView) {
-        for (const auto& [_, rec] : dev.image_views)
-            dev.dispatch.DestroyImageView(dev.real_device, rec.real_handle, nullptr);
+        for (auto& [_, rec] : dev.image_views) {
+            if (rec.real_handle != VK_NULL_HANDLE) {
+                dev.dispatch.DestroyImageView(dev.real_device, rec.real_handle, nullptr);
+                rec.real_handle = VK_NULL_HANDLE;
+            }
+        }
     }
     if (dev.dispatch.DestroyImage) {
-        for (const auto& [_, rec] : dev.images) {
-            if (!rec.is_swapchain_image) {
+        for (auto& [_, rec] : dev.images) {
+            if (!rec.is_swapchain_image && rec.real_handle != VK_NULL_HANDLE) {
                 dev.dispatch.DestroyImage(dev.real_device, rec.real_handle, nullptr);
             }
+            rec.real_handle = VK_NULL_HANDLE;
         }
     }
     if (dev.dispatch.DestroyBufferView) {
-        for (const auto& [_, rec] : dev.buffer_views)
-            dev.dispatch.DestroyBufferView(dev.real_device, rec.real_handle, nullptr);
+        for (auto& [_, rec] : dev.buffer_views) {
+            if (rec.real_handle != VK_NULL_HANDLE) {
+                dev.dispatch.DestroyBufferView(dev.real_device, rec.real_handle, nullptr);
+                rec.real_handle = VK_NULL_HANDLE;
+            }
+        }
     }
     if (dev.dispatch.DestroyBuffer) {
-        for (const auto& [_, rec] : dev.buffers)
-            dev.dispatch.DestroyBuffer(dev.real_device, rec.real_handle, nullptr);
+        for (auto& [_, rec] : dev.buffers) {
+            if (rec.real_handle != VK_NULL_HANDLE) {
+                dev.dispatch.DestroyBuffer(dev.real_device, rec.real_handle, nullptr);
+                rec.real_handle = VK_NULL_HANDLE;
+            }
+        }
     }
     if (dev.dispatch.DestroySampler) {
-        for (const auto& [_, rec] : dev.samplers)
-            dev.dispatch.DestroySampler(dev.real_device, rec.real_handle, nullptr);
+        for (auto& [_, rec] : dev.samplers) {
+            if (rec.real_handle != VK_NULL_HANDLE) {
+                dev.dispatch.DestroySampler(dev.real_device, rec.real_handle, nullptr);
+                rec.real_handle = VK_NULL_HANDLE;
+            }
+        }
     }
     if (dev.dispatch.DestroyQueryPool) {
-        for (const auto& [_, rec] : dev.query_pools)
-            dev.dispatch.DestroyQueryPool(dev.real_device, rec.real_handle, nullptr);
+        for (auto& [_, rec] : dev.query_pools) {
+            if (rec.real_handle != VK_NULL_HANDLE) {
+                dev.dispatch.DestroyQueryPool(dev.real_device, rec.real_handle, nullptr);
+                rec.real_handle = VK_NULL_HANDLE;
+            }
+        }
     }
     if (dev.dispatch.DestroyEvent) {
-        for (const auto& [_, rec] : dev.events)
-            dev.dispatch.DestroyEvent(dev.real_device, rec.real_handle, nullptr);
+        for (auto& [_, rec] : dev.events) {
+            if (rec.real_handle != VK_NULL_HANDLE) {
+                dev.dispatch.DestroyEvent(dev.real_device, rec.real_handle, nullptr);
+                rec.real_handle = VK_NULL_HANDLE;
+            }
+        }
     }
     if (dev.dispatch.DestroyFence) {
-        for (const auto& [_, rec] : dev.fences)
-            dev.dispatch.DestroyFence(dev.real_device, rec.real_handle, nullptr);
+        for (auto& [_, rec] : dev.fences) {
+            if (rec.real_handle != VK_NULL_HANDLE) {
+                dev.dispatch.DestroyFence(dev.real_device, rec.real_handle, nullptr);
+                rec.real_handle = VK_NULL_HANDLE;
+            }
+        }
     }
     if (dev.dispatch.DestroySemaphore) {
-        for (const auto& [_, rec] : dev.semaphores)
-            dev.dispatch.DestroySemaphore(dev.real_device, rec.real_handle, nullptr);
+        for (auto& [_, rec] : dev.semaphores) {
+            if (rec.real_handle != VK_NULL_HANDLE) {
+                dev.dispatch.DestroySemaphore(dev.real_device, rec.real_handle, nullptr);
+                rec.real_handle = VK_NULL_HANDLE;
+            }
+        }
     }
 
     struct PendingPin {
@@ -1781,26 +1864,45 @@ void VramEvictionController::transition_restored_images(DeviceData& dev, Staging
         dev.real_device, 1, &slot.fence, VK_TRUE, std::numeric_limits<uint64_t>::max());
 }
 
-void VramEvictionController::replay_recorded_command_buffer(DeviceData& dev, WrappedCommandBuffer& wcb) {
+int VramEvictionController::replay_recorded_command_buffer(DeviceData& dev, WrappedCommandBuffer& wcb) {
     if (!wcb.replayable || wcb.replay_ops.empty() ||
         (!wcb.has_recorded_stream && !wcb.is_recording) || wcb.real == VK_NULL_HANDLE) {
-        return;
+        return 0;
     }
+
+    auto abort_and_discard = [&]() {
+        auto cpit = dev.command_pools.find(wcb.app_pool);
+        if (cpit != dev.command_pools.end() &&
+            (cpit->second.create_info.flags & VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT) &&
+            dev.dispatch.ResetCommandBuffer) {
+            dev.dispatch.ResetCommandBuffer(wcb.real, 0);
+        }
+        wcb.invalidate_replay();
+        wcb.discard_until_reset = true;
+    };
 
     VkCommandBufferBeginInfo bi{};
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     bi.flags = wcb.begin_flags;
     if (dev.dispatch.BeginCommandBuffer(wcb.real, &bi) != VK_SUCCESS) {
-        return;
+        abort_and_discard();
+        return -1;
     }
 
     for (const auto& op : wcb.replay_ops) {
-        op(dev, wcb.real);
+        if (!op(dev, wcb.real)) {
+            abort_and_discard();
+            return -1;
+        }
     }
 
     if (!wcb.is_recording) {
-        dev.dispatch.EndCommandBuffer(wcb.real);
+        if (dev.dispatch.EndCommandBuffer(wcb.real) != VK_SUCCESS) {
+            abort_and_discard();
+            return -1;
+        }
     }
+    return 1;
 }
 
 sqr_ipc_status_t VramEvictionController::restore_device(
@@ -2846,27 +2948,8 @@ sqr_ipc_status_t VramEvictionController::restore_device(
         }
     }
 
-    // 17. Recreate VkCommandPools & VkCommandBuffers + replay recorded command streams
-    for (auto& [_, cprec] : dev.command_pools) {
-        res = dev.dispatch.CreateCommandPool(new_dev, &cprec.create_info, nullptr, &cprec.real_handle);
-        if (res != VK_SUCCESS) return SQR_STATUS_ERR_VULKAN;
-    }
-
-    for (auto& wcb : dev.command_buffers) {
-        VkCommandBufferAllocateInfo cbai{};
-        cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-        cbai.commandPool = translate_handle(dev.command_pools, wcb->app_pool);
-        cbai.level = wcb->level;
-        cbai.commandBufferCount = 1;
-        res = dev.dispatch.AllocateCommandBuffers(new_dev, &cbai, &wcb->real);
-        if (res != VK_SUCCESS) return SQR_STATUS_ERR_VULKAN;
-        if (wcb->real && *reinterpret_cast<uintptr_t*>(wcb->real) == ICD_LOADER_MAGIC) {
-            *reinterpret_cast<void**>(wcb->real) = *reinterpret_cast<void**>(new_dev);
-        }
-        replay_recorded_command_buffer(dev, *wcb);
-    }
-
-    // 18. Recreate VkFences (preserving pre-freeze signaled state) & VkSemaphores
+    // 17. Recreate VkFences (preserving pre-freeze signaled state), VkSemaphores, VkQueryPools, & VkEvents
+    // BEFORE replaying any recorded command buffers so every device handle is live first!
     uint32_t fences_signaled = 0;
     for (auto& [_, frec] : dev.fences) {
         VkFenceCreateInfo fci{};
@@ -2935,11 +3018,40 @@ sqr_ipc_status_t VramEvictionController::restore_device(
         if (res != VK_SUCCESS) return SQR_STATUS_ERR_VULKAN;
     }
 
-    SQR_LOG_INFO("THAW: Restored VkDevice %p (%llu bytes uploaded to VRAM, %zu pipelines, %zu cmdbufs, %u/%zu fences signaled, %u timeline sems, %u binary sems re-signaled)",
+    // 18. Recreate VkCommandPools & VkCommandBuffers + safely replay static recorded command streams
+    for (auto& [_, cprec] : dev.command_pools) {
+        res = dev.dispatch.CreateCommandPool(new_dev, &cprec.create_info, nullptr, &cprec.real_handle);
+        if (res != VK_SUCCESS) return SQR_STATUS_ERR_VULKAN;
+    }
+
+    uint32_t cbs_replayed = 0;
+    uint32_t cbs_replay_aborted = 0;
+    for (auto& wcb : dev.command_buffers) {
+        VkCommandBufferAllocateInfo cbai{};
+        cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        cbai.commandPool = translate_handle(dev.command_pools, wcb->app_pool);
+        cbai.level = wcb->level;
+        cbai.commandBufferCount = 1;
+        res = dev.dispatch.AllocateCommandBuffers(new_dev, &cbai, &wcb->real);
+        if (res != VK_SUCCESS) return SQR_STATUS_ERR_VULKAN;
+        if (wcb->real && *reinterpret_cast<uintptr_t*>(wcb->real) == ICD_LOADER_MAGIC) {
+            *reinterpret_cast<void**>(wcb->real) = *reinterpret_cast<void**>(new_dev);
+        }
+        int rrc = replay_recorded_command_buffer(dev, *wcb);
+        if (rrc > 0) {
+            ++cbs_replayed;
+        } else if (rrc < 0) {
+            ++cbs_replay_aborted;
+        }
+    }
+
+    SQR_LOG_INFO("THAW: Restored VkDevice %p (%llu bytes uploaded to VRAM, %zu pipelines, %zu cmdbufs [replayed=%u aborted=%u], %u/%zu fences signaled, %u timeline sems, %u binary sems re-signaled)",
                  static_cast<void*>(new_dev),
                  static_cast<unsigned long long>(uploaded_bytes),
                  dev.pipelines.size(),
                  dev.command_buffers.size(),
+                 cbs_replayed,
+                 cbs_replay_aborted,
                  fences_signaled,
                  dev.fences.size(),
                  timeline_sems_restored,

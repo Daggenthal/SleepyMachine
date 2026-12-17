@@ -1190,6 +1190,26 @@ class GameProxyBundle:
                 criu_args.extend(["--inherit-fd", f"fd[{fd}]:socket:[{client_ino}]"])
                 pass_fds.append(fd)
 
+        # Sleep-mode resilience: if an auxiliary upstream daemon (e.g. PipeWire/PulseAudio/D-Bus)
+        # closed an idle connection while the host was in system Sleep Mode, synthesize a closed-peer
+        # AF_UNIX socketpair for any remaining allowed inode so `criu restore` never fails with
+        # "Can't find external unix socket" and the restored game sees clean EOF and reconnects.
+        if allowed_inodes:
+            for missing_ino in sorted(allowed_inodes - set(inode_to_sock.keys())):
+                cli_end, peer_end = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+                try:
+                    cli_end.setblocking(not (nonblock_inodes is not None and missing_ino in nonblock_inodes))
+                except OSError:
+                    pass
+                try:
+                    peer_end.close()
+                except OSError:
+                    pass
+                fd = cli_end.fileno()
+                inode_to_sock[missing_ino] = cli_end
+                criu_args.extend(["--inherit-fd", f"fd[{fd}]:socket:[{missing_ino}]"])
+                pass_fds.append(fd)
+
         return inode_to_sock, criu_args, pass_fds
 
     def start_fd_handoff_server(

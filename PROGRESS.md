@@ -1,13 +1,35 @@
 # SleepyMachine — Session Progress & Pickup Guide
 
-**Last Updated:** 2026-12-17 01:05 CST  
+**Last Updated:** 2026-12-17 01:28 CST  
 **Repository:** `https://github.com/Daggenthal/SleepyMachine`  
 **Workspace:** `/home/deck/Documents/VMTest`  
 **Target Hardware:** Valve Steam Machine (RADV NAVI33, 8 GiB VRAM + 16 GiB RAM, Micron 2500 512 GB NVMe, Linux 7.2.15-valve1, 4K `3840×2160` 240 Hz Wayland/KWin + Xwayland `:0`). Secondary target: Steam Deck (16 GiB unified APU + optional non-Express MicroSD).
 
 ---
 
-## Latest Update (2026-12-17 01:05 CST) — DS:A Playable Resume Confirmed, Fixed TurretGirls/DXVK Post-Resume GPU Hang (`VK_ERROR_DEVICE_LOST`) & Real-Time Suspend/Resume Progress (`%`, `MB/s`, ETA)
+## Latest Update (2026-12-17 01:28 CST) — Fixed Multi-Cycle VKD3D/DX12 `THAW` Step 17 `SIGSEGV` & Hardened System Sleep Mode (`S3`/`s2idle`) Resume
+
+**Verified Live in Gaming Mode** (from `~/Desktop/SleepyMachine-Report-20261217-011416.txt`):
+- **Multi-Game Quick Switch (`TG` ↔ `DS:A`) confirmed working cleanly!** Both `TurretGirls` (DX11/DXVK) and `DragonSword: Awakening` (UE5.3 + DX12/VKD3D-Proton) swapped back and forth seamlessly (`TG` resume `3.59s`, `DS:A` resume `8.28s`).
+- **Steam Machine System Sleep Mode (`S3`/`s2idle`) + Wake:** After suspending `DS:A` & `TG` to disk and putting the Steam Machine into Sleep Mode and waking back up, `criu restore`, Steamworks IPC reconnect, PulseAudio proxy (audio immediately started playing!), X11 proxy, DRM zero-copy aliasing (`37/37` mappings), swapchain recreation (`2560×1440`), and all `16,597` UE5.3 pipelines (`1,455.8 ms`) **all survived System Sleep intact**, before `GameThread` (`pid=114`) crashed with `SIGSEGV` (`Signal 11`) right inside `restore_device step 16-18` (`Unexpected EOF from VK_LAYER_STEAM_QUICK_RESUME IPC socket`).
+- **Root Cause Diagnosed (`vk_layer` Command Buffer Replay `SIGSEGV`):**
+  - On `DS:A` Freeze #2, VKD3D-Proton had **135** command buffers recorded without `VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT` (`replayable=135`), plus `15` `VkQueryPool`s (`qpools=15`).
+  - `restore_device()` ran Step 17 (`replay_recorded_command_buffer`) **before** Step 18 recreated `query_pools` and `events`, while `teardown_device_for_criu()` had left dangling pre-freeze RADV pointers in `rec.real_handle`.
+  - Additionally, `gen_dispatch.py` recorded dynamic-rendering / query / timestamp / partial command streams into `replay_ops`, did not invalidate `replayable` on uncapturable commands (including `vkCmdEndRendering2KHR`), and used `translate_handle()` which returned raw fake virtual handles (`0x535152...`) for any resource destroyed since recording — causing an immediate `SIGSEGV` inside RADV on replay.
+
+### Fixes Shipped:
+1. **Bulletproof Command Buffer Replay & `THAW` Ordering (`vk_layer/include/handle_table.hpp`, `vk_layer/include/vram_eviction.hpp`, `vk_layer/src/vram_eviction.cpp`, `vk_layer/src/dispatch_hooks.cpp`, `vk_layer/scripts/gen_dispatch.py`):**
+   - Recreate `fences`, `semaphores`, `query_pools`, and `events` **before** recreating `command_pools` and replaying `command_buffers`, and zero `rec.real_handle = VK_NULL_HANDLE` on all destroyed objects during `teardown_device_for_criu()` so no dangling pointer can ever survive `FREEZE`.
+   - Disable `replayable` for `VK_EXT_descriptor_buffer` devices (`dev.desc_buf_capture_replay_enabled`, e.g. VKD3D-Proton/DX12), on dynamic-rendering / query / timestamp / event / indirect / ray-tracing / secondary / uncapturable `vkCmd*` commands (including `vkCmdEndRendering2KHR`), and once `replay_ops` exceeds `kMaxReplayOps` (`256`), saving RAM/CRIU size while preserving `vkcube`-style static command buffer replay.
+   - Added `try_translate_handle()` and `bool`-returning `replay_ops` lambdas: any destroyed/missing handle aborts replay cleanly, resets/discards that command buffer (`discard_until_reset = true`), and never passes a fake virtual handle (`0x535152...`) or `VK_NULL_HANDLE` to RADV.
+2. **System Sleep Mode (`S3`/`s2idle`) Resilience (`daemon/src/quick_resume_daemon/criu_controller.py`, `criu_session.py`, `wayland_proxy.py`, `scripts/sqr_criu_helper.py`):**
+   - Independently track `CLOCK_MONOTONIC` and `CLOCK_BOOTTIME` across host sleep (`--offset-sec` + `--boottime-offset-sec`) so overnight Steam Machine sleep never causes `CLOCK_BOOTTIME` timer jumps inside resumed games.
+   - Synthesize clean EOF `AF_UNIX` socketpairs in `GameProxyBundle.prepare_restore_inherit_fds()` for any auxiliary upstream socket (e.g. idle PipeWire/PulseAudio/D-Bus) dropped during long host sleep, preventing `criu restore` `"Can't find external unix socket"` errors.
+   - Rebuilt `vk_layer/build/libVkLayer_STEAM_QUICK_RESUME.so` (`0` errors), verified **50/50 Python unit tests pass** (`1` sandbox-skipped `unshare`, including 2 new sleep-mode tests), and repackaged `dist/SleepyMachine-decky.zip`.
+
+---
+
+## Earlier Update (2026-12-17 01:05 CST) — DS:A Playable Resume Confirmed, Fixed TurretGirls/DXVK Post-Resume GPU Hang (`VK_ERROR_DEVICE_LOST`) & Real-Time Suspend/Resume Progress (`%`, `MB/s`, ETA)
 
 **Verified Live in Gaming Mode** (from `~/Desktop/SleepyMachine-Report-20261217-004720.txt`):
 - **`DragonSword: Awakening` (UE5.3 + DX12/VKD3D-Proton):** Full Suspend (`6.34 GiB → 2.73 GiB`, `2.33× zstd-fast`) → **Full Resume (`7.81s`, 1st frame `8.01s`) at smooth 67–70 FPS playable gameplay!** → 2nd Suspend (`6.57 GiB → 2.69 GiB`, `2.44×`) succeeded cleanly!

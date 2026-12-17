@@ -1171,8 +1171,40 @@ def emit_cmd_replay_recorder(
         return None
     if not cmd.name.startswith("vkCmd"):
         return None
-    # Skip debug-only labels/markers
+    # Skip debug-only labels/markers without invalidating static command buffer replayability
     if "Debug" in cmd.name or "Checkpoint" in cmd.name:
+        return []
+    # Dynamic modern / stateful / secondary commands (VKD3D-Proton, DXVK, UE5, queries, events,
+    # dynamic rendering, descriptor buffers, indirect/ray-tracing) are never static reusable
+    # vkcube-style command buffers; invalidate replay so THAW never replays stale/partial streams.
+    non_replayable_tokens = (
+        "Rendering",
+        "DescriptorBuffer",
+        "PushDescriptor",
+        "Query",
+        "Timestamp",
+        "Event",
+        "TraceRays",
+        "AccelerationStructure",
+        "GeneratedCommands",
+        "ConditionalRendering",
+        "Video",
+        "TransformFeedback",
+        "ExecuteCommands",
+        "OpticalFlow",
+        "Micromap",
+        "ShaderEXT",
+        "Indirect",
+        "PipelineBarrier2",
+        "CopyBuffer2",
+        "CopyImage2",
+        "CopyBufferToImage2",
+        "CopyImageToBuffer2",
+        "BlitImage",
+        "ResolveImage",
+        "RenderPass2",
+    )
+    if any(tok in cmd.name for tok in non_replayable_tokens):
         return None
 
     param_names = {p.name for p in cmd.params}
@@ -1201,11 +1233,14 @@ def emit_cmd_replay_recorder(
 
         if p.pointer_depth == 0:
             cap = f"cap_{idx}"
-            setup_lines.append(f"        {t} {cap} = {p.name};")
+            setup_lines.append(f"            {t} {cap} = {p.name};")
             captures.append(cap)
             if t in DEVICE_HANDLE_MAP_EXPR:
                 mexpr = DEVICE_HANDLE_MAP_EXPR[t].replace("dev.", "d.")
-                replay_args.append(f"translate_handle({mexpr}, {cap})")
+                rh = f"rh_{idx}"
+                body_lines.append(f"                {t} {rh} = VK_NULL_HANDLE;")
+                body_lines.append(f"                if (!try_translate_handle({mexpr}, {cap}, {rh})) return false;")
+                replay_args.append(rh)
             else:
                 replay_args.append(cap)
             continue
@@ -1217,11 +1252,11 @@ def emit_cmd_replay_recorder(
         if t == "void":
             if p.len_expr and p.len_expr in param_names:
                 cap = f"cap_{idx}"
-                setup_lines.append(f"        std::vector<uint8_t> {cap};")
-                setup_lines.append(f"        if ({p.name} && {p.len_expr} > 0) {{")
-                setup_lines.append(f"            const auto* _b = static_cast<const uint8_t*>({p.name});")
-                setup_lines.append(f"            {cap}.assign(_b, _b + static_cast<size_t>({p.len_expr}));")
-                setup_lines.append("        }")
+                setup_lines.append(f"            std::vector<uint8_t> {cap};")
+                setup_lines.append(f"            if ({p.name} && {p.len_expr} > 0) {{")
+                setup_lines.append(f"                const auto* _b = static_cast<const uint8_t*>({p.name});")
+                setup_lines.append(f"                {cap}.assign(_b, _b + static_cast<size_t>({p.len_expr}));")
+                setup_lines.append("            }")
                 captures.append(cap)
                 replay_args.append(f"({cap}.empty() ? nullptr : static_cast<const void*>({cap}.data()))")
                 continue
@@ -1231,124 +1266,76 @@ def emit_cmd_replay_recorder(
         if p.len_expr and p.len_expr in param_names:
             cap = f"cap_{idx}"
             has_v = f"has_{idx}"
-            setup_lines.append(f"        bool {has_v} = ({p.name} != nullptr);")
+            setup_lines.append(f"            bool {has_v} = ({p.name} != nullptr);")
             captures.append(has_v)
             if t == "VkCommandBuffer":
-                setup_lines.append(f"        std::vector<WrappedCommandBuffer*> {cap};")
-                setup_lines.append(f"        if ({p.name} && {p.len_expr} > 0) {{")
-                setup_lines.append(f"            {cap}.resize({p.len_expr});")
-                setup_lines.append(f"            for (uint32_t i = 0; i < {p.len_expr}; ++i) {cap}[i] = unwrap_cmd({p.name}[i]);")
-                setup_lines.append("        }")
-                captures.append(cap)
-                rv = f"rvec_{idx}"
-                body_lines.append(f"            std::vector<VkCommandBuffer> {rv}({cap}.size());")
-                body_lines.append(f"            for (size_t i = 0; i < {cap}.size(); ++i) {rv}[i] = {cap}[i]->real;")
-                replay_args.append(f"({has_v} ? {rv}.data() : nullptr)")
-                continue
+                return None
             if t in DEVICE_HANDLE_MAP_EXPR:
                 mexpr = DEVICE_HANDLE_MAP_EXPR[t].replace("dev.", "d.")
-                setup_lines.append(f"        std::vector<{t}> {cap};")
-                setup_lines.append(f"        if ({p.name} && {p.len_expr} > 0) {cap}.assign({p.name}, {p.name} + {p.len_expr});")
+                setup_lines.append(f"            std::vector<{t}> {cap};")
+                setup_lines.append(f"            if ({p.name} && {p.len_expr} > 0) {cap}.assign({p.name}, {p.name} + {p.len_expr});")
                 captures.append(cap)
                 rv = f"rvec_{idx}"
-                body_lines.append(f"            std::vector<{t}> {rv}({cap}.size());")
-                body_lines.append(f"            for (size_t i = 0; i < {cap}.size(); ++i) {rv}[i] = translate_handle({mexpr}, {cap}[i]);")
+                body_lines.append(f"                std::vector<{t}> {rv}({cap}.size());")
+                body_lines.append(f"                for (size_t i = 0; i < {cap}.size(); ++i) {{")
+                body_lines.append(f"                    if (!try_translate_handle({mexpr}, {cap}[i], {rv}[i])) return false;")
+                body_lines.append("                }")
                 replay_args.append(f"({has_v} ? {rv}.data() : nullptr)")
                 continue
             if t == "VkWriteDescriptorSet":
-                setup_lines.append(f"        std::vector<SavedWriteDescriptorSet> {cap};")
-                setup_lines.append(f"        if ({p.name} && {p.len_expr} > 0) {{")
-                setup_lines.append(f"            {cap}.reserve({p.len_expr});")
-                setup_lines.append(f"            for (uint32_t i = 0; i < {p.len_expr}; ++i) {cap}.emplace_back({p.name}[i]);")
-                setup_lines.append("        }")
-                captures.append(cap)
-                rh = f"rhold_{idx}"
-                ra = f"rarr_{idx}"
-                body_lines.append(f"            std::vector<std::unique_ptr<TranslatedWriteDescriptorSet>> {rh};")
-                body_lines.append(f"            std::vector<VkWriteDescriptorSet> {ra};")
-                body_lines.append(f"            {rh}.reserve({cap}.size()); {ra}.reserve({cap}.size());")
-                body_lines.append(f"            for (const auto& sw : {cap}) {{ {rh}.push_back(sw.to_translated(d)); {ra}.push_back({rh}.back()->info); }}")
-                replay_args.append(f"({has_v} ? {ra}.data() : nullptr)")
-                continue
+                return None
             sdef = struct_defs.get(canon_t)
             if sdef is not None and sdef.has_ptr_member:
                 return None
-            setup_lines.append(f"        std::vector<{t}> {cap};")
-            setup_lines.append(f"        if ({p.name} && {p.len_expr} > 0) {{")
-            setup_lines.append(f"            {cap}.assign({p.name}, {p.name} + {p.len_expr});")
-            if sdef is not None and sdef.has_pnext:
-                setup_lines.append(f"            for (auto& _el : {cap}) _el.pNext = nullptr;")
-            setup_lines.append("        }")
-            captures.append(cap)
             if canon_t in auto_dev_structs:
-                cls_name = f"AutoTranslated_Dev_{canon_t}"
-                rh = f"rhold_{idx}"
-                ra = f"rarr_{idx}"
-                body_lines.append(f"            std::vector<{cls_name}> {rh};")
-                body_lines.append(f"            std::vector<{t}> {ra};")
-                body_lines.append(f"            {rh}.reserve({cap}.size()); {ra}.reserve({cap}.size());")
-                body_lines.append(f"            for (const auto& _el : {cap}) {{ {rh}.emplace_back(d, _el); {ra}.push_back({rh}.back().info); }}")
-                replay_args.append(f"({has_v} ? {ra}.data() : nullptr)")
-            else:
-                replay_args.append(f"({has_v} ? {cap}.data() : nullptr)")
+                return None
+            setup_lines.append(f"            std::vector<{t}> {cap};")
+            setup_lines.append(f"            if ({p.name} && {p.len_expr} > 0) {{")
+            setup_lines.append(f"                {cap}.assign({p.name}, {p.name} + {p.len_expr});")
+            if sdef is not None and sdef.has_pnext:
+                setup_lines.append(f"                for (auto& _el : {cap}) _el.pNext = nullptr;")
+            setup_lines.append("            }")
+            captures.append(cap)
+            replay_args.append(f"({has_v} ? {cap}.data() : nullptr)")
             continue
 
         # Single const struct/union pointer (not an array)
         if not p.len_expr:
-            cap = f"cap_{idx}"
-            if t in CMD_SAVED_STRUCTS:
-                saver_cls, returns_wrapper = CMD_SAVED_STRUCTS[t]
-                setup_lines.append(f"        std::optional<{saver_cls}> {cap};")
-                setup_lines.append(f"        if ({p.name}) {cap}.emplace(*{p.name});")
-                captures.append(cap)
-                if returns_wrapper:
-                    rv = f"rtr_{idx}"
-                    body_lines.append(f"            auto {rv} = {cap} ? {cap}->to_translated(d) : nullptr;")
-                    replay_args.append(f"({rv} ? &{rv}->info : nullptr)")
-                else:
-                    rv = f"rtr_{idx}"
-                    body_lines.append(f"            {t} {rv}{{}};")
-                    body_lines.append(f"            if ({cap}) {rv} = {cap}->to_translated(d);")
-                    replay_args.append(f"({cap} ? &{rv} : nullptr)")
-                continue
-
+            if t in CMD_SAVED_STRUCTS or t in SIMPLE_DEV_STRUCTS or canon_t in auto_dev_structs:
+                return None
             sdef = struct_defs.get(canon_t)
             if sdef is not None and sdef.has_ptr_member:
                 return None
-            setup_lines.append(f"        std::optional<{t}> {cap};")
-            setup_lines.append(f"        if ({p.name}) {{")
-            setup_lines.append(f"            {cap} = *{p.name};")
+            cap = f"cap_{idx}"
+            setup_lines.append(f"            std::optional<{t}> {cap};")
+            setup_lines.append(f"            if ({p.name}) {{")
+            setup_lines.append(f"                {cap} = *{p.name};")
             if sdef is not None and sdef.has_pnext:
-                setup_lines.append(f"            {cap}->pNext = nullptr;")
-            setup_lines.append("        }")
+                setup_lines.append(f"                {cap}->pNext = nullptr;")
+            setup_lines.append("            }")
             captures.append(cap)
-            if t in SIMPLE_DEV_STRUCTS:
-                rv = f"rst_{idx}"
-                body_lines.append(f"            {t} {rv}{{}};")
-                body_lines.append(f"            if ({cap}) {rv} = translate_struct(d, *{cap});")
-                replay_args.append(f"({cap} ? &{rv} : nullptr)")
-            elif canon_t in auto_dev_structs:
-                cls_name = f"AutoTranslated_Dev_{canon_t}"
-                rv = f"rauto_{idx}"
-                body_lines.append(f"            std::optional<{cls_name}> {rv};")
-                body_lines.append(f"            if ({cap}) {rv}.emplace(d, *{cap});")
-                replay_args.append(f"({rv} ? &{rv}->info : nullptr)")
-            else:
-                replay_args.append(f"({cap} ? &*{cap} : nullptr)")
+            replay_args.append(f"({cap} ? &*{cap} : nullptr)")
             continue
 
         return None
 
     cap_list = ", ".join(captures)
     rarg_str = ", ".join(replay_args)
-    out: List[str] = ["    if (wcb->replayable) {"]
+    out: List[str] = [
+        "    if (wcb->replayable) {",
+        "        if (wcb->replay_ops.size() >= WrappedCommandBuffer::kMaxReplayOps) {",
+        "            wcb->invalidate_replay();",
+        "        } else {",
+    ]
     out.extend(setup_lines)
-    out.append(f"        wcb->replay_ops.push_back([{cap_list}](DeviceData& d, VkCommandBuffer rcb) {{")
-    out.append(f'            auto rfn = resolve_device_fn<PFN_{cmd.name}>(d, "{cmd.name}");')
-    out.append("            if (!rfn) return;")
+    out.append(f"            wcb->replay_ops.push_back([{cap_list}](DeviceData& d, VkCommandBuffer rcb) -> bool {{")
+    out.append(f'                auto rfn = resolve_device_fn<PFN_{cmd.name}>(d, "{cmd.name}");')
+    out.append("                if (!rfn) return false;")
     out.extend(body_lines)
-    out.append(f"            rfn({rarg_str});")
-    out.append("        });")
+    out.append(f"                rfn({rarg_str});")
+    out.append("                return true;")
+    out.append("            });")
+    out.append("        }")
     out.append("    }")
     return out
 
@@ -1593,9 +1580,12 @@ def emit_command(
     arg_str = ", ".join(call_args)
     if cmd.ret_type == "void":
         lines.append(f"    fn({arg_str});")
-        rec_lines = emit_cmd_replay_recorder(cmd, struct_defs, auto_dev_structs)
-        if rec_lines:
-            lines.extend(rec_lines)
+        if cmd.name.startswith("vkCmd") and cmd.params[0].type_name == "VkCommandBuffer":
+            rec_lines = emit_cmd_replay_recorder(cmd, struct_defs, auto_dev_structs)
+            if rec_lines is None:
+                lines.append("    if (wcb->replayable) { wcb->invalidate_replay(); }")
+            elif rec_lines:
+                lines.extend(rec_lines)
     else:
         lines.append(f"    return fn({arg_str});")
     lines.append("}")

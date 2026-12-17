@@ -571,6 +571,11 @@ def _cmd_restore(args: argparse.Namespace) -> int:
             extra_flags.append("--ext-unix-sk")
 
         offset_sec = int(args.offset_sec)
+        boottime_offset_sec = (
+            int(args.boottime_offset_sec)
+            if args.boottime_offset_sec is not None
+            else offset_sec
+        )
         ns_pid = int(args.ns_pid) if args.ns_pid else 2
 
         # Inside the fresh PID namespace:
@@ -592,11 +597,11 @@ def _cmd_restore(args: argparse.Namespace) -> int:
             'done'
         )
 
-        if offset_sec != 0:
+        if offset_sec != 0 or boottime_offset_sec != 0:
             outer_script = (
                 "umount -l /sys/kernel/tracing 2>/dev/null || true; "
-                'offset="$1"; shift; '
-                'exec unshare --time --monotonic "$offset" --boottime "$offset" -- '
+                'mono_offset="$1"; boot_offset="$2"; shift 2; '
+                'exec unshare --time --monotonic "$mono_offset" --boottime "$boot_offset" -- '
                 'unshare --pid --fork --mount-proc -- bash -c "$1" _ "${@:2}"'
             )
             cmd = [
@@ -610,6 +615,7 @@ def _cmd_restore(args: argparse.Namespace) -> int:
                 outer_script,
                 "_",
                 str(offset_sec),
+                str(boottime_offset_sec),
                 inner_restore_script,
                 str(images_dir),
                 str(empty_plugins_dir),
@@ -836,6 +842,7 @@ def main() -> int:
     p_restore.add_argument("--images-dir", required=True)
     p_restore.add_argument("--empty-plugins-dir", required=True)
     p_restore.add_argument("--offset-sec", type=int, default=-1)
+    p_restore.add_argument("--boottime-offset-sec", type=int, default=None)
     p_restore.add_argument("--ns-pid", type=int, default=2)
     p_restore.add_argument("--fd-handoff", default=None)
     p_restore.add_argument("--ext-unix-sk", action="store_true")

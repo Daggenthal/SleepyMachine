@@ -45,16 +45,36 @@ class TimeNamespaceOffset:
         return cmd
 
 
+def read_boottime_seconds() -> float:
+    """Return CLOCK_BOOTTIME seconds (which advances across system S3/s2idle sleep)."""
+    try:
+        return time.clock_gettime(time.CLOCK_BOOTTIME)
+    except (AttributeError, OSError):
+        return time.monotonic()
+
+
 def compute_restore_clock_offset(
     suspended_at_monotonic: float,
     resumed_at_monotonic: Optional[float] = None,
+    suspended_at_boottime: Optional[float] = None,
+    resumed_at_boottime: Optional[float] = None,
 ) -> TimeNamespaceOffset:
-    """Return negative clock shift matching the exact wall-time spent suspended."""
-    now = time.monotonic() if resumed_at_monotonic is None else resumed_at_monotonic
-    elapsed = max(0, int(round(now - suspended_at_monotonic)))
+    """Return negative clock shifts for CLOCK_MONOTONIC and CLOCK_BOOTTIME.
+
+    Note: across host system sleep (S3/s2idle), CLOCK_MONOTONIC pauses while CLOCK_BOOTTIME
+    continues advancing. Computing both independently keeps timers seamless even after
+    long Steam Machine sleep sessions.
+    """
+    now_mono = time.monotonic() if resumed_at_monotonic is None else resumed_at_monotonic
+    elapsed_mono = max(0, int(round(now_mono - suspended_at_monotonic)))
+    if suspended_at_boottime is not None and suspended_at_boottime > 0.0:
+        now_boot = read_boottime_seconds() if resumed_at_boottime is None else resumed_at_boottime
+        elapsed_boot = max(elapsed_mono, int(round(now_boot - suspended_at_boottime)))
+    else:
+        elapsed_boot = elapsed_mono
     return TimeNamespaceOffset(
-        monotonic_offset_sec=-elapsed,
-        boottime_offset_sec=-elapsed,
+        monotonic_offset_sec=-elapsed_mono,
+        boottime_offset_sec=-elapsed_boot,
     )
 
 

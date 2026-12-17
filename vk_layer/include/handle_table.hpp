@@ -188,6 +188,8 @@ struct WrappedCommandBuffer {
     VkCommandBufferLevel level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
     std::shared_ptr<DeviceData> device_data;
 
+    static constexpr size_t kMaxReplayOps = 256;
+
     bool is_recording = false;
     bool is_executable = false;
     bool has_recorded_stream = false;
@@ -196,7 +198,13 @@ struct WrappedCommandBuffer {
     bool discard_until_reset = false;
     VkCommandBufferUsageFlags begin_flags = 0;
     std::vector<RecordedCmd> recorded_cmds;
-    std::vector<std::function<void(DeviceData&, VkCommandBuffer)>> replay_ops;
+    std::vector<std::function<bool(DeviceData&, VkCommandBuffer)>> replay_ops;
+
+    void invalidate_replay() {
+        replayable = false;
+        has_recorded_stream = false;
+        replay_ops.clear();
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -515,6 +523,23 @@ inline HandleT translate_handle(const MapT& map, HandleT app_handle) {
         return app_handle;
     }
     return it->second.real_handle;
+}
+
+// Strict translation helper for THAW replay: fails cleanly if the app handle was destroyed or
+// not yet recreated instead of leaking a fake virtual handle (0x535152...) or dangling pointer.
+template <typename MapT, typename HandleT>
+inline bool try_translate_handle(const MapT& map, HandleT app_handle, HandleT& out_real) {
+    if (app_handle == VK_NULL_HANDLE) {
+        out_real = VK_NULL_HANDLE;
+        return true;
+    }
+    auto it = map.find(app_handle);
+    if (it == map.end() || it->second.real_handle == VK_NULL_HANDLE) {
+        out_real = VK_NULL_HANDLE;
+        return false;
+    }
+    out_real = it->second.real_handle;
+    return true;
 }
 
 } // namespace sqr
