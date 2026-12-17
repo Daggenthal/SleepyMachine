@@ -86,11 +86,27 @@ HAND_WRITTEN_HOOKS: Set[str] = {
     "vkCreateShaderModule",
     "vkDestroyShaderModule",
     "vkCreateRenderPass",
+    "vkCreateRenderPass2",
+    "vkCreateRenderPass2KHR",
     "vkDestroyRenderPass",
     "vkCreateFramebuffer",
     "vkDestroyFramebuffer",
     "vkCreateDescriptorSetLayout",
     "vkDestroyDescriptorSetLayout",
+    "vkCreateDescriptorUpdateTemplate",
+    "vkCreateDescriptorUpdateTemplateKHR",
+    "vkDestroyDescriptorUpdateTemplate",
+    "vkDestroyDescriptorUpdateTemplateKHR",
+    "vkUpdateDescriptorSetWithTemplate",
+    "vkUpdateDescriptorSetWithTemplateKHR",
+    "vkCreatePrivateDataSlot",
+    "vkCreatePrivateDataSlotEXT",
+    "vkDestroyPrivateDataSlot",
+    "vkDestroyPrivateDataSlotEXT",
+    "vkSetPrivateData",
+    "vkSetPrivateDataEXT",
+    "vkGetPrivateData",
+    "vkGetPrivateDataEXT",
     "vkCreatePipelineLayout",
     "vkDestroyPipelineLayout",
     "vkCreatePipelineCache",
@@ -168,6 +184,8 @@ DEVICE_HANDLE_MAP_EXPR: Dict[str, str] = {
     "VkPipeline": "dev.pipelines",
     "VkDescriptorPool": "dev.descriptor_pools",
     "VkDescriptorSet": "dev.descriptor_sets",
+    "VkDescriptorUpdateTemplate": "dev.descriptor_update_templates",
+    "VkPrivateDataSlot": "dev.private_data_slots",
     "VkCommandPool": "dev.command_pools",
     "VkFence": "dev.fences",
     "VkSemaphore": "dev.semaphores",
@@ -386,7 +404,7 @@ def load_vk_xml(
         if "vulkan" not in apis:
             continue
         num = feat.attrib.get("number", "")
-        if num not in ("1.0", "1.1", "1.2", "1.3"):
+        if num not in ("1.0", "1.1", "1.2", "1.3", "1.4"):
             continue
         for req in feat.findall("require"):
             for cmd in req.findall("command"):

@@ -2,6 +2,7 @@
 vk_layer/build/
 decky_plugin/node_modules/
 decky_plugin/dist/
+dist/
 *.so
 *.o
 *.a

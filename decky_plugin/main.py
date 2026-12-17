@@ -22,8 +22,17 @@ for _cand in _CANDIDATE_DAEMON_SRCS:
         sys.path.insert(0, str(_cand))
 
 from quick_resume_daemon.anticheat_guard import AntiCheatGuard
+from quick_resume_daemon.health_guard import (
+    check_resume_memory_headroom,
+    check_same_app_conflict,
+    check_thermal_and_fan_health,
+    cleanup_orphaned_snapshots,
+    find_orphaned_snapshots,
+    get_persistent_log_dir,
+)
 from quick_resume_daemon.ipc_client import LayerIpcClient
 from quick_resume_daemon.orchestrator import QuickResumeOrchestrator
+from quick_resume_daemon.session_server import RemoteCriuSessionClient, discover_remote_sessions
 from quick_resume_daemon.snapshot_store import SnapshotStore
 from quick_resume_daemon.storage_manager import benchmark_directory, inspect_storage
 from quick_resume_daemon.vram_monitor import query_system_memory
@@ -93,10 +102,11 @@ class Plugin:
     """Decky Loader backend entrypoint."""
 
     def __init__(self) -> None:
+        user_home = Path(os.environ.get("DECKY_USER_HOME") or str(Path.home()))
         default_root = Path(
             os.environ.get(
                 "STEAM_QUICK_RESUME_STORE",
-                str(Path.home() / ".local" / "share" / "steam-quick-resume" / "snapshots"),
+                str(user_home / ".local" / "share" / "steam-quick-resume" / "snapshots"),
             )
         )
         self._store = SnapshotStore(default_root)
@@ -111,7 +121,16 @@ class Plugin:
 
     def _discover_running_games_sync(self) -> List[Dict[str, Any]]:
         discovered: List[Dict[str, Any]] = []
+        # Never poll raw layer sockets belonging to a session that is currently SUSPENDING
+        # (connecting mid-`criu dump` creates an external runaway Unix socket).
+        suspending_socks: set[str] = set()
+        for rst in discover_remote_sessions():
+            if rst.get("state") == "SUSPENDING" and rst.get("ipc_socket"):
+                suspending_socks.add(str(rst["ipc_socket"]))
+
         for sock in _iter_layer_sockets():
+            if str(sock) in suspending_socks:
+                continue
             try:
                 client = LayerIpcClient(sock, timeout_seconds=1.0)
                 resp = client.get_status()
@@ -198,13 +217,24 @@ class Plugin:
         out["total_vram_capacity_bytes"] = snap.total_vram_capacity_bytes
         return out
 
+    def _build_health_dict(self) -> Dict[str, Any]:
+        tf = check_thermal_and_fan_health()
+        orph = find_orphaned_snapshots(self._store.root_dir)
+        out = asdict(tf)
+        out["orphaned_slots"] = orph.orphaned_slot_ids
+        out["orphaned_reclaimable_bytes"] = orph.total_reclaimable_bytes
+        out["persistent_log_dir"] = str(get_persistent_log_dir())
+        return out
+
     async def get_dashboard(self) -> Dict[str, Any]:
         """Single-shot state load for the Decky QAM panel."""
         return {
             "memory": self._build_memory_dict(),
             "storage": self._build_storage_dict(),
+            "health": self._build_health_dict(),
             "config": asdict(self._store.config),
             "slots": self._build_slots_dict(),
+            "remote_sessions": discover_remote_sessions(),
             "running_games": self._discover_running_games_sync(),
         }
 
@@ -259,10 +289,54 @@ class Plugin:
                 "findmnt": shutil.which("findmnt"),
             },
             "snapshot_dir": str(self._store.root_dir),
+            "health": self._build_health_dict(),
             "memory": self._build_memory_dict(),
             "storage": self._build_storage_dict(),
+            "remote_sessions": discover_remote_sessions(),
             "running_games": self._discover_running_games_sync(),
         }
+
+    async def get_health(self) -> Dict[str, Any]:
+        return self._build_health_dict()
+
+    async def cleanup_orphaned_snapshots(self) -> Dict[str, Any]:
+        rep = cleanup_orphaned_snapshots(self._store.root_dir)
+        return asdict(rep)
+
+    async def check_resume_preflight(
+        self, app_id: str, required_raw_bytes: int = 0, exclude_sock_path: str = ""
+    ) -> Dict[str, Any]:
+        conflict = check_same_app_conflict(
+            app_id=app_id,
+            exclude_sock_path=Path(exclude_sock_path) if exclude_sock_path else None,
+        )
+        mem = check_resume_memory_headroom(required_raw_bytes)
+        health = check_thermal_and_fan_health()
+        allowed = (not conflict.has_running_conflict) and mem.allowed and health.fan_control_healthy
+        reasons: List[str] = []
+        if conflict.has_running_conflict:
+            reasons.append(conflict.reason)
+        if not mem.allowed:
+            reasons.append(mem.reason)
+        if health.fan_control_present and not health.fan_control_healthy:
+            reasons.append(health.fan_control_detail)
+        return {
+            "allowed": allowed,
+            "reasons": reasons,
+            "conflict": asdict(conflict),
+            "memory": asdict(mem),
+            "health": asdict(health),
+        }
+
+    async def suspend_remote_session(self, sock_path: str, codec: str = "") -> Dict[str, Any]:
+        chosen_codec = codec or self._store.config.compression or "zstd-1"
+        return RemoteCriuSessionClient(Path(sock_path)).suspend(codec=chosen_codec)
+
+    async def resume_remote_session(self, sock_path: str) -> Dict[str, Any]:
+        return RemoteCriuSessionClient(Path(sock_path)).resume()
+
+    async def discard_remote_session(self, sock_path: str) -> Dict[str, Any]:
+        return RemoteCriuSessionClient(Path(sock_path)).discard()
 
     async def check_game_safety(self, app_id: str, game_dir: str = "") -> Dict[str, Any]:
         verdict = self._guard.evaluate(

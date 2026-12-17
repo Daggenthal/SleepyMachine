@@ -1,13 +1,32 @@
 # SleepyMachine — Session Progress & Pickup Guide
 
-**Last Updated:** 2026-12-16 18:24 CST  
+**Last Updated:** 2026-12-16 19:02 CST  
 **Repository:** `https://github.com/Daggenthal/SleepyMachine`  
 **Workspace:** `/home/deck/Documents/VMTest`  
 **Target Hardware:** Valve Steam Machine (RADV NAVI33, 8 GiB VRAM + 16 GiB RAM, Micron 2500 512 GB NVMe, Linux 7.2.15-valve1, 4K `3840×2160` 240 Hz Wayland/KWin + Xwayland `:0`). Secondary target: Steam Deck (16 GiB unified APU + optional non-Express MicroSD).
 
 ---
 
-## Latest Breakthroughs — Full Proton/DXVK Close-and-Reopen CRIU Verified!
+## Latest Milestone — Console-Grade Safety Guards + DX12 / VKD3D-Proton / Vulkan 1.4 Hardening
+
+After diagnosing the first real-world **Unreal Engine 5.3 + DirectX 12 (`DragonSword Awakening`, AppID `4570720`, 7.62 GiB RAM + 3.53 GiB VRAM)** live test (which achieved a full **19.83 s** CRIU suspend `7.62 GiB → 3.00 GiB` on Run 2, while uncovering 5 critical real-world safety & DX12 edge cases), we shipped:
+
+1. **System Health, Thermal/Fan, RAM Headroom & Same-AppID Concurrency Guards (`daemon/src/quick_resume_daemon/health_guard.py`, `criu_session.py`, `session_server.py`, `scripts/sleepymachine_wrap.py`):**
+   - **Thermal & Fan-Control Health Guard (`check_thermal_and_fan_health`):** Monitors `/var/log/jupiter-fan-control.log` freshness + live `k10temp`/`amdgpu` sensors, surfaces red alerts if SteamOS's `jupiter-fan-control` crashed after an `amdgpu` reset, and blocks multi-GiB restores until fan control is healthy.
+   - **RAM + Swap Headroom Pre-Flight (`check_resume_memory_headroom`):** Blocks restores that would exhaust RAM or trigger severe swap thrashing when another heavy game is running.
+   - **Same-AppID / Proton `wineserver` Lock Guard + Seamless Steam Play Auto-Resume (`check_same_app_conflict`):** Clicking **Play** in Steam on a game that is already `SUSPENDED ON DISK` now **auto-resumes** the suspended session (or cleanly discards a broken slot before launching fresh), preventing save `.bak` conflicts and `wineserver` POSIX lock deadlocks; `resume_from_disk()` hard-blocks if another copy of that AppID or prefix `wineserver` is active.
+   - **Persistent Reboot-Surviving Logs & Orphaned Snapshot Cleanup:** All session logs flush line-by-line to `~/.local/share/steam-quick-resume/logs/` (keeping the latest 30), and startup checks detect/clean stale snapshots from prior boots (`~26.9 GiB` cleaned!).
+2. **CRIU Dump Race & Rollback Hardening (`scripts/quick_resume_desktop.py`, `daemon/src/quick_resume_daemon/x11_window.py`, `criu_session.py`, `decky_plugin/main.py`):**
+   - Set `state = "SUSPENDING"` *before* `FREEZE` and skip all `layer-*.sock` polling while `_busy` or `SUSPENDING`, eliminating CRIU `Runaway socket` dump failures.
+   - Installed a non-fatal `XSetErrorHandler` in `x11_window.py` so destroyed windows (`BadWindow`) during rollback can never crash the session daemon.
+   - Added a live **System Health + Background Suspended Sessions** status bar and **Discard Slot** button to `quick_resume_desktop.py`, and wired `health`, `remote_sessions`, `check_resume_preflight()`, `cleanup_orphaned_snapshots()`, and remote session controls into `decky_plugin/main.py`.
+3. **DX12 / VKD3D-Proton & Vulkan 1.4 Layer Reconstruction (`vk_layer/src/dispatch_hooks.cpp`, `vram_eviction.cpp`, `layer_entry.cpp`, `handle_table.hpp`, `layer_state.hpp`, `gen_dispatch.py`):**
+   - Full capture & `THAW` replay for **`VK_EXT_map_memory_placed`** (`vkMapMemory2`/`vkUnmapMemory2`), **`vkCreateRenderPass2`**, **`VkDescriptorSetLayoutBindingFlagsCreateInfo`** + **`VkMutableDescriptorTypeCreateInfoEXT`** + **`VkDescriptorPoolInlineUniformBlockCreateInfo`** + **`VkDescriptorSetVariableDescriptorCountAllocateInfo`**, **`pTexelBufferView`**, **`VkWriteDescriptorSetInlineUniformBlock`**, **`vkCreateDescriptorUpdateTemplate` / `vkUpdateDescriptorSetWithTemplate`**, **`vkCreatePrivateDataSlot` / `vkSetPrivateData` / `vkGetPrivateData`**, and **`VkPhysicalDeviceVulkan14Features`** (with ABI-compatible fallbacks for the Vulkan 1.3 build container).
+   - Rebuilt `libVkLayer_STEAM_QUICK_RESUME.so` cleanly (`0` warnings/errors) and expanded the unit test suite to **`32` passing tests** (`tests/test_health_and_guards.py`).
+
+---
+
+## Previously Verified Breakthrough — Full Proton/DXVK Close-and-Reopen CRIU!
 
 **`TurretGirls` (AppID `3029750`, Windows Unity + DirectX 11 + DXVK + Proton 11.0 at native 4K `3840×2160`) passed 2 consecutive end-to-end close-and-reopen CRIU cycles with full native FPS parity and zero GPU errors:**
 
@@ -50,10 +69,23 @@
 
 ---
 
+## Latest Milestone (2026-12-16)
+
+- **UE5.3 + DX12 / VKD3D-Proton (`DragonSword Awakening`, AppID `4570720`):**
+  - **In-game Full CRIU Suspend verified:** `3.63 GiB` VRAM evicted, `7.85 GiB → 2.90 GiB` (`2.59× zstd-1`) at **1,089 MB/s** in **18.58 s** (`0` open DRM fds/VMAs).
+  - **`THAW` Steps 1–15 verified live:** Recreated 3 `VkInstance`s, `vkCreateDevice` (65 exts, 41 `pNext` structs), **26/26 zero-copy DRM VMA aliases**, 553 images, 36 buffers, and **all 16,043 UE5.3 pipelines (8,711 graphics + 7,332 compute, 16,005 via `VK_EXT_shader_module_identifier`) in 494.4 ms**.
+  - **Fixed Step 17 `THAW` `SIGSEGV`:** Skips recording/replaying `ONE_TIME_SUBMIT` and dynamic-rendering (`vkCmdBeginRendering`) frame command buffers, clears `replay_ops` on `vkQueueSubmit`/`vkQueueSubmit2`, and validates live handles before any replay. Rebuilt `vk_layer/build/libVkLayer_STEAM_QUICK_RESUME.so` cleanly.
+- **Safety, Reliability & UX Guardrails (`health_guard.py`, `criu_session.py`, `x11_window.py`, `sleepymachine_wrap.py`, `quick_resume_desktop.py`):**
+  - Thermal & `jupiter-fan-control` watchdog, RAM/swap headroom pre-flight, same-AppID/`wineserver` conflict guard, orphaned snapshot detection/cleanup, persistent logs (`~/.local/share/steam-quick-resume/logs/`), and Steam Play auto-resume with safe fallback.
+  - Fixed PID-namespace X11 window detection (`NSpid:` + live Vulkan layer ns-PIDs + desktop process exclusion) so `hide_windows()` never hides the Desktop Tester or other desktop windows.
+  - Added live Suspend/Resume progress bar + ETA countdown + MB/s throughput, suspended timestamps, Internal NVMe tip, main-thread `SimpleQueue` UI updates, and auto-reconcile when Steam Play resumes/discards a remote slot.
+- **Decky Loader Gaming Mode Plugin (`decky_plugin/`, `scripts/install_decky_plugin.sh`):**
+  - Built full QAM UI + Steam UI patches (`Play` → `Resume` button relabeling, suspended header pill with timestamp/size, Library tile `🌙 Suspended` badges, `DECKY_USER_HOME` root-mode fix).
+  - Zero-sudo Decky ZIP packager (`./scripts/install_decky_plugin.sh --zip` → `dist/SleepyMachine-decky.zip`) ready for **Decky → Settings → Developer → Install Plugin from ZIP**.
+  - All `32` Python unit tests pass (`python3 -m unittest discover -s tests -v`) and `decky_plugin` builds with 0 TypeScript errors.
+
 ## Next Steps
 
-1. **User live manual test in Desktop Mode** via `scripts/quick_resume_desktop.py` (verify gameplay input, audio, suspend/resume feel, and multi-cycle switching).
-2. **Decky Loader QAM Plugin UI Flow (`decky_plugin/`):** Wire and test the Decky QAM plugin in Gaming Mode (Gamescope), including active session discovery, Suspend/Resume/Discard cards, storage quota indicator, and anti-cheat guardrail status.
-3. **Broaden Game Coverage & Docs:**
-   - Test a second Proton game (e.g. `Torchlight II` / DX12 VKD3D-Proton title) and re-verify `Stardew Valley` native regression.
-   - Update `docs/HOW_IT_WORKS.md` with the Proton CRIU + zero-copy DRM VMA aliasing architecture and push to GitHub when ready.
+1. **Test full Suspend → Resume on `DragonSword Awakening`** with the rebuilt `libVkLayer_STEAM_QUICK_RESUME.so` (verifying Step 16–18 completion and live post-resume rendering, both via Desktop Tester and Steam Play Auto-Resume).
+2. **Install `dist/SleepyMachine-decky.zip` in Gaming Mode** via **Decky → Settings → Developer → Install Plugin from ZIP** (no `sudo`) and test `Play` → `Resume`, suspended badges, and live progress in Gamescope.
+3. **Verify `TurretGirls` (DX11/DXVK) & `Stardew Valley` (Native/Zink) regression** plus MicroSD vs Internal NVMe benchmarks.

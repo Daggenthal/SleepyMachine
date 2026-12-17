@@ -2,6 +2,7 @@
 #include "layer_log.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -872,6 +873,38 @@ void VramEvictionController::teardown_device_for_criu(DeviceData& dev) {
         for (const auto& [_, rec] : dev.pipeline_layouts)
             dev.dispatch.DestroyPipelineLayout(dev.real_device, rec.real_handle, nullptr);
     }
+    if (dev.dispatch.GetPipelineCacheData && !dev.pipeline_caches.empty()) {
+        size_t snapped_caches = 0;
+        size_t total_cache_bytes = 0;
+        constexpr size_t kMaxCacheBytes = 512ULL * 1024ULL * 1024ULL;
+        for (auto& [_, rec] : dev.pipeline_caches) {
+            rec.cache_data.clear();
+            if (rec.real_handle == VK_NULL_HANDLE) continue;
+            size_t sz = 0;
+            if (dev.dispatch.GetPipelineCacheData(dev.real_device, rec.real_handle, &sz, nullptr) == VK_SUCCESS &&
+                sz > 0 && sz <= kMaxCacheBytes) {
+                try {
+                    rec.cache_data.resize(sz);
+                    size_t out_sz = sz;
+                    VkResult pc_res =
+                        dev.dispatch.GetPipelineCacheData(dev.real_device, rec.real_handle, &out_sz, rec.cache_data.data());
+                    if (pc_res == VK_SUCCESS || pc_res == VK_INCOMPLETE) {
+                        rec.cache_data.resize(out_sz);
+                        ++snapped_caches;
+                        total_cache_bytes += out_sz;
+                    } else {
+                        rec.cache_data.clear();
+                    }
+                } catch (const std::bad_alloc&) {
+                    rec.cache_data.clear();
+                }
+            }
+        }
+        if (snapped_caches > 0) {
+            SQR_LOG_INFO("FREEZE: snapshotted %zu/%zu VkPipelineCache(s) (%zu bytes)",
+                         snapped_caches, dev.pipeline_caches.size(), total_cache_bytes);
+        }
+    }
     if (dev.dispatch.DestroyPipelineCache) {
         for (const auto& [_, rec] : dev.pipeline_caches)
             dev.dispatch.DestroyPipelineCache(dev.real_device, rec.real_handle, nullptr);
@@ -883,6 +916,17 @@ void VramEvictionController::teardown_device_for_criu(DeviceData& dev) {
     if (dev.dispatch.DestroyShaderModule) {
         for (const auto& [_, rec] : dev.shader_modules)
             dev.dispatch.DestroyShaderModule(dev.real_device, rec.real_handle, nullptr);
+    }
+    if (dev.dispatch.DestroyDescriptorUpdateTemplate) {
+        for (const auto& [_, rec] : dev.descriptor_update_templates)
+            dev.dispatch.DestroyDescriptorUpdateTemplate(dev.real_device, rec.real_handle, nullptr);
+    }
+    if (dev.dispatch.DestroyPrivateDataSlot) {
+        for (const auto& [_, rec] : dev.private_data_slots) {
+            if (rec.real_handle != VK_NULL_HANDLE) {
+                dev.dispatch.DestroyPrivateDataSlot(dev.real_device, rec.real_handle, nullptr);
+            }
+        }
     }
     if (dev.dispatch.DestroyDescriptorPool) {
         for (const auto& [_, rec] : dev.descriptor_pools)
@@ -1367,7 +1411,8 @@ void VramEvictionController::transition_restored_images(DeviceData& dev, Staging
 }
 
 void VramEvictionController::replay_recorded_command_buffer(DeviceData& dev, WrappedCommandBuffer& wcb) {
-    if ((!wcb.has_recorded_stream && !wcb.is_recording) || wcb.real == VK_NULL_HANDLE) {
+    if (!wcb.replayable || wcb.replay_ops.empty() ||
+        (!wcb.has_recorded_stream && !wcb.is_recording) || wcb.real == VK_NULL_HANDLE) {
         return;
     }
 
@@ -1656,6 +1701,31 @@ sqr_ipc_status_t VramEvictionController::restore_device(
                             rec.shadow_is_mmap = false;
                             rec.shadow_mmap_len = 0;
                             ++direct_aliased_count;
+                        } else if (rec.placed_address && dev.dispatch.MapMemory2 &&
+                                   (rec.map_flags & VK_MEMORY_MAP_PLACED_BIT_EXT)) {
+                            // Fallback for VK_EXT_map_memory_placed: unmap temporary ptr, then re-map placed at exact app VA
+                            std::vector<uint8_t> placed_copy(static_cast<size_t>(rec.size));
+                            std::memcpy(placed_copy.data(), app_va, static_cast<size_t>(rec.size));
+                            dev.dispatch.UnmapMemory(new_dev, rec.real_handle);
+                            VkMemoryMapPlacedInfoEXT placed_info{};
+                            placed_info.sType = VK_STRUCTURE_TYPE_MEMORY_MAP_PLACED_INFO_EXT;
+                            placed_info.pPlacedAddress = rec.placed_address;
+                            VkMemoryMapInfoKHR map_info{};
+                            map_info.sType = VK_STRUCTURE_TYPE_MEMORY_MAP_INFO_KHR;
+                            map_info.pNext = &placed_info;
+                            map_info.flags = rec.map_flags;
+                            map_info.memory = rec.real_handle;
+                            map_info.offset = rec.mapped_offset;
+                            map_info.size = rec.mapped_size ? rec.mapped_size : VK_WHOLE_SIZE;
+                            void* placed_ptr = nullptr;
+                            if (dev.dispatch.MapMemory2(new_dev, &map_info, &placed_ptr) == VK_SUCCESS && placed_ptr) {
+                                std::memcpy(placed_ptr, placed_copy.data(), static_cast<size_t>(rec.size));
+                                rec.real_mapped_ptr = placed_ptr;
+                                rec.shadow_ptr = nullptr;
+                                rec.shadow_is_mmap = false;
+                                rec.shadow_mmap_len = 0;
+                                ++direct_aliased_count;
+                            }
                         }
                     }
                 } else {
@@ -1782,14 +1852,55 @@ sqr_ipc_status_t VramEvictionController::restore_device(
         VkShaderModuleCreateInfo smci{};
         smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
         smci.flags = smrec.flags;
-        smci.codeSize = smrec.code.size() * sizeof(uint32_t);
-        smci.pCode = smrec.code.data();
+        smci.codeSize = smrec.code ? (smrec.code->size() * sizeof(uint32_t)) : 0;
+        smci.pCode = smrec.code ? smrec.code->data() : nullptr;
         res = dev.dispatch.CreateShaderModule(new_dev, &smci, nullptr, &smrec.real_handle);
         if (res != VK_SUCCESS) return SQR_STATUS_ERR_VULKAN;
     }
 
-    // 10. Recreate VkRenderPasses
+    // 10. Recreate VkRenderPasses (both v1 and Vulkan 1.2 RenderPass2)
     for (auto& [_, rprec] : dev.render_passes) {
+        if (rprec.is_v2 && dev.dispatch.CreateRenderPass2) {
+            std::vector<VkSubpassDescription2> subpasses2(rprec.subpasses2.size());
+            for (size_t i = 0; i < rprec.subpasses2.size(); ++i) {
+                const auto& sp = rprec.subpasses2[i];
+                subpasses2[i].sType = VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2;
+                subpasses2[i].flags = sp.flags;
+                subpasses2[i].pipelineBindPoint = sp.bind_point;
+                subpasses2[i].viewMask = sp.view_mask;
+                subpasses2[i].inputAttachmentCount = static_cast<uint32_t>(sp.input_attachments.size());
+                subpasses2[i].pInputAttachments =
+                    sp.input_attachments.empty() ? nullptr : sp.input_attachments.data();
+                subpasses2[i].colorAttachmentCount = static_cast<uint32_t>(sp.color_attachments.size());
+                subpasses2[i].pColorAttachments =
+                    sp.color_attachments.empty() ? nullptr : sp.color_attachments.data();
+                subpasses2[i].pResolveAttachments =
+                    sp.resolve_attachments.empty() ? nullptr : sp.resolve_attachments.data();
+                subpasses2[i].pDepthStencilAttachment =
+                    sp.has_depth_stencil ? &sp.depth_stencil_attachment : nullptr;
+                subpasses2[i].preserveAttachmentCount = static_cast<uint32_t>(sp.preserve_attachments.size());
+                subpasses2[i].pPreserveAttachments =
+                    sp.preserve_attachments.empty() ? nullptr : sp.preserve_attachments.data();
+            }
+            VkRenderPassCreateInfo2 rpci2{};
+            rpci2.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2;
+            rpci2.flags = rprec.flags;
+            rpci2.attachmentCount = static_cast<uint32_t>(rprec.attachments2.size());
+            rpci2.pAttachments = rprec.attachments2.empty() ? nullptr : rprec.attachments2.data();
+            rpci2.subpassCount = static_cast<uint32_t>(subpasses2.size());
+            rpci2.pSubpasses = subpasses2.empty() ? nullptr : subpasses2.data();
+            rpci2.dependencyCount = static_cast<uint32_t>(rprec.dependencies2.size());
+            rpci2.pDependencies = rprec.dependencies2.empty() ? nullptr : rprec.dependencies2.data();
+            rpci2.correlatedViewMaskCount = static_cast<uint32_t>(rprec.correlated_view_masks.size());
+            rpci2.pCorrelatedViewMasks =
+                rprec.correlated_view_masks.empty() ? nullptr : rprec.correlated_view_masks.data();
+            res = dev.dispatch.CreateRenderPass2(new_dev, &rpci2, nullptr, &rprec.real_handle);
+            if (res != VK_SUCCESS) {
+                SQR_LOG_ERROR("THAW: vkCreateRenderPass2 failed (VkResult=%d)", static_cast<int>(res));
+                return SQR_STATUS_ERR_VULKAN;
+            }
+            continue;
+        }
         std::vector<VkSubpassDescription> subpasses(rprec.subpasses.size());
         for (size_t i = 0; i < rprec.subpasses.size(); ++i) {
             const auto& sp = rprec.subpasses[i];
@@ -1861,8 +1972,37 @@ sqr_ipc_status_t VramEvictionController::restore_device(
         dslci.flags = dslrec.flags;
         dslci.bindingCount = static_cast<uint32_t>(bindings.size());
         dslci.pBindings = bindings.empty() ? nullptr : bindings.data();
+
+        VkDescriptorSetLayoutBindingFlagsCreateInfo bf_info{};
+        VkMutableDescriptorTypeCreateInfoEXT mt_info{};
+        std::vector<VkMutableDescriptorTypeListEXT> mt_lists;
+        void** dsl_tail = const_cast<void**>(&dslci.pNext);
+        if (!dslrec.binding_flags.empty()) {
+            bf_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO;
+            bf_info.bindingCount = static_cast<uint32_t>(dslrec.binding_flags.size());
+            bf_info.pBindingFlags = dslrec.binding_flags.data();
+            *dsl_tail = &bf_info;
+            dsl_tail = const_cast<void**>(&bf_info.pNext);
+        }
+        if (!dslrec.mutable_type_lists.empty()) {
+            mt_lists.resize(dslrec.mutable_type_lists.size());
+            for (size_t m = 0; m < dslrec.mutable_type_lists.size(); ++m) {
+                mt_lists[m].descriptorTypeCount = static_cast<uint32_t>(dslrec.mutable_type_lists[m].size());
+                mt_lists[m].pDescriptorTypes =
+                    dslrec.mutable_type_lists[m].empty() ? nullptr : dslrec.mutable_type_lists[m].data();
+            }
+            mt_info.sType = VK_STRUCTURE_TYPE_MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT;
+            mt_info.mutableDescriptorTypeListCount = static_cast<uint32_t>(mt_lists.size());
+            mt_info.pMutableDescriptorTypeLists = mt_lists.data();
+            *dsl_tail = &mt_info;
+            dsl_tail = const_cast<void**>(&mt_info.pNext);
+        }
+
         res = dev.dispatch.CreateDescriptorSetLayout(new_dev, &dslci, nullptr, &dslrec.real_handle);
-        if (res != VK_SUCCESS) return SQR_STATUS_ERR_VULKAN;
+        if (res != VK_SUCCESS) {
+            SQR_LOG_ERROR("THAW: vkCreateDescriptorSetLayout failed (VkResult=%d)", static_cast<int>(res));
+            return SQR_STATUS_ERR_VULKAN;
+        }
     }
 
     // 13. Recreate VkPipelineLayouts
@@ -1883,19 +2023,25 @@ sqr_ipc_status_t VramEvictionController::restore_device(
         if (res != VK_SUCCESS) return SQR_STATUS_ERR_VULKAN;
     }
 
-    // 14. Recreate VkPipelineCaches
+    // 14. Recreate VkPipelineCaches (preserving snapshotted binary cache data for fast THAW & shader_module_identifier)
     for (auto& [_, pcrec] : dev.pipeline_caches) {
         VkPipelineCacheCreateInfo pcci{};
         pcci.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
         pcci.flags = pcrec.flags;
+        pcci.initialDataSize = pcrec.cache_data.size();
+        pcci.pInitialData = pcrec.cache_data.empty() ? nullptr : pcrec.cache_data.data();
         res = dev.dispatch.CreatePipelineCache(new_dev, &pcci, nullptr, &pcrec.real_handle);
         if (res != VK_SUCCESS) return SQR_STATUS_ERR_VULKAN;
     }
 
     // 15. Recreate Graphics & Compute VkPipelines in monotonic creation order (GPL libraries first)
-    SQR_LOG_INFO("THAW: restore_device step 15 (pipelines=%zu, rps=%zu, fbs=%zu, dsls=%zu, playouts=%zu)...",
-                 dev.pipelines.size(), dev.render_passes.size(), dev.framebuffers.size(),
+    SQR_LOG_INFO("THAW: restore_device step 15 (pipelines=%zu, pcaches=%zu, rps=%zu, fbs=%zu, dsls=%zu, playouts=%zu)...",
+                 dev.pipelines.size(), dev.pipeline_caches.size(), dev.render_passes.size(), dev.framebuffers.size(),
                  dev.descriptor_set_layouts.size(), dev.pipeline_layouts.size());
+    const auto t_step15_start = std::chrono::steady_clock::now();
+    size_t recreated_graphics = 0;
+    size_t recreated_compute = 0;
+    size_t recreated_mod_id = 0;
     std::vector<VkPipeline> ordered_pipes;
     ordered_pipes.reserve(dev.pipelines.size());
     for (const auto& [k, _] : dev.pipelines) {
@@ -1909,20 +2055,24 @@ sqr_ipc_status_t VramEvictionController::restore_device(
         auto& prec = dev.pipelines.at(pipe_key);
         std::vector<VkPipelineShaderStageCreateInfo> stages(prec.stages.size());
         std::vector<VkSpecializationInfo> spec_infos(prec.stages.size());
+        std::vector<VkPipelineShaderStageModuleIdentifierCreateInfoEXT> mod_id_infos(prec.stages.size());
+        std::vector<VkPipelineShaderStageRequiredSubgroupSizeCreateInfo> subgrp_infos(prec.stages.size());
         std::vector<VkShaderModule> temp_shader_modules;
+        bool uses_module_identifier = false;
         for (size_t i = 0; i < prec.stages.size(); ++i) {
             const auto& sr = prec.stages[i];
             stages[i].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
             stages[i].flags = sr.flags;
             stages[i].stage = sr.stage;
+            void** st_tail = const_cast<void**>(&stages[i].pNext);
             auto sm_it = dev.shader_modules.find(sr.module);
             if (sm_it != dev.shader_modules.end()) {
                 stages[i].module = sm_it->second.real_handle;
-            } else if (!sr.spirv_code.empty()) {
+            } else if (sr.spirv_code && !sr.spirv_code->empty()) {
                 VkShaderModuleCreateInfo smci{};
                 smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-                smci.codeSize = sr.spirv_code.size() * sizeof(uint32_t);
-                smci.pCode = sr.spirv_code.data();
+                smci.codeSize = sr.spirv_code->size() * sizeof(uint32_t);
+                smci.pCode = sr.spirv_code->data();
                 VkShaderModule tmp_mod = VK_NULL_HANDLE;
                 res = dev.dispatch.CreateShaderModule(new_dev, &smci, nullptr, &tmp_mod);
                 if (res != VK_SUCCESS) {
@@ -1931,10 +2081,31 @@ sqr_ipc_status_t VramEvictionController::restore_device(
                 }
                 temp_shader_modules.push_back(tmp_mod);
                 stages[i].module = tmp_mod;
+            } else if (!sr.module_identifier.empty()) {
+                uses_module_identifier = true;
+                stages[i].module = VK_NULL_HANDLE;
+                mod_id_infos[i].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_MODULE_IDENTIFIER_CREATE_INFO_EXT;
+                mod_id_infos[i].pNext = nullptr;
+                mod_id_infos[i].identifierSize = static_cast<uint32_t>(sr.module_identifier.size());
+                mod_id_infos[i].pIdentifier = sr.module_identifier.data();
+                *st_tail = &mod_id_infos[i];
+                st_tail = const_cast<void**>(&mod_id_infos[i].pNext);
             } else {
-                SQR_LOG_ERROR("THAW: missing SPIR-V for destroyed shader module in pipeline");
+                SQR_LOG_ERROR(
+                    "THAW: missing SPIR-V and module_identifier for pipeline (compute=%d stage_idx=%zu stage=0x%x flags=0x%x flags2=0x%llx gpl=0x%x libs=%zu module=%p)",
+                    prec.is_compute ? 1 : 0, i, static_cast<unsigned>(sr.stage),
+                    static_cast<unsigned>(prec.flags), static_cast<unsigned long long>(prec.flags2),
+                    static_cast<unsigned>(prec.gpl_flags), prec.library_pipelines.size(),
+                    static_cast<void*>(sr.module));
                 for (auto m : temp_shader_modules) dev.dispatch.DestroyShaderModule(new_dev, m, nullptr);
                 return SQR_STATUS_ERR_VULKAN;
+            }
+            if (sr.has_required_subgroup_size) {
+                subgrp_infos[i].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO;
+                subgrp_infos[i].pNext = nullptr;
+                subgrp_infos[i].requiredSubgroupSize = sr.required_subgroup_size;
+                *st_tail = &subgrp_infos[i];
+                st_tail = const_cast<void**>(&subgrp_infos[i].pNext);
             }
             stages[i].pName = sr.entry_name.c_str();
             if (sr.has_specialization) {
@@ -1951,24 +2122,44 @@ sqr_ipc_status_t VramEvictionController::restore_device(
         if (prec.is_compute) {
             VkComputePipelineCreateInfo cpci{};
             cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
-            cpci.flags = prec.flags & ~VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+            cpci.flags = uses_module_identifier
+                             ? (prec.flags | VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT)
+                             : (prec.flags & ~VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT);
             cpci.stage = stages[0];
             cpci.layout = translate_handle(dev.pipeline_layouts, prec.layout);
             VkPipelineCreateFlags2CreateInfoKHR cflags2{};
             if (prec.has_flags2) {
                 cflags2.sType = VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR;
-                cflags2.flags = prec.flags2 & ~static_cast<VkPipelineCreateFlags2KHR>(
-                                                  VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT);
+                cflags2.flags =
+                    uses_module_identifier
+                        ? (prec.flags2 | static_cast<VkPipelineCreateFlags2KHR>(
+                                             VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR))
+                        : (prec.flags2 & ~static_cast<VkPipelineCreateFlags2KHR>(
+                                             VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR));
                 cpci.pNext = &cflags2;
             }
+            prec.real_handle = VK_NULL_HANDLE;
             res = dev.dispatch.CreateComputePipelines(new_dev, real_cache, 1, &cpci, nullptr, &prec.real_handle);
+            if ((res != VK_SUCCESS || prec.real_handle == VK_NULL_HANDLE) && uses_module_identifier) {
+                for (const auto& [_, pcrec] : dev.pipeline_caches) {
+                    if (pcrec.real_handle != VK_NULL_HANDLE && pcrec.real_handle != real_cache) {
+                        prec.real_handle = VK_NULL_HANDLE;
+                        res = dev.dispatch.CreateComputePipelines(
+                            new_dev, pcrec.real_handle, 1, &cpci, nullptr, &prec.real_handle);
+                        if (res == VK_SUCCESS && prec.real_handle != VK_NULL_HANDLE) break;
+                    }
+                }
+            }
             for (auto m : temp_shader_modules) {
                 dev.dispatch.DestroyShaderModule(new_dev, m, nullptr);
             }
-            if (res != VK_SUCCESS) {
-                SQR_LOG_ERROR("THAW: vkCreateComputePipelines failed (VkResult=%d)", static_cast<int>(res));
+            if (res != VK_SUCCESS || prec.real_handle == VK_NULL_HANDLE) {
+                SQR_LOG_ERROR("THAW: vkCreateComputePipelines failed (VkResult=%d, mod_id=%d, cache=%p)",
+                              static_cast<int>(res), uses_module_identifier ? 1 : 0, static_cast<void*>(real_cache));
                 return SQR_STATUS_ERR_VULKAN;
             }
+            ++recreated_compute;
+            if (uses_module_identifier) ++recreated_mod_id;
             continue;
         }
 
@@ -2025,7 +2216,9 @@ sqr_ipc_status_t VramEvictionController::restore_device(
 
         VkGraphicsPipelineCreateInfo gpci{};
         gpci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
-        gpci.flags = prec.flags & ~VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+        gpci.flags = uses_module_identifier
+                         ? (prec.flags | VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT)
+                         : (prec.flags & ~VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT);
         gpci.stageCount = static_cast<uint32_t>(stages.size());
         gpci.pStages = stages.empty() ? nullptr : stages.data();
         gpci.pVertexInputState = prec.has_vertex_input ? &vi : nullptr;
@@ -2074,27 +2267,59 @@ sqr_ipc_status_t VramEvictionController::restore_device(
         }
         if (prec.has_flags2) {
             flags2_info.sType = VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR;
-            flags2_info.flags = prec.flags2 & ~static_cast<VkPipelineCreateFlags2KHR>(
-                VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR);
+            flags2_info.flags =
+                uses_module_identifier
+                    ? (prec.flags2 | static_cast<VkPipelineCreateFlags2KHR>(
+                                         VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR))
+                    : (prec.flags2 & ~static_cast<VkPipelineCreateFlags2KHR>(
+                                         VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR));
             *gpci_tail = &flags2_info;
             gpci_tail = const_cast<void**>(&flags2_info.pNext);
         }
 
+        prec.real_handle = VK_NULL_HANDLE;
         res = dev.dispatch.CreateGraphicsPipelines(new_dev, real_cache, 1, &gpci, nullptr, &prec.real_handle);
+        if ((res != VK_SUCCESS || prec.real_handle == VK_NULL_HANDLE) && uses_module_identifier) {
+            for (const auto& [_, pcrec] : dev.pipeline_caches) {
+                if (pcrec.real_handle != VK_NULL_HANDLE && pcrec.real_handle != real_cache) {
+                    prec.real_handle = VK_NULL_HANDLE;
+                    res = dev.dispatch.CreateGraphicsPipelines(
+                        new_dev, pcrec.real_handle, 1, &gpci, nullptr, &prec.real_handle);
+                    if (res == VK_SUCCESS && prec.real_handle != VK_NULL_HANDLE) break;
+                }
+            }
+        }
         for (auto m : temp_shader_modules) {
             dev.dispatch.DestroyShaderModule(new_dev, m, nullptr);
         }
-        if (res != VK_SUCCESS) {
-            SQR_LOG_ERROR("THAW: vkCreateGraphicsPipelines failed (VkResult=%d)", static_cast<int>(res));
+        if (res != VK_SUCCESS || prec.real_handle == VK_NULL_HANDLE) {
+            SQR_LOG_ERROR(
+                "THAW: vkCreateGraphicsPipelines failed (VkResult=%d, mod_id=%d, stages=%zu, libs=%zu, gpl=0x%x, cache=%p)",
+                static_cast<int>(res), uses_module_identifier ? 1 : 0, stages.size(), prec.library_pipelines.size(),
+                static_cast<unsigned>(prec.gpl_flags), static_cast<void*>(real_cache));
             return SQR_STATUS_ERR_VULKAN;
         }
+        ++recreated_graphics;
+        if (uses_module_identifier) ++recreated_mod_id;
     }
 
-    SQR_LOG_DEBUG("THAW: restore_device step 16-18 (dpools=%zu dsets=%zu cpools=%zu cbufs=%zu fences=%zu sems=%zu)...",
-                  dev.descriptor_pools.size(), dev.descriptor_sets.size(),
-                  dev.command_pools.size(), dev.command_buffers.size(),
-                  dev.fences.size(), dev.semaphores.size());
-    // 16. Recreate VkDescriptorPools & VkDescriptorSets + replay writes
+    // Release temporary pipeline cache CPU snapshots now that Step 15 succeeded
+    for (auto& [_, pcrec] : dev.pipeline_caches) {
+        pcrec.cache_data.clear();
+        pcrec.cache_data.shrink_to_fit();
+    }
+    const double step15_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_step15_start).count();
+    SQR_LOG_INFO("THAW: step 15 complete (%zu graphics, %zu compute, %zu via module_identifier) in %.1f ms",
+                 recreated_graphics, recreated_compute, recreated_mod_id, step15_ms);
+
+    SQR_LOG_INFO("THAW: restore_device step 16-18 (dpools=%zu dsets=%zu utmpl=%zu pdata=%zu cpools=%zu cbufs=%zu fences=%zu sems=%zu qpools=%zu events=%zu)...",
+                 dev.descriptor_pools.size(), dev.descriptor_sets.size(),
+                 dev.descriptor_update_templates.size(), dev.private_data_slots.size(),
+                 dev.command_pools.size(), dev.command_buffers.size(),
+                 dev.fences.size(), dev.semaphores.size(),
+                 dev.query_pools.size(), dev.events.size());
+    // 16. Recreate VkDescriptorPools, VkDescriptorUpdateTemplates, VkPrivateDataSlots, & VkDescriptorSets + replay writes
     for (auto& [_, dprec] : dev.descriptor_pools) {
         VkDescriptorPoolCreateInfo dpci{};
         dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
@@ -2102,8 +2327,65 @@ sqr_ipc_status_t VramEvictionController::restore_device(
         dpci.maxSets = dprec.max_sets;
         dpci.poolSizeCount = static_cast<uint32_t>(dprec.pool_sizes.size());
         dpci.pPoolSizes = dprec.pool_sizes.empty() ? nullptr : dprec.pool_sizes.data();
+
+        VkMutableDescriptorTypeCreateInfoEXT mt_info{};
+        std::vector<VkMutableDescriptorTypeListEXT> mt_lists;
+        VkDescriptorPoolInlineUniformBlockCreateInfo iub_info{};
+        void** dp_tail = const_cast<void**>(&dpci.pNext);
+        if (!dprec.mutable_type_lists.empty()) {
+            mt_lists.resize(dprec.mutable_type_lists.size());
+            for (size_t m = 0; m < dprec.mutable_type_lists.size(); ++m) {
+                mt_lists[m].descriptorTypeCount = static_cast<uint32_t>(dprec.mutable_type_lists[m].size());
+                mt_lists[m].pDescriptorTypes =
+                    dprec.mutable_type_lists[m].empty() ? nullptr : dprec.mutable_type_lists[m].data();
+            }
+            mt_info.sType = VK_STRUCTURE_TYPE_MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT;
+            mt_info.mutableDescriptorTypeListCount = static_cast<uint32_t>(mt_lists.size());
+            mt_info.pMutableDescriptorTypeLists = mt_lists.data();
+            *dp_tail = &mt_info;
+            dp_tail = const_cast<void**>(&mt_info.pNext);
+        }
+        if (dprec.has_inline_ub_info) {
+            iub_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_INLINE_UNIFORM_BLOCK_CREATE_INFO;
+            iub_info.maxInlineUniformBlockBindings = dprec.max_inline_ub_bindings;
+            *dp_tail = &iub_info;
+            dp_tail = const_cast<void**>(&iub_info.pNext);
+        }
+
         res = dev.dispatch.CreateDescriptorPool(new_dev, &dpci, nullptr, &dprec.real_handle);
-        if (res != VK_SUCCESS) return SQR_STATUS_ERR_VULKAN;
+        if (res != VK_SUCCESS) {
+            SQR_LOG_ERROR("THAW: vkCreateDescriptorPool failed (VkResult=%d)", static_cast<int>(res));
+            return SQR_STATUS_ERR_VULKAN;
+        }
+    }
+
+    if (dev.dispatch.CreateDescriptorUpdateTemplate) {
+        for (auto& [_, trec] : dev.descriptor_update_templates) {
+            VkDescriptorUpdateTemplateCreateInfo tci = trec.create_info;
+            tci.pNext = nullptr;
+            tci.descriptorUpdateEntryCount = static_cast<uint32_t>(trec.entries.size());
+            tci.pDescriptorUpdateEntries = trec.entries.empty() ? nullptr : trec.entries.data();
+            tci.descriptorSetLayout = translate_handle(dev.descriptor_set_layouts, trec.create_info.descriptorSetLayout);
+            tci.pipelineLayout = translate_handle(dev.pipeline_layouts, trec.create_info.pipelineLayout);
+            res = dev.dispatch.CreateDescriptorUpdateTemplate(new_dev, &tci, nullptr, &trec.real_handle);
+            if (res != VK_SUCCESS) {
+                SQR_LOG_ERROR("THAW: vkCreateDescriptorUpdateTemplate failed (VkResult=%d)", static_cast<int>(res));
+                return SQR_STATUS_ERR_VULKAN;
+            }
+        }
+    }
+
+    if (dev.dispatch.CreatePrivateDataSlot) {
+        for (auto& [_, srec] : dev.private_data_slots) {
+            VkPrivateDataSlotCreateInfo sci{};
+            sci.sType = VK_STRUCTURE_TYPE_PRIVATE_DATA_SLOT_CREATE_INFO;
+            sci.flags = srec.flags;
+            res = dev.dispatch.CreatePrivateDataSlot(new_dev, &sci, nullptr, &srec.real_handle);
+            if (res != VK_SUCCESS) {
+                SQR_LOG_ERROR("THAW: vkCreatePrivateDataSlot failed (VkResult=%d)", static_cast<int>(res));
+                return SQR_STATUS_ERR_VULKAN;
+            }
+        }
     }
 
     for (auto& [_, dsrec] : dev.descriptor_sets) {
@@ -2113,8 +2395,19 @@ sqr_ipc_status_t VramEvictionController::restore_device(
         dsai.descriptorPool = translate_handle(dev.descriptor_pools, dsrec.pool);
         dsai.descriptorSetCount = 1;
         dsai.pSetLayouts = &real_layout;
+        VkDescriptorSetVariableDescriptorCountAllocateInfo vc_info{};
+        uint32_t var_count = dsrec.variable_descriptor_count;
+        if (dsrec.has_variable_count) {
+            vc_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO;
+            vc_info.descriptorSetCount = 1;
+            vc_info.pDescriptorCounts = &var_count;
+            dsai.pNext = &vc_info;
+        }
         res = dev.dispatch.AllocateDescriptorSets(new_dev, &dsai, &dsrec.real_handle);
-        if (res != VK_SUCCESS) return SQR_STATUS_ERR_VULKAN;
+        if (res != VK_SUCCESS) {
+            SQR_LOG_ERROR("THAW: vkAllocateDescriptorSets failed (VkResult=%d)", static_cast<int>(res));
+            return SQR_STATUS_ERR_VULKAN;
+        }
 
         for (const auto& wrec : dsrec.writes) {
             VkWriteDescriptorSet w{};
@@ -2133,6 +2426,11 @@ sqr_ipc_status_t VramEvictionController::restore_device(
             for (auto& bi : bis) {
                 bi.buffer = translate_handle(dev.buffers, bi.buffer);
             }
+            std::vector<VkBufferView> bvs(wrec.texel_buffer_views.size());
+            for (size_t t = 0; t < wrec.texel_buffer_views.size(); ++t) {
+                bvs[t] = translate_handle(dev.buffer_views, wrec.texel_buffer_views[t]);
+            }
+            VkWriteDescriptorSetInlineUniformBlock iub_w{};
 
             if (!iis.empty()) {
                 w.descriptorCount = static_cast<uint32_t>(iis.size());
@@ -2140,6 +2438,15 @@ sqr_ipc_status_t VramEvictionController::restore_device(
             } else if (!bis.empty()) {
                 w.descriptorCount = static_cast<uint32_t>(bis.size());
                 w.pBufferInfo = bis.data();
+            } else if (!bvs.empty()) {
+                w.descriptorCount = static_cast<uint32_t>(bvs.size());
+                w.pTexelBufferView = bvs.data();
+            } else if (!wrec.inline_uniform_data.empty()) {
+                iub_w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_INLINE_UNIFORM_BLOCK;
+                iub_w.dataSize = static_cast<uint32_t>(wrec.inline_uniform_data.size());
+                iub_w.pData = wrec.inline_uniform_data.data();
+                w.descriptorCount = iub_w.dataSize;
+                w.pNext = &iub_w;
             }
             if (w.descriptorCount > 0) {
                 dev.dispatch.UpdateDescriptorSets(new_dev, 1, &w, 0, nullptr);

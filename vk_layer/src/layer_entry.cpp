@@ -95,11 +95,35 @@ PFN_vkVoidFunction lookup_device_hook(const char* pName) {
     SQR_MATCH_DEV(vkCreateShaderModule);
     SQR_MATCH_DEV(vkDestroyShaderModule);
     SQR_MATCH_DEV(vkCreateRenderPass);
+    SQR_MATCH_DEV(vkCreateRenderPass2);
+    if (std::strcmp(pName, "vkCreateRenderPass2KHR") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(sqr::hook_vkCreateRenderPass2);
     SQR_MATCH_DEV(vkDestroyRenderPass);
     SQR_MATCH_DEV(vkCreateFramebuffer);
     SQR_MATCH_DEV(vkDestroyFramebuffer);
     SQR_MATCH_DEV(vkCreateDescriptorSetLayout);
     SQR_MATCH_DEV(vkDestroyDescriptorSetLayout);
+    SQR_MATCH_DEV(vkCreateDescriptorUpdateTemplate);
+    if (std::strcmp(pName, "vkCreateDescriptorUpdateTemplateKHR") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(sqr::hook_vkCreateDescriptorUpdateTemplate);
+    SQR_MATCH_DEV(vkDestroyDescriptorUpdateTemplate);
+    if (std::strcmp(pName, "vkDestroyDescriptorUpdateTemplateKHR") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(sqr::hook_vkDestroyDescriptorUpdateTemplate);
+    SQR_MATCH_DEV(vkUpdateDescriptorSetWithTemplate);
+    if (std::strcmp(pName, "vkUpdateDescriptorSetWithTemplateKHR") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(sqr::hook_vkUpdateDescriptorSetWithTemplate);
+    SQR_MATCH_DEV(vkCreatePrivateDataSlot);
+    if (std::strcmp(pName, "vkCreatePrivateDataSlotEXT") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(sqr::hook_vkCreatePrivateDataSlot);
+    SQR_MATCH_DEV(vkDestroyPrivateDataSlot);
+    if (std::strcmp(pName, "vkDestroyPrivateDataSlotEXT") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(sqr::hook_vkDestroyPrivateDataSlot);
+    SQR_MATCH_DEV(vkSetPrivateData);
+    if (std::strcmp(pName, "vkSetPrivateDataEXT") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(sqr::hook_vkSetPrivateData);
+    SQR_MATCH_DEV(vkGetPrivateData);
+    if (std::strcmp(pName, "vkGetPrivateDataEXT") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(sqr::hook_vkGetPrivateData);
     SQR_MATCH_DEV(vkCreatePipelineLayout);
     SQR_MATCH_DEV(vkDestroyPipelineLayout);
     SQR_MATCH_DEV(vkCreatePipelineCache);

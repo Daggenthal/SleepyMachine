@@ -68,6 +68,7 @@ class CriuSessionServer:
         self.sock_dir = Path(sock_dir)
         self.session_id = f"wrap-{session.app_id}-{os.getpid()}"
         self.sock_path = self.sock_dir / f"{self.session_id}.sock"
+        self.session.session_sock_path = self.sock_path
 
         self._op_lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -93,6 +94,14 @@ class CriuSessionServer:
             "state": self.session.state,
             "ipc_socket": str(self.session.ipc_socket),
             "suspended_slot_id": self.session.suspended_slot_id,
+            "slot_raw_bytes": self.session.last_slot_raw_bytes,
+            "slot_compressed_bytes": self.session.last_slot_compressed_bytes,
+            "slot_vram_evicted_bytes": self.session.last_slot_vram_evicted_bytes,
+            "compression_mb_per_sec": self.session.last_compression_mb_per_sec,
+            "suspended_at_wall": self.session.suspended_at_wall,
+            "game_on_microsd": self.session.game_on_microsd,
+            "op_progress": self.session.get_progress_snapshot(),
+            "persistent_log_path": str(self.session.persistent_log_path) if self.session.persistent_log_path else "",
             "sentinel_pid": self.session.steam_proxy.sentinel_pid,
             "last_suspend": self._last_suspend,
             "last_resume": self._last_resume,
@@ -145,12 +154,21 @@ class CriuSessionServer:
         if cmd == "TERMINATE":
             if req.get("only_if_running") and self.session.state != "RUNNING":
                 return {"ok": True, "message": f"Ignored terminate while state={self.session.state}"}
+            discard_slot = bool(req.get("discard_slot", False))
             with self._op_lock:
                 if req.get("only_if_running") and self.session.state != "RUNNING":
                     return {"ok": True, "message": f"Ignored terminate while state={self.session.state}"}
-                self.session.terminate()
+                self.session.terminate(store=self.store, discard_slot=discard_slot)
             self._stop_event.set()
             return {"ok": True, "message": f"Terminated {self.session.title}"}
+
+        if cmd == "DISCARD":
+            with self._op_lock:
+                if self.session.state == "RUNNING":
+                    return {"ok": False, "message": f"{self.session.title} is currently RUNNING; close or suspend it first."}
+                self.session.terminate(store=self.store, discard_slot=True)
+            self._stop_event.set()
+            return {"ok": True, "message": f"Discarded suspended session & NVMe snapshot for {self.session.title}"}
 
         return {"ok": False, "message": f"Unknown command: {cmd}"}
 
@@ -252,11 +270,16 @@ class RemoteCriuSessionClient:
     def resume(self) -> Dict[str, Any]:
         return self._call({"cmd": "RESUME"}, timeout=120.0)
 
-    def terminate(self, only_if_running: bool = False) -> Dict[str, Any]:
+    def terminate(self, only_if_running: bool = False, discard_slot: bool = False) -> Dict[str, Any]:
         payload: Dict[str, Any] = {"cmd": "TERMINATE"}
         if only_if_running:
             payload["only_if_running"] = True
+        if discard_slot:
+            payload["discard_slot"] = True
         return self._call(payload, timeout=10.0)
+
+    def discard(self) -> Dict[str, Any]:
+        return self._call({"cmd": "DISCARD"}, timeout=15.0)
 
 
 def discover_remote_sessions(sock_dir: Path = SESSION_SOCK_DIR) -> List[Dict[str, Any]]:

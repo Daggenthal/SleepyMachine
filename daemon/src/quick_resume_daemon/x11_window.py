@@ -18,7 +18,7 @@ import ctypes
 import os
 from collections import deque
 from pathlib import Path
-from typing import Deque, Dict, List, Optional, Sequence, Set
+from typing import Any, Deque, Dict, List, Optional, Sequence, Set
 
 
 class _XClientMessageData(ctypes.Union):
@@ -65,7 +65,7 @@ _PROP_MODE_REPLACE = 0
 _SAVED_WM_STATES: Dict[int, List[int]] = {}
 
 
-def _collect_tree_pids(root_pid: int) -> Set[int]:
+def _collect_tree_pids(root_pid: int, include_ns_pids: bool = True) -> Set[int]:
     children: Dict[int, List[int]] = {}
     proc = Path("/proc")
     try:
@@ -92,13 +92,82 @@ def _collect_tree_pids(root_pid: int) -> Set[int]:
         if cur not in seen:
             seen.add(cur)
             q.extend(children.get(cur, ()))
+
+    if include_ns_pids:
+        ns_pids: Set[int] = set()
+        for hpid in list(seen):
+            try:
+                status_text = (proc / str(hpid) / "status").read_text(encoding="utf-8", errors="ignore")
+                for line in status_text.splitlines():
+                    if line.startswith("NSpid:"):
+                        for tok in line.split()[1:]:
+                            if tok.isdigit():
+                                val = int(tok)
+                                # Skip ns PID 1 (init) to avoid colliding with host PID 1
+                                if val > 1:
+                                    ns_pids.add(val)
+                        break
+            except OSError:
+                continue
+        seen.update(ns_pids)
     return seen
+
+
+def get_window_pid(
+    win_id: int,
+    display: str = ":0",
+    xauthority: Optional[str] = None,
+) -> Optional[int]:
+    """Return the EWMH `_NET_WM_PID` property of `win_id`, or None if unset."""
+    x11, dpy, old_xauth = _open_display(display, xauthority)
+    if x11 is None or not dpy:
+        return None
+    try:
+        atom_wm_pid = x11.lib.XInternAtom(dpy, b"_NET_WM_PID", 0)
+        vals = _get_ulong_property(x11, dpy, win_id, atom_wm_pid, _XA_CARDINAL)
+        return int(vals[0]) if vals else None
+    finally:
+        _close_display(x11, dpy, xauthority, old_xauth)
+
+
+class _XErrorEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("resourceid", ctypes.c_ulong),
+        ("serial", ctypes.c_ulong),
+        ("error_code", ctypes.c_ubyte),
+        ("request_code", ctypes.c_ubyte),
+        ("minor_code", ctypes.c_ubyte),
+    ]
+
+
+_XErrorHandlerFunc = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(_XErrorEvent))
 
 
 class _LibX11:
     def __init__(self) -> None:
         lib = ctypes.CDLL("libX11.so.6")
         self.lib = lib
+        self.last_error_code: int = 0
+        self.last_request_code: int = 0
+
+        lib.XSetErrorHandler.argtypes = [_XErrorHandlerFunc]
+        lib.XSetErrorHandler.restype = ctypes.c_void_p
+
+        # Install a non-fatal X11 error handler so stale/destroyed window IDs (BadWindow)
+        # during rollback or cleanup NEVER cause libX11 to call exit(1) and kill the session server!
+        def _on_x_error(_dpy: ctypes.c_void_p, err_ptr: Any) -> int:
+            try:
+                if err_ptr:
+                    self.last_error_code = int(err_ptr.contents.error_code)
+                    self.last_request_code = int(err_ptr.contents.request_code)
+            except Exception:
+                pass
+            return 0
+
+        self._error_handler = _XErrorHandlerFunc(_on_x_error)
+        lib.XSetErrorHandler(self._error_handler)
 
         lib.XOpenDisplay.argtypes = [ctypes.c_char_p]
         lib.XOpenDisplay.restype = ctypes.c_void_p

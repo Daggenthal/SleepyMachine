@@ -22,6 +22,13 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set
 
 from .criu_controller import compute_restore_clock_offset
+from .health_guard import (
+    check_resume_memory_headroom,
+    check_same_app_conflict,
+    check_thermal_and_fan_health,
+    get_persistent_log_dir,
+    prune_old_logs,
+)
 from .ipc_client import IpcStatus, LayerIpcClient, LifecycleState
 from .snapshot_store import SnapshotSlot, SnapshotStore, StageTimingsMs
 from .steam_ipc_proxy import SteamIpcProxy
@@ -31,7 +38,14 @@ from .wayland_proxy import (
     find_tree_external_char_devices,
     find_tree_nonblock_socket_inodes,
 )
-from .x11_window import find_windows_for_pid, hide_windows, list_client_windows, show_windows
+from .x11_window import (
+    _collect_tree_pids,
+    find_windows_for_pid,
+    get_window_pid,
+    hide_windows,
+    list_client_windows,
+    show_windows,
+)
 
 
 def default_helper_path() -> Path:
@@ -194,6 +208,89 @@ class CriuGameSession:
         self.had_unproxied_sockets: bool = False
         self._frozen_layer_sockets: List[Path] = []
         self.pre_suspend_present_count: int = 0
+        self.session_sock_path: Optional[Path] = None
+        self.persistent_log_path: Optional[Path] = None
+        self.last_slot_raw_bytes: int = 0
+        self.last_slot_compressed_bytes: int = 0
+        self.last_slot_vram_evicted_bytes: int = 0
+        self.last_compression_mb_per_sec: float = 0.0
+        self.suspended_at_wall: float = 0.0
+        self.game_on_microsd: bool = False
+        self._op_progress: Dict[str, Any] = {
+            "active": False,
+            "operation": "",
+            "stage": "",
+            "stage_label": "",
+            "stage_index": 0,
+            "stage_total": 3,
+            "started_at": 0.0,
+            "est_total_sec": 0.0,
+            "vram_bytes": 0,
+            "raw_bytes": 0,
+            "compressed_bytes": 0,
+            "compression_mb_per_sec": 0.0,
+        }
+
+    def _set_progress(
+        self,
+        *,
+        active: bool,
+        operation: str = "",
+        stage: str = "",
+        stage_label: str = "",
+        stage_index: int = 0,
+        stage_total: int = 3,
+        started_at: Optional[float] = None,
+        est_total_sec: Optional[float] = None,
+        vram_bytes: Optional[int] = None,
+        raw_bytes: Optional[int] = None,
+        compressed_bytes: Optional[int] = None,
+        compression_mb_per_sec: Optional[float] = None,
+    ) -> None:
+        cur = dict(self._op_progress)
+        cur["active"] = active
+        if operation or not active:
+            cur["operation"] = operation
+        cur["stage"] = stage
+        cur["stage_label"] = stage_label
+        cur["stage_index"] = stage_index
+        cur["stage_total"] = stage_total
+        if started_at is not None:
+            cur["started_at"] = started_at
+        if est_total_sec is not None:
+            cur["est_total_sec"] = max(0.5, float(est_total_sec))
+        if vram_bytes is not None:
+            cur["vram_bytes"] = int(vram_bytes)
+        if raw_bytes is not None:
+            cur["raw_bytes"] = int(raw_bytes)
+        if compressed_bytes is not None:
+            cur["compressed_bytes"] = int(compressed_bytes)
+        if compression_mb_per_sec is not None:
+            cur["compression_mb_per_sec"] = round(float(compression_mb_per_sec), 1)
+        self._op_progress = cur
+
+    def get_progress_snapshot(self) -> Dict[str, Any]:
+        """Return a JSON-serializable snapshot of live Suspend/Resume progress & ETA."""
+        snap = dict(self._op_progress)
+        if snap.get("active") and snap.get("started_at", 0.0) > 0:
+            elapsed = max(0.0, time.monotonic() - float(snap["started_at"]))
+            est = max(1.0, float(snap.get("est_total_sec") or 1.0))
+            stage_idx = int(snap.get("stage_index") or 1)
+            stage_tot = max(1, int(snap.get("stage_total") or 3))
+            # Blend time-based progress with stage floor so the bar advances smoothly without stalling at 100%
+            time_pct = min(96.0, (elapsed / est) * 100.0)
+            stage_floor = ((stage_idx - 1) / stage_tot) * 90.0
+            stage_ceil = min(97.0, (stage_idx / stage_tot) * 96.0)
+            pct = int(max(stage_floor + 3.0, min(stage_ceil, time_pct)))
+            eta = max(0.0, est - elapsed)
+            snap["elapsed_sec"] = round(elapsed, 1)
+            snap["eta_sec"] = round(eta, 1)
+            snap["progress_pct"] = max(1, min(99, pct))
+        else:
+            snap["elapsed_sec"] = 0.0
+            snap["eta_sec"] = 0.0
+            snap["progress_pct"] = 100 if snap.get("stage") == "done" else 0
+        return snap
 
     def discover_live_layer_sockets(self) -> List[tuple[Path, Any]]:
         """Discover all live VK_LAYER_STEAM_QUICK_RESUME IPC sockets in this session (multi-process Proton safe)."""
@@ -377,14 +474,58 @@ class CriuGameSession:
             return SuspendOutcome(ok=False, message=f"No live Vulkan layer IPC sockets found for {self.title}")
         primary_sock = self.refresh_primary_layer_socket()
 
-        # 1. Discover X11 windows BEFORE freeze/dump (supports both host PID & PID-ns _NET_WM_PID)
-        win_ids = find_windows_for_pid(self.pid, display=self.upstream_display, extra_pids=[self.ns_pid])
+        # 1. Discover X11 windows BEFORE freeze/dump (supports both host PID & ALL child PID-ns _NET_WM_PIDs!)
+        layer_ns_pids = [int(ls.pid) for _, ls in live_layers if int(getattr(ls, "pid", 0) or 0) > 1]
+        win_ids = find_windows_for_pid(
+            self.pid,
+            display=self.upstream_display,
+            extra_pids=[self.ns_pid, *layer_ns_pids],
+        )
         if not win_ids:
+            # Safe fallback: only include newly-opened windows whose _NET_WM_PID is NOT a live host
+            # process outside our game tree (never accidentally withdraw the Desktop Tester, Konsole, etc.!)
+            host_tree = _collect_tree_pids(self.pid, include_ns_pids=False)
             now_wins = set(list_client_windows(display=self.upstream_display))
-            win_ids = sorted(now_wins - self._pre_launch_windows)
+            candidates = sorted(now_wins - self._pre_launch_windows)
+            filtered: List[int] = []
+            for wid in candidates:
+                wpid = get_window_pid(wid, display=self.upstream_display)
+                if wpid is not None and wpid not in host_tree and is_pid_alive(wpid):
+                    # Verify this isn't a low namespace PID colliding with a system daemon (host PID > 500 is desktop app)
+                    if wpid > 500:
+                        continue
+                filtered.append(wid)
+            win_ids = filtered
         self._log(
             f"Detected {len(win_ids)} X11 window(s) for PID {self.pid} (ns={self.ns_pid}): "
             f"{[hex(w) for w in win_ids]} | live Vulkan processes={len(live_layers)}"
+        )
+
+        # Mark SUSPENDING BEFORE FREEZE so Desktop Tester / Decky / session_server stop polling
+        # `layer-*.sock` immediately — eliminating the CRIU "Runaway socket" dump race!
+        self.state = "SUSPENDING"
+        self.game_on_microsd = bool(game_on_microsd)
+
+        # Estimate total suspend duration from live VRAM + RSS so UI can show a live countdown
+        est_vram = sum(int(getattr(ls, "tracked_vram_bytes", 0) or 0) for _, ls in live_layers)
+        est_ram_gb = max(0.5, (est_vram * 2.1) / (1024 ** 3))
+        est_vram_gb = est_vram / (1024 ** 3)
+        est_total_sec = max(1.8, (est_vram_gb / 0.42) + (est_ram_gb / 1.9) + (est_ram_gb / 1.15))
+        op_t0 = time.monotonic()
+        vram_lbl = f" ({est_vram / (1024 ** 3):.1f} GiB VRAM)" if est_vram >= 100 * 1024 * 1024 else ""
+        self._set_progress(
+            active=True,
+            operation="suspend",
+            stage="gpu_freeze",
+            stage_label=f"Saving GPU state{vram_lbl}…",
+            stage_index=1,
+            stage_total=3,
+            started_at=op_t0,
+            est_total_sec=est_total_sec,
+            vram_bytes=est_vram,
+            raw_bytes=0,
+            compressed_bytes=0,
+            compression_mb_per_sec=0.0,
         )
 
         # 2. FREEZE ALL live Vulkan layer processes in this session (e.g. Proton helper + game .exe)
@@ -402,6 +543,8 @@ class CriuGameSession:
                         LayerIpcClient(fs, timeout_seconds=30.0).thaw()
                     except OSError:
                         pass
+                self._set_progress(active=False, stage="failed", stage_label="Suspend failed during GPU save")
+                self.state = "RUNNING"
                 return SuspendOutcome(ok=False, message=f"Layer FREEZE IPC failed on {sock_path.name}: {exc}")
 
             if fr.status != IpcStatus.OK or fr.layer_status is None or fr.layer_status.open_drm_fds != 0:
@@ -414,6 +557,8 @@ class CriuGameSession:
                         LayerIpcClient(fs, timeout_seconds=30.0).thaw()
                     except OSError:
                         pass
+                self._set_progress(active=False, stage="failed", stage_label="Suspend failed during GPU save")
+                self.state = "RUNNING"
                 return SuspendOutcome(
                     ok=False,
                     message=(
@@ -430,17 +575,23 @@ class CriuGameSession:
         timings.freeze_ms = round((time.perf_counter() - t_freeze0) * 1000.0, 2)
         self._frozen_layer_sockets = frozen_sockets
         self.pre_suspend_present_count = primary_presents
-
-        # Mark SUSPENDING before disconnecting Steam sentinel so Steam's cleanup SIGTERM
-        # to `sleepymachine-wrap` does not terminate the session mid-dump!
-        self.state = "SUSPENDING"
+        self._set_progress(
+            active=True,
+            operation="suspend",
+            stage="criu_dump",
+            stage_label="Saving game memory to NVMe…",
+            stage_index=2,
+            stage_total=3,
+            vram_bytes=vram_evicted,
+        )
 
         # 3. Pause all proxies FIRST (so hide_windows X11 events are buffered in proxy, NOT dropped in old kernel socket queue!)
         proxy_summary = self.bundle.pause_all()
         old_sentinel = self.steam_proxy.pause_and_disconnect_steam()
         if old_sentinel:
             self._log(f"Disconnected Steamworks IPC & stopped sentinel PID {old_sentinel} (Steam -> Not Playing).")
-        time.sleep(0.05)
+        # Give any in-flight layer IPC status poll 100ms to finish & close before CRIU scans sockets
+        time.sleep(0.10)
 
         # 4. Withdraw X11 window(s) so the game vanishes immediately from screen & taskbar
         if os.environ.get("SQR_SKIP_HIDE_WINDOW") != "1":
@@ -508,21 +659,29 @@ class CriuGameSession:
 
         if not dump_res.get("ok"):
             err_detail = str(dump_res.get("dump_log_errors") or dump_res.get("stderr") or dump_res.get("error") or "")
-            # Clean rollback: resume proxies, thaw Vulkan layer, and bring window back!
+            # Clean rollback: discard failed slot first so disk space never leaks, then resume proxies & thaw!
             self._log(f"criu dump failed (rc={dump_res.get('returncode', -1)}): {err_detail[-600:]}")
             self._log(f"criu dump failed — rolling back and resuming {self.title} cleanly…")
+            store.discard_slot(slot_id)
             self.steam_proxy.reconnect_and_resume()
             self.bundle.resume_all()
             for fs in self._frozen_layer_sockets:
                 try:
                     LayerIpcClient(fs, timeout_seconds=45.0).thaw()
-                except OSError:
-                    pass
+                except OSError as exc:
+                    self._log(f"Rollback THAW IPC warning on {fs.name}: {exc}")
             self._frozen_layer_sockets = []
-            show_windows(self.hidden_window_ids, display=self.upstream_display)
+            try:
+                show_windows(self.hidden_window_ids, display=self.upstream_display)
+            except Exception as exc:
+                self._log(f"Rollback show_windows warning: {exc}")
             self.hidden_window_ids = []
-            self.state = "RUNNING"
-            store.discard_slot(slot_id)
+            if self.pid > 0 and is_pid_alive(self.pid):
+                self.state = "RUNNING"
+            else:
+                self._log(f"Game PID {self.pid} exited during rollback — closing session cleanly.")
+                self.terminate()
+            self._set_progress(active=False, stage="failed", stage_label="Suspend failed — rolled back")
             return SuspendOutcome(
                 ok=False,
                 message=f"criu dump failed (rc={dump_res.get('returncode', -1)})",
@@ -545,17 +704,48 @@ class CriuGameSession:
                 shutil.copy2(images_dir / "dump.log", dbg_p / "dump.log")
         if codec:
             store.update_config(compression=codec)
+        eff_codec = codec or store.config.compression or "zstd-1"
+        self._set_progress(
+            active=True,
+            operation="suspend",
+            stage="compress",
+            stage_label=f"Compressing snapshot to NVMe ({eff_codec})…",
+            stage_index=3,
+            stage_total=3,
+        )
         slot.timings = timings
         store.save_slot(slot)
         slot = store.compress_slot(slot_id, remove_raw_images=True)
         timings = slot.timings
 
+        comp_mbps = (
+            (slot.raw_bytes / (1024 * 1024)) / (timings.compress_ms / 1000.0)
+            if timings.compress_ms > 0
+            else 0.0
+        )
         self.dumped_inodes = proxied_inodes
         self.dumped_nonblock_inodes = nonblock_inodes & proxied_inodes
         self.dumped_ext_devs = ext_devs
         self.had_unproxied_sockets = bool(unproxied)
         self.suspended_slot_id = slot.slot_id
+        self.last_slot_raw_bytes = slot.raw_bytes
+        self.last_slot_compressed_bytes = slot.size_bytes
+        self.last_slot_vram_evicted_bytes = vram_evicted
+        self.last_compression_mb_per_sec = round(comp_mbps, 1)
+        self.suspended_at_wall = time.time()
         self.state = "SUSPENDED"
+        self._set_progress(
+            active=False,
+            operation="suspend",
+            stage="done",
+            stage_label=f"Suspended ({slot.size_bytes / 1048576:.1f} MiB, {comp_mbps:.0f} MB/s)",
+            stage_index=3,
+            stage_total=3,
+            vram_bytes=vram_evicted,
+            raw_bytes=slot.raw_bytes,
+            compressed_bytes=slot.size_bytes,
+            compression_mb_per_sec=comp_mbps,
+        )
 
         return SuspendOutcome(
             ok=True,
@@ -583,10 +773,74 @@ class CriuGameSession:
         if slot is None:
             return ResumeOutcome(ok=False, message=f"Snapshot slot {slot_id} missing from store")
 
+        # 0. Pre-flight safety checkpoints BEFORE decompressing or invoking CRIU restore:
+        #    (a) Block same-AppID / shared Proton wineserver lock conflicts
+        if os.environ.get("SQR_SKIP_CONFLICT_CHECK") != "1" and self.app_id and self.app_id != "0":
+            conflict = check_same_app_conflict(
+                app_id=self.app_id,
+                exclude_sock_path=self.session_sock_path,
+                exclude_pids={os.getpid()},
+            )
+            if conflict.has_running_conflict:
+                self._log(f"RESUME BLOCKED (same-AppID conflict): {conflict.reason}")
+                return ResumeOutcome(ok=False, message=conflict.reason, error_detail=conflict.reason)
+
+        #    (b) Block if thermal/fan daemon is dead on SteamOS (prevents hardware thermal shutdown!)
+        if os.environ.get("SQR_IGNORE_FAN_HEALTH") != "1":
+            tf = check_thermal_and_fan_health()
+            for w in tf.warnings:
+                self._log(f"HEALTH WARNING: {w}")
+            if tf.fan_control_present and not tf.fan_control_healthy:
+                msg = (
+                    f"Resume blocked for hardware safety: {tf.fan_control_detail}. "
+                    "Run `sudo systemctl restart jupiter-fan-control` first."
+                )
+                self._log(msg)
+                return ResumeOutcome(ok=False, message=msg, error_detail="\n".join(tf.warnings))
+
+        #    (c) Block if physical RAM + swap headroom cannot fit this snapshot safely
+        if os.environ.get("SQR_SKIP_MEM_CHECK") != "1" and slot.raw_bytes > 0:
+            mem_chk = check_resume_memory_headroom(slot.raw_bytes)
+            if mem_chk.warning:
+                self._log(f"MEMORY WARNING: {mem_chk.warning}")
+            if not mem_chk.allowed:
+                self._log(f"RESUME BLOCKED (low memory): {mem_chk.reason}")
+                return ResumeOutcome(ok=False, message=mem_chk.reason, error_detail=mem_chk.reason)
+
         t_total0 = time.perf_counter()
+        raw_gb = max(0.2, slot.raw_bytes / (1024 ** 3))
+        vram_gb = max(0.1, slot.vram_evicted_bytes / (1024 ** 3))
+        est_resume_sec = max(1.2, (raw_gb / 0.95) + (raw_gb / 0.85) + (vram_gb / 0.90))
+        self._set_progress(
+            active=True,
+            operation="resume",
+            stage="decompress",
+            stage_label=f"Decompressing snapshot ({slot.size_bytes / (1024 ** 2):.0f} MiB)…",
+            stage_index=1,
+            stage_total=3,
+            started_at=time.monotonic(),
+            est_total_sec=est_resume_sec,
+            vram_bytes=slot.vram_evicted_bytes,
+            raw_bytes=slot.raw_bytes,
+            compressed_bytes=slot.size_bytes,
+        )
 
         # 1. Stream-decompress checkpoint from NVMe
         slot = store.decompress_slot(slot_id)
+        decomp_mbps = (
+            (slot.raw_bytes / (1024 * 1024)) / (slot.timings.decompress_ms / 1000.0)
+            if slot.timings.decompress_ms > 0
+            else 0.0
+        )
+        self._set_progress(
+            active=True,
+            operation="resume",
+            stage="criu_restore",
+            stage_label="Restoring game memory…",
+            stage_index=2,
+            stage_total=3,
+            compression_mb_per_sec=decomp_mbps,
+        )
         images_dir = Path(slot.images_dir)
         criu_plugins_dir = self.layer_build_dir / "criu_plugins"
         if criu_plugins_dir.is_dir():
@@ -633,6 +887,10 @@ class CriuGameSession:
                 or restore_res.get("error")
                 or ""
             )
+            # Clean up decompressed raw images so failed restores don't leak multi-GiB disk space
+            if images_dir.exists() and slot.archive_path and Path(slot.archive_path).is_file():
+                shutil.rmtree(images_dir, ignore_errors=True)
+            self._set_progress(active=False, stage="failed", stage_label="Resume failed during memory restore")
             return ResumeOutcome(
                 ok=False,
                 message=f"criu restore failed (rc={restore_res.get('returncode', -1)})",
@@ -660,6 +918,14 @@ class CriuGameSession:
         time.sleep(0.03)
 
         # 6. Send THAW to ALL frozen VK_LAYER_STEAM_QUICK_RESUME processes (rebuilds GPU stack + uploads VRAM)
+        self._set_progress(
+            active=True,
+            operation="resume",
+            stage="gpu_thaw",
+            stage_label="Restoring GPU state & display…",
+            stage_index=3,
+            stage_total=3,
+        )
         thaw_targets = list(self._frozen_layer_sockets) if self._frozen_layer_sockets else [self.ipc_socket]
         t_thaw0 = time.perf_counter()
         th = None
@@ -668,12 +934,18 @@ class CriuGameSession:
             try:
                 resp = c.thaw()
             except OSError as exc:
+                if images_dir.exists() and slot.archive_path and Path(slot.archive_path).is_file():
+                    shutil.rmtree(images_dir, ignore_errors=True)
+                self._set_progress(active=False, stage="failed", stage_label="Resume failed during GPU restore")
                 return ResumeOutcome(
                     ok=False,
                     message=f"Layer THAW IPC failed after restore on {sock_path.name}: {exc}",
                     timings=slot.timings,
                 )
             if resp.status != IpcStatus.OK or resp.layer_status is None or resp.layer_status.lifecycle_state != LifecycleState.RUNNING:
+                if images_dir.exists() and slot.archive_path and Path(slot.archive_path).is_file():
+                    shutil.rmtree(images_dir, ignore_errors=True)
+                self._set_progress(active=False, stage="failed", stage_label="Resume failed during GPU restore")
                 return ResumeOutcome(
                     ok=False,
                     message=f"Layer THAW failed on {sock_path.name} (status={resp.status.name})",
@@ -731,6 +1003,14 @@ class CriuGameSession:
 
         self.suspended_slot_id = None
         self.state = "RUNNING"
+        self._set_progress(
+            active=False,
+            operation="resume",
+            stage="done",
+            stage_label=f"Resumed in {slot.timings.total_resume_ms / 1000.0:.2f}s",
+            stage_index=3,
+            stage_total=3,
+        )
 
         return ResumeOutcome(
             ok=True,
@@ -741,17 +1021,30 @@ class CriuGameSession:
             window_ids_shown=shown_wins,
         )
 
-    def terminate(self) -> None:
+    def terminate(self, store: Optional[SnapshotStore] = None, discard_slot: bool = False) -> None:
         if self.state == "CLOSED":
             return
         self.state = "CLOSED"
-        # Preserve latest logs for debugging if session exited unexpectedly
+        if discard_slot and store is not None and self.suspended_slot_id:
+            try:
+                store.discard_slot(self.suspended_slot_id)
+            except OSError:
+                pass
+            self.suspended_slot_id = None
+        # Preserve latest logs to BOTH /tmp and persistent ~/.local/share/steam-quick-resume/logs/
+        # so diagnostics survive unexpected crashes and hard reboots!
         try:
+            plog_dir = get_persistent_log_dir()
+            stamp = time.strftime("%Y%m%d-%H%M%S")
             if self.game_log.is_file():
                 shutil.copy2(self.game_log, Path("/tmp/sleepymachine-last-game.log"))
+                shutil.copy2(self.game_log, plog_dir / f"session-{self.app_id}-{stamp}-game.log")
             wlog = self.session_dir / "wrapper.log"
             if wlog.is_file():
                 shutil.copy2(wlog, Path("/tmp/sleepymachine-last-wrapper.log"))
+                if self.persistent_log_path is None:
+                    shutil.copy2(wlog, plog_dir / f"session-{self.app_id}-{stamp}.log")
+            prune_old_logs(plog_dir, keep_latest=30)
         except OSError:
             pass
         if self.pid > 0 and is_pid_alive(self.pid):

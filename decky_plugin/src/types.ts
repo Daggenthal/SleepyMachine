@@ -58,6 +58,101 @@ export interface StageTimingsMs {
   total_resume_ms: number;
 }
 
+export interface OperationProgress {
+  active: boolean;
+  operation: "suspend" | "resume" | "" | string;
+  stage: string;
+  stage_label: string;
+  stage_index: number;
+  stage_total: number;
+  started_at: number;
+  est_total_sec: number;
+  elapsed_sec: number;
+  eta_sec: number;
+  progress_pct: number;
+  vram_bytes: number;
+  raw_bytes: number;
+  compressed_bytes: number;
+  compression_mb_per_sec: number;
+}
+
+export interface RemoteSessionInfo {
+  ok: boolean;
+  session_id: string;
+  sock_path: string;
+  title: string;
+  app_id: string;
+  cwd: string;
+  pid: number;
+  ns_pid: number;
+  state: "RUNNING" | "SUSPENDING" | "SUSPENDED" | "CLOSED" | string;
+  ipc_socket: string;
+  suspended_slot_id: string | null;
+  slot_raw_bytes: number;
+  slot_compressed_bytes: number;
+  slot_vram_evicted_bytes: number;
+  compression_mb_per_sec: number;
+  suspended_at_wall: number;
+  game_on_microsd: boolean;
+  op_progress?: OperationProgress;
+  persistent_log_path: string;
+  sentinel_pid: number;
+  last_suspend: RemoteOperationResult | null;
+  last_resume: RemoteOperationResult | null;
+}
+
+export interface RemoteOperationResult {
+  ok: boolean;
+  message: string;
+  pid?: number;
+  process_exited?: boolean;
+  first_frame_ms?: number;
+  vram_evicted_bytes?: number;
+  raw_bytes?: number;
+  compressed_bytes?: number;
+  compression_ratio?: number;
+  timings?: StageTimingsMs;
+  error_detail?: string;
+}
+
+export interface SystemHealthInfo {
+  fan_control_present: boolean;
+  fan_control_healthy: boolean;
+  fan_control_detail: string;
+  cpu_temp_c: number | null;
+  gpu_jxn_temp_c: number | null;
+  gpu_mem_temp_c: number | null;
+  fan_rpm: number | null;
+  warnings: string[];
+  critical: boolean;
+  orphaned_slots: string[];
+  orphaned_reclaimable_bytes: number;
+  persistent_log_dir: string;
+}
+
+export interface ResumePreflightResult {
+  allowed: boolean;
+  reasons: string[];
+  conflict: {
+    has_running_conflict: boolean;
+    reason: string;
+  };
+  memory: {
+    allowed: boolean;
+    warning: string | null;
+    reason: string;
+    required_bytes: number;
+    ram_available_bytes: number;
+    swap_free_bytes: number;
+  };
+  health: SystemHealthInfo;
+}
+
+export interface OrphanCleanupResult {
+  orphaned_slot_ids: string[];
+  total_reclaimable_bytes: number;
+}
+
 export interface SnapshotSlot {
   slot_id: string;
   app_id: string;
@@ -117,8 +212,10 @@ export interface RunningHookedGame {
 export interface DashboardState {
   memory: SystemMemorySnapshot;
   storage: DriveInfo;
+  health?: SystemHealthInfo;
   config: DaemonConfig;
   slots: SlotListResponse;
+  remote_sessions?: RemoteSessionInfo[];
   running_games: RunningHookedGame[];
 }
 
@@ -127,8 +224,10 @@ export interface DiagnosticsInfo {
   layer_installed: boolean;
   tools: Record<string, string | null>;
   snapshot_dir: string;
+  health?: SystemHealthInfo;
   memory: SystemMemorySnapshot;
   storage: DriveInfo;
+  remote_sessions?: RemoteSessionInfo[];
   running_games: RunningHookedGame[];
 }
 
@@ -161,11 +260,29 @@ export function formatMs(ms: number): string {
 }
 
 export function formatRelativeAge(createdWallSeconds: number): string {
+  if (!Number.isFinite(createdWallSeconds) || createdWallSeconds <= 0) return "just now";
   const delta = Math.max(0, Math.floor(Date.now() / 1000 - createdWallSeconds));
   if (delta < 60) return `${delta}s ago`;
   if (delta < 3600) return `${Math.floor(delta / 60)}m ago`;
   if (delta < 86400) return `${Math.floor(delta / 3600)}h ago`;
   return `${Math.floor(delta / 86400)}d ago`;
+}
+
+export function formatSuspendedTimestamp(wallSeconds: number): string {
+  if (!Number.isFinite(wallSeconds) || wallSeconds <= 0) return "Suspended";
+  const rel = formatRelativeAge(wallSeconds);
+  const dt = new Date(wallSeconds * 1000);
+  const timeStr = dt.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  const now = new Date();
+  const sameDay =
+    dt.getFullYear() === now.getFullYear() &&
+    dt.getMonth() === now.getMonth() &&
+    dt.getDate() === now.getDate();
+  if (sameDay) {
+    return `${rel} • ${timeStr}`;
+  }
+  const dateStr = dt.toLocaleDateString([], { month: "short", day: "numeric" });
+  return `${dateStr}, ${timeStr} (${rel})`;
 }
 
 export function bytesToGiB(bytes: number): number {

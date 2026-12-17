@@ -56,7 +56,9 @@ struct DeviceDispatchTable {
     PFN_vkAllocateMemory AllocateMemory = nullptr;
     PFN_vkFreeMemory FreeMemory = nullptr;
     PFN_vkMapMemory MapMemory = nullptr;
+    PFN_vkMapMemory2KHR MapMemory2 = nullptr;
     PFN_vkUnmapMemory UnmapMemory = nullptr;
+    PFN_vkUnmapMemory2KHR UnmapMemory2 = nullptr;
     PFN_vkFlushMappedMemoryRanges FlushMappedMemoryRanges = nullptr;
     PFN_vkInvalidateMappedMemoryRanges InvalidateMappedMemoryRanges = nullptr;
     PFN_vkQueueSubmit QueueSubmit = nullptr;
@@ -84,11 +86,13 @@ struct DeviceDispatchTable {
     PFN_vkCreateFramebuffer CreateFramebuffer = nullptr;
     PFN_vkDestroyFramebuffer DestroyFramebuffer = nullptr;
     PFN_vkCreateRenderPass CreateRenderPass = nullptr;
+    PFN_vkCreateRenderPass2 CreateRenderPass2 = nullptr;
     PFN_vkDestroyRenderPass DestroyRenderPass = nullptr;
     PFN_vkCreateShaderModule CreateShaderModule = nullptr;
     PFN_vkDestroyShaderModule DestroyShaderModule = nullptr;
     PFN_vkCreatePipelineCache CreatePipelineCache = nullptr;
     PFN_vkDestroyPipelineCache DestroyPipelineCache = nullptr;
+    PFN_vkGetPipelineCacheData GetPipelineCacheData = nullptr;
     PFN_vkCreatePipelineLayout CreatePipelineLayout = nullptr;
     PFN_vkDestroyPipelineLayout DestroyPipelineLayout = nullptr;
     PFN_vkCreateGraphicsPipelines CreateGraphicsPipelines = nullptr;
@@ -96,6 +100,13 @@ struct DeviceDispatchTable {
     PFN_vkDestroyPipeline DestroyPipeline = nullptr;
     PFN_vkCreateDescriptorSetLayout CreateDescriptorSetLayout = nullptr;
     PFN_vkDestroyDescriptorSetLayout DestroyDescriptorSetLayout = nullptr;
+    PFN_vkCreateDescriptorUpdateTemplate CreateDescriptorUpdateTemplate = nullptr;
+    PFN_vkDestroyDescriptorUpdateTemplate DestroyDescriptorUpdateTemplate = nullptr;
+    PFN_vkUpdateDescriptorSetWithTemplate UpdateDescriptorSetWithTemplate = nullptr;
+    PFN_vkCreatePrivateDataSlot CreatePrivateDataSlot = nullptr;
+    PFN_vkDestroyPrivateDataSlot DestroyPrivateDataSlot = nullptr;
+    PFN_vkSetPrivateData SetPrivateData = nullptr;
+    PFN_vkGetPrivateData GetPrivateData = nullptr;
     PFN_vkCreateDescriptorPool CreateDescriptorPool = nullptr;
     PFN_vkDestroyDescriptorPool DestroyDescriptorPool = nullptr;
     PFN_vkAllocateDescriptorSets AllocateDescriptorSets = nullptr;
@@ -208,6 +219,8 @@ struct MemoryAllocationRecord {
     // same virtual address with full native hardware performance.
     bool is_mapped = false;
     void* real_mapped_ptr = nullptr;
+    void* placed_address = nullptr;
+    VkMemoryMapFlags map_flags = 0;
     void* direct_alias_ptr = nullptr;
     size_t direct_alias_len = 0;
     void* shadow_ptr = nullptr;
@@ -292,10 +305,14 @@ struct DeviceData {
     std::unordered_map<VkDescriptorPool, DescriptorPoolRecord> descriptor_pools;
     std::unordered_map<VkDescriptorSet, DescriptorSetRecord> descriptor_sets;
     std::unordered_map<VkDescriptorSetLayout, DescriptorSetLayoutRecord> descriptor_set_layouts;
+    std::unordered_map<VkDescriptorUpdateTemplate, DescriptorUpdateTemplateRecord> descriptor_update_templates;
+    std::unordered_map<VkPrivateDataSlot, PrivateDataSlotRecord> private_data_slots;
     std::unordered_map<VkPipeline, PipelineRecord> pipelines;
     std::unordered_map<VkPipelineLayout, PipelineLayoutRecord> pipeline_layouts;
     std::unordered_map<VkPipelineCache, PipelineCacheRecord> pipeline_caches;
     std::unordered_map<VkShaderModule, ShaderModuleRecord> shader_modules;
+    // Weak-ptr deduplication table for SPIR-V blobs shared across thousands of UE5/VKD3D pipelines
+    std::unordered_map<uint64_t, std::weak_ptr<const std::vector<uint32_t>>> spirv_dedup_cache;
     std::unordered_map<VkRenderPass, RenderPassRecord> render_passes;
     std::unordered_map<VkFramebuffer, FramebufferRecord> framebuffers;
     std::unordered_map<VkImageView, ImageViewRecord> image_views;
@@ -581,6 +598,9 @@ VKAPI_ATTR void VKAPI_CALL hook_vkDestroyShaderModule(
 VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateRenderPass(
     VkDevice device, const VkRenderPassCreateInfo* pCreateInfo,
     const VkAllocationCallbacks* pAllocator, VkRenderPass* pRenderPass);
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateRenderPass2(
+    VkDevice device, const VkRenderPassCreateInfo2* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkRenderPass* pRenderPass);
 VKAPI_ATTR void VKAPI_CALL hook_vkDestroyRenderPass(
     VkDevice device, VkRenderPass renderPass, const VkAllocationCallbacks* pAllocator);
 
@@ -595,6 +615,25 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateDescriptorSetLayout(
     const VkAllocationCallbacks* pAllocator, VkDescriptorSetLayout* pSetLayout);
 VKAPI_ATTR void VKAPI_CALL hook_vkDestroyDescriptorSetLayout(
     VkDevice device, VkDescriptorSetLayout descriptorSetLayout, const VkAllocationCallbacks* pAllocator);
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateDescriptorUpdateTemplate(
+    VkDevice device, const VkDescriptorUpdateTemplateCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkDescriptorUpdateTemplate* pDescriptorUpdateTemplate);
+VKAPI_ATTR void VKAPI_CALL hook_vkDestroyDescriptorUpdateTemplate(
+    VkDevice device, VkDescriptorUpdateTemplate descriptorUpdateTemplate, const VkAllocationCallbacks* pAllocator);
+VKAPI_ATTR void VKAPI_CALL hook_vkUpdateDescriptorSetWithTemplate(
+    VkDevice device, VkDescriptorSet descriptorSet, VkDescriptorUpdateTemplate descriptorUpdateTemplate,
+    const void* pData);
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreatePrivateDataSlot(
+    VkDevice device, const VkPrivateDataSlotCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkPrivateDataSlot* pPrivateDataSlot);
+VKAPI_ATTR void VKAPI_CALL hook_vkDestroyPrivateDataSlot(
+    VkDevice device, VkPrivateDataSlot privateDataSlot, const VkAllocationCallbacks* pAllocator);
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkSetPrivateData(
+    VkDevice device, VkObjectType objectType, uint64_t objectHandle,
+    VkPrivateDataSlot privateDataSlot, uint64_t data);
+VKAPI_ATTR void VKAPI_CALL hook_vkGetPrivateData(
+    VkDevice device, VkObjectType objectType, uint64_t objectHandle,
+    VkPrivateDataSlot privateDataSlot, uint64_t* pData);
 
 VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreatePipelineLayout(
     VkDevice device, const VkPipelineLayoutCreateInfo* pCreateInfo,

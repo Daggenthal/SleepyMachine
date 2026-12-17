@@ -4,6 +4,72 @@
 #include <vulkan/vk_layer.h>
 #include <vulkan/vulkan.h>
 
+// ABI-compatible fallbacks when building against Vulkan 1.3 headers for Vulkan 1.4 / RADV hosts
+#ifndef VK_EXT_map_memory_placed
+#define VK_EXT_map_memory_placed 1
+#define VK_MEMORY_MAP_PLACED_BIT_EXT 0x00000001u
+#define VK_MEMORY_UNMAP_RESERVE_BIT_EXT 0x00000001u
+static constexpr VkStructureType VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_FEATURES_EXT =
+    static_cast<VkStructureType>(1000272000);
+static constexpr VkStructureType VK_STRUCTURE_TYPE_MEMORY_MAP_PLACED_INFO_EXT =
+    static_cast<VkStructureType>(1000272002);
+typedef struct VkPhysicalDeviceMapMemoryPlacedFeaturesEXT {
+    VkStructureType sType;
+    void* pNext;
+    VkBool32 memoryMapPlaced;
+    VkBool32 memoryMapRangePlaced;
+    VkBool32 memoryUnmapReserve;
+} VkPhysicalDeviceMapMemoryPlacedFeaturesEXT;
+typedef struct VkMemoryMapPlacedInfoEXT {
+    VkStructureType sType;
+    const void* pNext;
+    void* pPlacedAddress;
+} VkMemoryMapPlacedInfoEXT;
+#endif
+
+#ifndef VK_VERSION_1_4
+static constexpr VkStructureType VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES =
+    static_cast<VkStructureType>(55);
+typedef struct VkPhysicalDeviceVulkan14Features {
+    VkStructureType sType;
+    void* pNext;
+    VkBool32 globalPriorityQuery;
+    VkBool32 shaderSubgroupRotate;
+    VkBool32 shaderSubgroupRotateClustered;
+    VkBool32 shaderFloatControls2;
+    VkBool32 shaderExpectAssume;
+    VkBool32 rectangularLines;
+    VkBool32 bresenhamLines;
+    VkBool32 smoothLines;
+    VkBool32 stippledRectangularLines;
+    VkBool32 stippledBresenhamLines;
+    VkBool32 stippledSmoothLines;
+    VkBool32 vertexAttributeInstanceRateDivisor;
+    VkBool32 vertexAttributeInstanceRateZeroDivisor;
+    VkBool32 indexTypeUint8;
+    VkBool32 dynamicRenderingLocalRead;
+    VkBool32 maintenance5;
+    VkBool32 maintenance6;
+    VkBool32 pipelineProtectedAccess;
+    VkBool32 pipelineRobustness;
+    VkBool32 hostImageCopy;
+    VkBool32 pushDescriptor;
+} VkPhysicalDeviceVulkan14Features;
+#endif
+
+#ifndef VK_EXT_shader_module_identifier
+#define VK_EXT_shader_module_identifier 1
+#define VK_MAX_SHADER_MODULE_IDENTIFIER_SIZE_EXT 32U
+static constexpr VkStructureType VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_MODULE_IDENTIFIER_CREATE_INFO_EXT =
+    static_cast<VkStructureType>(1000462002);
+typedef struct VkPipelineShaderStageModuleIdentifierCreateInfoEXT {
+    VkStructureType sType;
+    const void* pNext;
+    uint32_t identifierSize;
+    const uint8_t* pIdentifier;
+} VkPipelineShaderStageModuleIdentifierCreateInfoEXT;
+#endif
+
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -124,6 +190,8 @@ struct WrappedCommandBuffer {
 
     bool is_recording = false;
     bool has_recorded_stream = false;
+    bool replayable = false;
+    bool inside_render_pass = false;
     VkCommandBufferUsageFlags begin_flags = 0;
     std::vector<RecordedCmd> recorded_cmds;
     std::vector<std::function<void(DeviceData&, VkCommandBuffer)>> replay_ops;
@@ -199,7 +267,7 @@ struct ShaderModuleRecord {
     VkShaderModule app_handle = VK_NULL_HANDLE;
     VkShaderModule real_handle = VK_NULL_HANDLE;
     VkShaderModuleCreateFlags flags = 0;
-    std::vector<uint32_t> code;
+    std::shared_ptr<const std::vector<uint32_t>> code;
 };
 
 struct SubpassRecord {
@@ -213,13 +281,32 @@ struct SubpassRecord {
     std::vector<uint32_t> preserve_attachments;
 };
 
+struct SubpassRecord2 {
+    VkSubpassDescriptionFlags flags = 0;
+    VkPipelineBindPoint bind_point = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    uint32_t view_mask = 0;
+    std::vector<VkAttachmentReference2> input_attachments;
+    std::vector<VkAttachmentReference2> color_attachments;
+    std::vector<VkAttachmentReference2> resolve_attachments;
+    bool has_depth_stencil = false;
+    VkAttachmentReference2 depth_stencil_attachment{};
+    std::vector<uint32_t> preserve_attachments;
+};
+
 struct RenderPassRecord {
     VkRenderPass app_handle = VK_NULL_HANDLE;
     VkRenderPass real_handle = VK_NULL_HANDLE;
+    bool is_v2 = false;
     VkRenderPassCreateFlags flags = 0;
     std::vector<VkAttachmentDescription> attachments;
     std::vector<SubpassRecord> subpasses;
     std::vector<VkSubpassDependency> dependencies;
+
+    // Vulkan 1.2 vkCreateRenderPass2 state
+    std::vector<VkAttachmentDescription2> attachments2;
+    std::vector<SubpassRecord2> subpasses2;
+    std::vector<VkSubpassDependency2> dependencies2;
+    std::vector<uint32_t> correlated_view_masks;
 };
 
 struct FramebufferRecord {
@@ -243,6 +330,23 @@ struct DescriptorSetLayoutRecord {
     VkDescriptorSetLayout real_handle = VK_NULL_HANDLE;
     VkDescriptorSetLayoutCreateFlags flags = 0;
     std::vector<DescriptorSetLayoutBindingRecord> bindings;
+    std::vector<VkDescriptorBindingFlags> binding_flags;
+    std::vector<std::vector<VkDescriptorType>> mutable_type_lists;
+};
+
+struct DescriptorUpdateTemplateRecord {
+    VkDescriptorUpdateTemplate app_handle = VK_NULL_HANDLE;
+    VkDescriptorUpdateTemplate real_handle = VK_NULL_HANDLE;
+    VkDescriptorUpdateTemplateCreateInfo create_info{};
+    std::vector<VkDescriptorUpdateTemplateEntry> entries;
+};
+
+struct PrivateDataSlotRecord {
+    VkPrivateDataSlot app_handle = VK_NULL_HANDLE;
+    VkPrivateDataSlot real_handle = VK_NULL_HANDLE;
+    VkPrivateDataSlotCreateFlags flags = 0;
+    // Keyed by (objectType, app-facing objectHandle) so values survive THAW
+    std::unordered_map<uint64_t, std::unordered_map<uint32_t, uint64_t>> data_by_handle;
 };
 
 struct PipelineLayoutRecord {
@@ -257,13 +361,20 @@ struct PipelineCacheRecord {
     VkPipelineCache app_handle = VK_NULL_HANDLE;
     VkPipelineCache real_handle = VK_NULL_HANDLE;
     VkPipelineCacheCreateFlags flags = 0;
+    std::vector<uint8_t> cache_data; // Snapshotted via vkGetPipelineCacheData on FREEZE, restored on THAW
 };
 
 struct ShaderStageRecord {
     VkPipelineShaderStageCreateFlags flags = 0;
     VkShaderStageFlagBits stage = VK_SHADER_STAGE_VERTEX_BIT;
     VkShaderModule module = VK_NULL_HANDLE;
-    std::vector<uint32_t> spirv_code; // Snapshot SPIR-V in case app destroyed VkShaderModule after pipeline creation
+    // Shared/deduplicated SPIR-V snapshot in case app destroyed VkShaderModule or passed inline SPIR-V
+    std::shared_ptr<const std::vector<uint32_t>> spirv_code;
+    // VK_EXT_shader_module_identifier hash used by VKD3D-Proton / Fossilize cached pipelines
+    std::vector<uint8_t> module_identifier;
+    // VK_EXT_subgroup_size_control / Vulkan 1.3 required subgroup size (Wave32/Wave64)
+    bool has_required_subgroup_size = false;
+    uint32_t required_subgroup_size = 0;
     std::string entry_name;
     bool has_specialization = false;
     std::vector<VkSpecializationMapEntry> spec_entries;
@@ -341,6 +452,9 @@ struct DescriptorPoolRecord {
     VkDescriptorPoolCreateFlags flags = 0;
     uint32_t max_sets = 0;
     std::vector<VkDescriptorPoolSize> pool_sizes;
+    std::vector<std::vector<VkDescriptorType>> mutable_type_lists;
+    bool has_inline_ub_info = false;
+    uint32_t max_inline_ub_bindings = 0;
 };
 
 struct DescriptorWriteRecord {
@@ -351,6 +465,7 @@ struct DescriptorWriteRecord {
     std::vector<VkDescriptorImageInfo> image_infos;
     std::vector<VkDescriptorBufferInfo> buffer_infos;
     std::vector<VkBufferView> texel_buffer_views;
+    std::vector<uint8_t> inline_uniform_data;
 };
 
 struct DescriptorSetRecord {
@@ -358,6 +473,8 @@ struct DescriptorSetRecord {
     VkDescriptorSet real_handle = VK_NULL_HANDLE;
     VkDescriptorPool pool = VK_NULL_HANDLE;
     VkDescriptorSetLayout layout = VK_NULL_HANDLE;
+    bool has_variable_count = false;
+    uint32_t variable_descriptor_count = 0;
     std::vector<DescriptorWriteRecord> writes;
 };
 

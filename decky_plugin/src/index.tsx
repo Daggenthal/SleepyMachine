@@ -1,14 +1,16 @@
 /**
- * SteamOS Quick Resume — Decky Loader Quick Access Menu (QAM) Plugin UI.
+ * SleepyMachine (SteamOS Quick Resume) — Decky Loader Quick Access Menu (QAM) Plugin UI.
  *
  * Features:
- *  - Active game discovery via VK_LAYER_STEAM_QUICK_RESUME IPC with Anti-Cheat Guardrail
- *    and non-Express MicroSD install detection.
- *  - Suspended game slots with Resume / Discard controls and live NVMe quota usage bar.
- *  - User-configurable NVMe disk space allocation slider enforcing dynamic [min, max] bounds.
- *  - On-demand 64 MiB sequential read/write storage speed check with estimated resume times.
- *  - Persistent Developer Options toggle surfacing per-stage freeze/resume timings,
- *    compression ratios, live GPU VRAM/GTT & RAM telemetry, open DRM fds, and toolchain health.
+ *  - Gaming Mode UI integration: relabels Steam's "Play" button to "Resume" on suspended games,
+ *    shows a header pill with suspend timestamp + NVMe size, and overlays `🌙 Suspended` badges
+ *    on Library / Home game tiles.
+ *  - Live Suspend / Resume progress bar with plain-English stage labels, elapsed time, ETA
+ *    countdown, and compression throughput (MB/s) so large games never look frozen or crashed.
+ *  - Pre-flight safety checkpoints: thermal/fan-control health monitor, RAM headroom check,
+ *    same-AppID / Proton wineserver conflict guard, Anti-Cheat Guardrail, and 1-click orphan cleanup.
+ *  - Internal NVMe storage guidance, MicroSD awareness, dynamic NVMe quota slider, codec choice,
+ *    disk speed check, and Developer Options telemetry.
  */
 
 import { definePlugin, toaster } from "@decky/api";
@@ -22,34 +24,52 @@ import {
   staticClasses,
 } from "@decky/ui";
 import { FC, useCallback, useEffect, useState } from "react";
-import { FaBolt, FaHdd, FaPlay, FaPause, FaShieldAlt, FaTrash, FaWrench } from "react-icons/fa";
+import {
+  FaBolt,
+  FaExclamationTriangle,
+  FaHdd,
+  FaMoon,
+  FaPause,
+  FaPlay,
+  FaShieldAlt,
+  FaTrash,
+  FaWrench,
+} from "react-icons/fa";
 
 import {
+  checkResumePreflight,
+  cleanupOrphanedSnapshots,
+  discardRemoteSession,
   discardSlot,
   getDashboard,
   getDiagnostics,
+  resumeRemoteSession,
   resumeSlot,
   runDiskBenchmark,
   setConfig,
   suspendGame,
+  suspendRemoteSession,
 } from "./api";
+import { installSteamPatches, suspendedStore, uninstallSteamPatches } from "./steamPatches";
 import {
   DashboardState,
   DiagnosticsInfo,
   DiskBenchmarkResult,
-  OperationResult,
+  OperationProgress,
+  RemoteOperationResult,
+  RemoteSessionInfo,
   RunningHookedGame,
   SnapshotSlot,
   StageTimingsMs,
   bytesToGiB,
   formatBytes,
   formatMs,
-  formatRelativeAge,
+  formatSuspendedTimestamp,
   giBToBytes,
 } from "./types";
 
 const CODEC_OPTIONS = [
-  { data: "zstd-1", label: "Zstd-1 (Balanced — ~3-10x smaller)" },
+  { data: "zstd-1", label: "Zstd-1 (Balanced — ~2.5-4.5x smaller)" },
   { data: "lz4", label: "LZ4 (Fastest — minimal CPU)" },
 ];
 
@@ -73,6 +93,31 @@ const TimingRow: FC<{ label: string; value: string; highlight?: boolean }> = ({
   </div>
 );
 
+const ProgressBar: FC<{ ratio: number; color?: string }> = ({ ratio, color = "#1a9fff" }) => {
+  const pct = Math.max(0, Math.min(100, ratio * 100));
+  return (
+    <div
+      style={{
+        width: "100%",
+        height: "6px",
+        borderRadius: "3px",
+        background: "rgba(255, 255, 255, 0.12)",
+        overflow: "hidden",
+        marginTop: "4px",
+      }}
+    >
+      <div
+        style={{
+          width: `${pct}%`,
+          height: "100%",
+          background: color,
+          transition: "width 0.25s ease",
+        }}
+      />
+    </div>
+  );
+};
+
 const StageTimingsCard: FC<{ timings: StageTimingsMs; title?: string }> = ({ timings, title }) => (
   <div
     style={{
@@ -90,19 +135,19 @@ const StageTimingsCard: FC<{ timings: StageTimingsMs; title?: string }> = ({ tim
     )}
     {timings.total_suspend_ms > 0 && (
       <>
-        <TimingRow label="VRAM Eviction (FREEZE)" value={formatMs(timings.freeze_ms)} />
-        <TimingRow label="CRIU Dump" value={formatMs(timings.criu_dump_ms)} />
-        <TimingRow label="Snapshot Compress" value={formatMs(timings.compress_ms)} />
+        <TimingRow label="GPU State Save (FREEZE)" value={formatMs(timings.freeze_ms)} />
+        <TimingRow label="Memory Dump (CRIU)" value={formatMs(timings.criu_dump_ms)} />
+        <TimingRow label="NVMe Compression" value={formatMs(timings.compress_ms)} />
         <TimingRow label="Total Suspend" value={formatMs(timings.total_suspend_ms)} highlight />
       </>
     )}
     {timings.total_resume_ms > 0 && (
       <div style={{ marginTop: timings.total_suspend_ms > 0 ? "4px" : "0px" }}>
-        <TimingRow label="Snapshot Decompress" value={formatMs(timings.decompress_ms)} />
-        <TimingRow label="CRIU Restore + TimeSync" value={formatMs(timings.criu_restore_ms)} />
-        <TimingRow label="VRAM Upload (THAW)" value={formatMs(timings.thaw_ms)} />
+        <TimingRow label="NVMe Decompress" value={formatMs(timings.decompress_ms)} />
+        <TimingRow label="Memory Restore + Clock Sync" value={formatMs(timings.criu_restore_ms)} />
+        <TimingRow label="GPU State Restore (THAW)" value={formatMs(timings.thaw_ms)} />
         <TimingRow
-          label="Total Resume (Time to Play)"
+          label="Total Resume"
           value={formatMs(timings.total_resume_ms)}
           highlight
         />
@@ -111,27 +156,58 @@ const StageTimingsCard: FC<{ timings: StageTimingsMs; title?: string }> = ({ tim
   </div>
 );
 
-const ProgressBar: FC<{ ratio: number; color?: string }> = ({ ratio, color = "#1a9fff" }) => {
-  const pct = Math.max(0, Math.min(100, ratio * 100));
+const LiveProgressCard: FC<{ title: string; progress: OperationProgress }> = ({ title, progress }) => {
+  const isSuspend = progress.operation === "suspend";
+  const pct = Math.max(2, Math.min(99, progress.progress_pct || 5));
+  const etaText =
+    progress.eta_sec > 0 ? `~${Math.ceil(progress.eta_sec)}s left` : "finishing…";
+
   return (
     <div
       style={{
         width: "100%",
-        height: "6px",
-        borderRadius: "3px",
-        background: "rgba(255, 255, 255, 0.14)",
-        overflow: "hidden",
-        marginTop: "4px",
+        padding: "8px 10px",
+        borderRadius: "8px",
+        background: "rgba(251, 191, 36, 0.14)",
+        border: "1px solid rgba(251, 191, 36, 0.55)",
       }}
     >
       <div
         style={{
-          width: `${pct.toFixed(1)}%`,
-          height: "100%",
-          background: color,
-          transition: "width 0.2s ease",
+          display: "flex",
+          justifyContent: "space-between",
+          alignItems: "center",
+          fontSize: "12px",
+          fontWeight: 700,
+          color: "#fde68a",
         }}
-      />
+      >
+        <span>
+          {isSuspend ? "⏳ Suspending" : "⚡ Resuming"} {title}
+        </span>
+        <span>{pct}%</span>
+      </div>
+      <div style={{ fontSize: "11px", color: "#f3f4f6", marginTop: "3px" }}>
+        Step {progress.stage_index || 1}/{progress.stage_total || 3}: {progress.stage_label}
+      </div>
+      <ProgressBar ratio={pct / 100} color="#f59e0b" />
+      <div
+        style={{
+          display: "flex",
+          justifyContent: "space-between",
+          fontSize: "10px",
+          color: "#d1d5db",
+          marginTop: "4px",
+        }}
+      >
+        <span>
+          Elapsed {progress.elapsed_sec.toFixed(1)}s • {etaText}
+          {progress.compression_mb_per_sec > 0
+            ? ` • ${progress.compression_mb_per_sec.toFixed(0)} MB/s`
+            : ""}
+        </span>
+        <span>Do not force-close</span>
+      </div>
     </div>
   );
 };
@@ -141,26 +217,28 @@ const QuickResumeContent: FC = () => {
   const [diagnostics, setDiagnostics] = useState<DiagnosticsInfo | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [busyAction, setBusyAction] = useState<string | null>(null);
-  const [quotaSliderGiB, setQuotaSliderGiB] = useState<number>(40);
-  const [lastOpResult, setLastOpResult] = useState<OperationResult | null>(null);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [benchmarking, setBenchmarking] = useState<boolean>(false);
+  const [lastTimings, setLastTimings] = useState<{
+    ok: boolean;
+    timings?: StageTimingsMs | null;
+  } | null>(null);
+  const [quotaSliderGiB, setQuotaSliderGiB] = useState<number>(32);
 
-  const refresh = useCallback(async (includeDiag = false) => {
+  const refresh = useCallback(async (includeDiagnostics = false) => {
     try {
-      const data = await getDashboard();
-      setDashboard(data);
-      const minGiB = Math.max(4, bytesToGiB(data.storage.min_quota_bytes));
-      const maxGiB = Math.max(minGiB, bytesToGiB(data.storage.max_quota_bytes));
-      const currentGiB = bytesToGiB(data.config.quota_bytes);
-      setQuotaSliderGiB(Math.min(maxGiB, Math.max(minGiB, currentGiB)));
-      setErrorMsg(null);
-
-      if (includeDiag || data.config.developer_options_enabled) {
+      const dash = await getDashboard();
+      setDashboard(dash);
+      suspendedStore.updateFromRemoteSessions(dash.remote_sessions);
+      setQuotaSliderGiB(bytesToGiB(dash.config.quota_bytes));
+      if (includeDiagnostics || dash.config.developer_options_enabled) {
         const diag = await getDiagnostics();
         setDiagnostics(diag);
       }
     } catch (err) {
-      setErrorMsg(`Backend error: ${String(err)}`);
+      toaster.toast({
+        title: "SleepyMachine",
+        body: `Failed to query daemon: ${String(err)}`,
+      });
     } finally {
       setLoading(false);
     }
@@ -168,20 +246,118 @@ const QuickResumeContent: FC = () => {
 
   useEffect(() => {
     void refresh(false);
-    const interval = window.setInterval(() => {
-      void refresh(false);
-    }, 5000);
-    return () => window.clearInterval(interval);
   }, [refresh]);
 
-  const handleSuspend = async (game: RunningHookedGame) => {
-    if (!game.anticheat_allowed) {
+  // Fast 600ms poll whenever a Suspend/Resume operation is active so progress bar & ETA animate smoothly!
+  const activeProgressSessions = (dashboard?.remote_sessions ?? []).filter(
+    (s) => s.state === "SUSPENDING" || Boolean(s.op_progress?.active)
+  );
+  const needsFastPoll = Boolean(busyAction) || activeProgressSessions.length > 0;
+
+  useEffect(() => {
+    const ms = needsFastPoll ? 600 : 4000;
+    const id = window.setInterval(() => {
+      void refresh(false);
+    }, ms);
+    return () => window.clearInterval(id);
+  }, [needsFastPoll, refresh]);
+
+  const handleSuspendRemote = async (sess: RemoteSessionInfo) => {
+    setBusyAction(`suspend:${sess.sock_path}`);
+    toaster.toast({
+      title: "🌙 Suspending Game",
+      body: `Saving ${sess.title} to NVMe — please wait, do not force-close.`,
+    });
+    try {
+      const codec = dashboard?.config.compression ?? "zstd-1";
+      const res: RemoteOperationResult = await suspendRemoteSession(sess.sock_path, codec);
+      setLastTimings({ ok: res.ok, timings: res.timings });
+      const mbps =
+        res.raw_bytes && res.timings?.compress_ms
+          ? ` • ${Math.round(res.raw_bytes / 1048576 / (res.timings.compress_ms / 1000))} MB/s`
+          : "";
       toaster.toast({
-        title: "Quick Resume Blocked",
-        body: game.anticheat_reason,
+        title: res.ok ? "🌙 Game Suspended" : "Suspend Failed",
+        body: res.ok
+          ? `${sess.title} saved (${formatBytes(res.compressed_bytes ?? 0)}${mbps}). Safe to switch games!`
+          : res.message,
       });
-      return;
+    } catch (err) {
+      toaster.toast({ title: "Suspend Error", body: String(err) });
+    } finally {
+      setBusyAction(null);
+      await refresh(Boolean(dashboard?.config.developer_options_enabled));
     }
+  };
+
+  const handleResumeRemote = async (sess: RemoteSessionInfo) => {
+    setBusyAction(`resume:${sess.sock_path}`);
+    try {
+      // Pre-flight safety checkpoint (same-AppID conflict, RAM headroom, fan-control health)
+      const pre = await checkResumePreflight(
+        sess.app_id,
+        sess.slot_raw_bytes || 0,
+        sess.sock_path
+      );
+      if (!pre.allowed) {
+        toaster.toast({
+          title: "Resume Blocked (Safety Check)",
+          body: pre.reasons[0] || "Pre-flight safety check failed.",
+        });
+        return;
+      }
+
+      toaster.toast({
+        title: "⚡ Resuming Game",
+        body: `Restoring ${sess.title} from NVMe…`,
+      });
+      const res: RemoteOperationResult = await resumeRemoteSession(sess.sock_path);
+      setLastTimings({ ok: res.ok, timings: res.timings });
+      toaster.toast({
+        title: res.ok ? "⚡ Game Resumed" : "Resume Failed",
+        body: res.message,
+      });
+    } catch (err) {
+      toaster.toast({ title: "Resume Error", body: String(err) });
+    } finally {
+      setBusyAction(null);
+      await refresh(Boolean(dashboard?.config.developer_options_enabled));
+    }
+  };
+
+  const handleDiscardRemote = async (sess: RemoteSessionInfo) => {
+    setBusyAction(`discard:${sess.sock_path}`);
+    try {
+      const res = await discardRemoteSession(sess.sock_path);
+      toaster.toast({
+        title: res.ok ? "Suspended State Discarded" : "Discard Failed",
+        body: res.message,
+      });
+    } catch (err) {
+      toaster.toast({ title: "Discard Error", body: String(err) });
+    } finally {
+      setBusyAction(null);
+      await refresh(false);
+    }
+  };
+
+  const handleCleanupOrphans = async () => {
+    setBusyAction("cleanup-orphans");
+    try {
+      const rep = await cleanupOrphanedSnapshots();
+      toaster.toast({
+        title: "Storage Reclaimed",
+        body: `Removed ${rep.orphaned_slot_ids.length} stale snapshot(s) (${formatBytes(rep.total_reclaimable_bytes)} freed).`,
+      });
+    } catch (err) {
+      toaster.toast({ title: "Cleanup Error", body: String(err) });
+    } finally {
+      setBusyAction(null);
+      await refresh(false);
+    }
+  };
+
+  const handleSuspendLegacy = async (game: RunningHookedGame) => {
     setBusyAction(`suspend:${game.pid}`);
     try {
       const res = await suspendGame(
@@ -191,53 +367,49 @@ const QuickResumeContent: FC = () => {
         game.game_dir,
         game.socket_path
       );
-      setLastOpResult(res);
+      setLastTimings({ ok: res.ok, timings: res.timings });
       toaster.toast({
-        title: res.ok ? `Suspended ${game.title}` : "Suspend Failed",
+        title: res.ok ? "🌙 Game Suspended" : "Suspend Blocked",
         body: res.message,
       });
-      await refresh(true);
     } catch (err) {
       toaster.toast({ title: "Suspend Error", body: String(err) });
     } finally {
       setBusyAction(null);
+      await refresh(Boolean(dashboard?.config.developer_options_enabled));
     }
   };
 
-  const handleResume = async (slot: SnapshotSlot) => {
+  const handleResumeLegacy = async (slot: SnapshotSlot) => {
     setBusyAction(`resume:${slot.slot_id}`);
     try {
       const res = await resumeSlot(slot.slot_id);
-      setLastOpResult(res);
-      const resumeSuffix =
-        res.timings && res.timings.total_resume_ms > 0
-          ? ` (${formatMs(res.timings.total_resume_ms)})`
-          : "";
+      setLastTimings({ ok: res.ok, timings: res.timings });
       toaster.toast({
-        title: res.ok ? `Resumed ${slot.title}${resumeSuffix}` : "Resume Failed",
+        title: res.ok ? "⚡ Game Resumed" : "Resume Failed",
         body: res.message,
       });
-      await refresh(true);
     } catch (err) {
       toaster.toast({ title: "Resume Error", body: String(err) });
     } finally {
       setBusyAction(null);
+      await refresh(Boolean(dashboard?.config.developer_options_enabled));
     }
   };
 
-  const handleDiscard = async (slot: SnapshotSlot) => {
+  const handleDiscardLegacy = async (slot: SnapshotSlot) => {
     setBusyAction(`discard:${slot.slot_id}`);
     try {
-      const removed = await discardSlot(slot.slot_id);
+      const ok = await discardSlot(slot.slot_id);
       toaster.toast({
-        title: removed ? `Discarded ${slot.title}` : "Discard Failed",
-        body: removed ? `Freed ${formatBytes(slot.size_bytes)} on NVMe` : "Slot not found",
+        title: ok ? "Snapshot Discarded" : "Discard Failed",
+        body: ok
+          ? `Removed ${slot.title} (${formatBytes(slot.size_bytes)} freed)`
+          : slot.slot_id,
       });
-      await refresh(false);
-    } catch (err) {
-      toaster.toast({ title: "Discard Error", body: String(err) });
     } finally {
       setBusyAction(null);
+      await refresh(false);
     }
   };
 
@@ -247,16 +419,16 @@ const QuickResumeContent: FC = () => {
       await setConfig(giBToBytes(gib), null, null);
       await refresh(false);
     } catch (err) {
-      toaster.toast({ title: "Quota Update Error", body: String(err) });
+      toaster.toast({ title: "Quota Update Failed", body: String(err) });
     }
   };
 
-  const handleCompressionChange = async (codec: string) => {
+  const handleCodecChange = async (codec: string) => {
     try {
       await setConfig(null, codec, null);
       await refresh(false);
     } catch (err) {
-      toaster.toast({ title: "Compression Update Error", body: String(err) });
+      toaster.toast({ title: "Compression Update Failed", body: String(err) });
     }
   };
 
@@ -265,257 +437,423 @@ const QuickResumeContent: FC = () => {
       await setConfig(null, null, enabled);
       await refresh(enabled);
     } catch (err) {
-      toaster.toast({ title: "Settings Error", body: String(err) });
+      toaster.toast({ title: "Developer Options Error", body: String(err) });
     }
   };
 
-  const handleRunBenchmark = async () => {
-    setBusyAction("benchmark");
+  const handleDiskBenchmark = async () => {
+    setBenchmarking(true);
     try {
-      const res: DiskBenchmarkResult = await runDiskBenchmark(64);
+      const bench: DiskBenchmarkResult = await runDiskBenchmark(64);
       toaster.toast({
-        title: "Storage Speed Check Complete",
-        body: `Write ${res.write_mb_per_sec.toFixed(0)} MB/s • Read ${res.read_mb_per_sec.toFixed(0)} MB/s`,
+        title: "Storage Speed Check",
+        body: `Write ${bench.write_mb_per_sec.toFixed(0)} MB/s | Read ${bench.read_mb_per_sec.toFixed(0)} MB/s`,
       });
-      await refresh(true);
+      await refresh(false);
     } catch (err) {
-      toaster.toast({ title: "Benchmark Error", body: String(err) });
+      toaster.toast({ title: "Benchmark Failed", body: String(err) });
     } finally {
-      setBusyAction(null);
+      setBenchmarking(false);
     }
   };
 
-  if (loading && !dashboard) {
+  if (loading || !dashboard) {
     return (
-      <PanelSection title="SteamOS Quick Resume">
+      <PanelSection title="SleepyMachine">
         <PanelSectionRow>
-          <div style={{ fontSize: "13px", color: "#b8bcbf" }}>Loading Quick Resume status…</div>
-        </PanelSectionRow>
-      </PanelSection>
-    );
-  }
-
-  if (!dashboard) {
-    return (
-      <PanelSection title="SteamOS Quick Resume">
-        <PanelSectionRow>
-          <div style={{ fontSize: "12px", color: "#ff6b6b" }}>
-            {errorMsg ?? "Unable to reach Quick Resume backend."}
+          <div style={{ fontSize: "12px", color: "#b8bcbf" }}>
+            Loading Quick Resume state…
           </div>
         </PanelSectionRow>
-        <PanelSectionRow>
-          <ButtonItem layout="below" onClick={() => void refresh(true)}>
-            Retry
-          </ButtonItem>
-        </PanelSectionRow>
       </PanelSection>
     );
   }
 
-  const { memory, storage, config, slots, running_games } = dashboard;
-  const devEnabled = config.developer_options_enabled;
-  const minQuotaGiB = Math.max(4, bytesToGiB(storage.min_quota_bytes));
-  const maxQuotaGiB = Math.max(minQuotaGiB, bytesToGiB(storage.max_quota_bytes));
+  const { storage, memory, config, slots, running_games, health } = dashboard;
+  const remoteSessions = dashboard.remote_sessions ?? [];
+  const runningSessions = remoteSessions.filter((s) => s.state === "RUNNING");
+  const suspendedSessions = remoteSessions.filter((s) => s.state === "SUSPENDED");
+
+  // Deduplicate legacy running_games / slots already represented by a live remote_session
+  const remoteIpcSet = new Set(remoteSessions.map((s) => s.ipc_socket));
+  const remoteSlotSet = new Set(
+    remoteSessions.map((s) => s.suspended_slot_id).filter(Boolean) as string[]
+  );
+  const standaloneRunning = running_games.filter((g) => !remoteIpcSet.has(g.socket_path));
+  const standaloneSlots = slots.slots.filter((sl) => !remoteSlotSet.has(sl.slot_id));
+
+  const minGiB = Math.max(4, bytesToGiB(storage.min_quota_bytes));
+  const maxGiB = Math.max(minGiB, bytesToGiB(storage.max_quota_bytes));
+  const clampedSliderGiB = Math.min(maxGiB, Math.max(minGiB, quotaSliderGiB));
   const quotaUsageRatio =
-    storage.configured_quota_bytes > 0
-      ? storage.current_snapshot_usage_bytes / storage.configured_quota_bytes
-      : 0;
+    slots.max_quota_bytes > 0 ? slots.total_usage_bytes / slots.max_quota_bytes : 0;
   const vramRatio =
     memory.total_vram_capacity_bytes > 0
       ? memory.total_vram_used_bytes / memory.total_vram_capacity_bytes
       : 0;
+  const devEnabled = config.developer_options_enabled;
   const bench = config.last_benchmark;
 
   return (
     <>
-      {/* 1. Currently Running Hooked Games */}
-      <PanelSection title="Active Game (Quick Resume Ready)">
-        {running_games.length === 0 ? (
-          <PanelSectionRow>
-            <div style={{ fontSize: "12px", color: "#9ba3ab", lineHeight: 1.4 }}>
-              No active game detected with <code>STEAM_QUICK_RESUME=1</code>. Launch a single-player
-              game with Quick Resume enabled to suspend it here.
-            </div>
-          </PanelSectionRow>
-        ) : (
-          running_games.map((game) => (
-            <PanelSectionRow key={`${game.pid}-${game.socket_path}`}>
-              <div style={{ width: "100%", padding: "4px 0" }}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                  <span style={{ fontWeight: 600, fontSize: "14px" }}>{game.title}</span>
-                  <span style={{ fontSize: "11px", color: "#8f98a0" }}>
-                    {game.app_id !== "0" ? `AppID ${game.app_id}` : `PID ${game.pid}`}
-                  </span>
-                </div>
-
-                <div style={{ fontSize: "11px", color: "#b8bcbf", marginTop: "2px" }}>
-                  VRAM: {formatBytes(game.tracked_vram_bytes)} • State: {game.lifecycle_state}
-                </div>
-
-                {game.game_on_microsd && (
-                  <div
-                    style={{
-                      marginTop: "6px",
-                      padding: "6px 8px",
-                      borderRadius: "4px",
-                      background: "rgba(255, 193, 7, 0.14)",
-                      border: "1px solid rgba(255, 193, 7, 0.45)",
-                      fontSize: "11px",
-                      color: "#ffd56b",
-                    }}
-                  >
-                    MicroSD install detected — snapshot stays on internal NVMe for fast resume;
-                    in-game streaming from non-Express MicroSD may still load slower.
-                  </div>
-                )}
-
-                {!game.anticheat_allowed ? (
-                  <div
-                    style={{
-                      marginTop: "6px",
-                      padding: "6px 8px",
-                      borderRadius: "4px",
-                      background: "rgba(255, 77, 79, 0.16)",
-                      border: "1px solid rgba(255, 77, 79, 0.5)",
-                      fontSize: "11px",
-                      color: "#ff9b9c",
-                      display: "flex",
-                      alignItems: "center",
-                      gap: "6px",
-                    }}
-                  >
-                    <FaShieldAlt />
-                    <span>Blocked by Anti-Cheat Guardrail: {game.anticheat_reason}</span>
-                  </div>
-                ) : (
-                  <div style={{ marginTop: "6px" }}>
-                    <ButtonItem
-                      layout="below"
-                      disabled={busyAction !== null}
-                      onClick={() => void handleSuspend(game)}
-                    >
-                      <span style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
-                        <FaPause />
-                        {busyAction === `suspend:${game.pid}`
-                          ? "Suspending to NVMe…"
-                          : "Suspend Game to NVMe"}
-                      </span>
-                    </ButtonItem>
-                  </div>
-                )}
-              </div>
+      {/* 0. Live Suspend/Resume Progress Banner (visible at the very top while busy) */}
+      {activeProgressSessions.length > 0 && (
+        <PanelSection title="In Progress">
+          {activeProgressSessions.map((s) => (
+            <PanelSectionRow key={`prog-${s.session_id}`}>
+              <LiveProgressCard
+                title={s.title}
+                progress={
+                  s.op_progress ?? {
+                    active: true,
+                    operation: "suspend",
+                    stage: "gpu_freeze",
+                    stage_label: "Saving game state…",
+                    stage_index: 1,
+                    stage_total: 3,
+                    started_at: 0,
+                    est_total_sec: 10,
+                    elapsed_sec: 0,
+                    eta_sec: 10,
+                    progress_pct: 15,
+                    vram_bytes: 0,
+                    raw_bytes: 0,
+                    compressed_bytes: 0,
+                    compression_mb_per_sec: 0,
+                  }
+                }
+              />
             </PanelSectionRow>
-          ))
-        )}
-      </PanelSection>
+          ))}
+        </PanelSection>
+      )}
 
-      {/* 2. Suspended Quick Resume Slots */}
-      <PanelSection title={`Suspended Games (${slots.slots.length})`}>
-        {slots.slots.length === 0 ? (
-          <PanelSectionRow>
-            <div style={{ fontSize: "12px", color: "#9ba3ab" }}>
-              No suspended games stored. Suspend an active game to populate Quick Resume slots.
-            </div>
-          </PanelSectionRow>
-        ) : (
-          slots.slots.map((slot) => (
-            <PanelSectionRow key={slot.slot_id}>
+      {/* 0b. System Health & Thermal / Orphaned Snapshot Safeguards */}
+      {health && (health.critical || health.orphaned_slots.length > 0) && (
+        <PanelSection title="System Safeguards">
+          {health.critical && (
+            <PanelSectionRow>
               <div
                 style={{
                   width: "100%",
-                  padding: "6px 0",
-                  borderBottom: "1px solid rgba(255,255,255,0.08)",
+                  padding: "8px 10px",
+                  borderRadius: "6px",
+                  background: "rgba(239, 68, 68, 0.16)",
+                  border: "1px solid rgba(239, 68, 68, 0.55)",
+                  fontSize: "11px",
+                  color: "#fecaca",
                 }}
               >
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                  <span style={{ fontWeight: 600, fontSize: "13px" }}>{slot.title}</span>
-                  <span style={{ fontSize: "11px", color: "#8f98a0" }}>
-                    {formatRelativeAge(slot.created_at_wall)}
-                  </span>
+                <div style={{ fontWeight: 700, display: "flex", alignItems: "center", gap: "6px" }}>
+                  <FaExclamationTriangle /> Hardware Safety Alert
                 </div>
-
-                <div style={{ fontSize: "11px", color: "#b8bcbf", marginTop: "2px" }}>
-                  {formatBytes(slot.size_bytes)} ({slot.compression}
-                  {slot.compression_ratio > 1 ? `, ${slot.compression_ratio}x` : ""}) • VRAM{" "}
-                  {formatBytes(slot.vram_evicted_bytes)}
-                </div>
-
-                {slot.game_on_microsd && (
-                  <div style={{ fontSize: "10px", color: "#ffd56b", marginTop: "2px" }}>
-                    Installed on MicroSD • Snapshot cached on NVMe
-                  </div>
-                )}
-
-                {devEnabled &&
-                  (slot.timings.total_suspend_ms > 0 || slot.timings.total_resume_ms > 0) && (
-                    <StageTimingsCard timings={slot.timings} title="Slot Timings" />
-                  )}
-
-                <div style={{ display: "flex", gap: "8px", marginTop: "6px" }}>
-                  <div style={{ flex: 2 }}>
-                    <ButtonItem
-                      layout="below"
-                      disabled={busyAction !== null}
-                      onClick={() => void handleResume(slot)}
-                    >
-                      <span style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
-                        <FaPlay />
-                        {busyAction === `resume:${slot.slot_id}` ? "Resuming…" : "Resume"}
-                      </span>
-                    </ButtonItem>
-                  </div>
-                  <div style={{ flex: 1 }}>
-                    <ButtonItem
-                      layout="below"
-                      disabled={busyAction !== null}
-                      onClick={() => void handleDiscard(slot)}
-                    >
-                      <span style={{ display: "inline-flex", alignItems: "center", gap: "4px" }}>
-                        <FaTrash />
-                        Drop
-                      </span>
-                    </ButtonItem>
-                  </div>
+                <div style={{ marginTop: "4px" }}>
+                  {health.warnings[0] || health.fan_control_detail}
                 </div>
               </div>
             </PanelSectionRow>
-          ))
+          )}
+          {health.orphaned_slots.length > 0 && (
+            <PanelSectionRow>
+              <ButtonItem
+                layout="below"
+                disabled={busyAction !== null}
+                onClick={() => void handleCleanupOrphans()}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                  <FaTrash /> Clean {health.orphaned_slots.length} Stale Snapshot(s) (
+                  {formatBytes(health.orphaned_reclaimable_bytes)})
+                </div>
+              </ButtonItem>
+            </PanelSectionRow>
+          )}
+        </PanelSection>
+      )}
+
+      {/* 1. Suspended Games (Quick Resume Slots) */}
+      <PanelSection
+        title={`Suspended Games (${suspendedSessions.length + standaloneSlots.length})`}
+      >
+        {suspendedSessions.length === 0 && standaloneSlots.length === 0 ? (
+          <PanelSectionRow>
+            <div style={{ fontSize: "12px", color: "#8f98a0" }}>
+              No games suspended on disk. Suspend an active game below to pause it at 0 B RAM and
+              resume later right where you left off.
+            </div>
+          </PanelSectionRow>
+        ) : (
+          <>
+            {suspendedSessions.map((sess) => {
+              const when = formatSuspendedTimestamp(sess.suspended_at_wall);
+              const sz =
+                sess.slot_compressed_bytes > 0
+                  ? formatBytes(sess.slot_compressed_bytes)
+                  : "Saved on NVMe";
+              const mbpsStr =
+                sess.compression_mb_per_sec > 0
+                  ? ` • ${sess.compression_mb_per_sec.toFixed(0)} MB/s`
+                  : "";
+              return (
+                <div key={sess.session_id} style={{ width: "100%", marginBottom: "8px" }}>
+                  <PanelSectionRow>
+                    <div
+                      style={{
+                        width: "100%",
+                        padding: "7px 9px",
+                        borderRadius: "6px",
+                        background: "rgba(103, 193, 245, 0.08)",
+                        border: "1px solid rgba(103, 193, 245, 0.30)",
+                      }}
+                    >
+                      <div
+                        style={{
+                          display: "flex",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                        }}
+                      >
+                        <span
+                          style={{
+                            fontSize: "13px",
+                            fontWeight: 700,
+                            display: "flex",
+                            alignItems: "center",
+                            gap: "5px",
+                          }}
+                        >
+                          <FaMoon color="#67c1f5" /> {sess.title}
+                        </span>
+                        <span style={{ fontSize: "11px", color: "#67c1f5", fontWeight: 600 }}>
+                          {sz}
+                        </span>
+                      </div>
+                      <div style={{ fontSize: "11px", color: "#b8bcbf", marginTop: "2px" }}>
+                        Suspended {when}
+                        {mbpsStr}
+                        {sess.game_on_microsd ? " • MicroSD install (NVMe snapshot)" : ""}
+                      </div>
+                      {devEnabled && sess.last_suspend?.timings && (
+                        <StageTimingsCard timings={sess.last_suspend.timings} />
+                      )}
+                    </div>
+                  </PanelSectionRow>
+                  <PanelSectionRow>
+                    <ButtonItem
+                      layout="below"
+                      disabled={busyAction !== null}
+                      onClick={() => void handleResumeRemote(sess)}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                        <FaPlay />{" "}
+                        {busyAction === `resume:${sess.sock_path}`
+                          ? "Resuming from NVMe…"
+                          : "Resume Game"}
+                      </div>
+                    </ButtonItem>
+                  </PanelSectionRow>
+                  <PanelSectionRow>
+                    <ButtonItem
+                      layout="below"
+                      disabled={busyAction !== null}
+                      onClick={() => void handleDiscardRemote(sess)}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                        <FaTrash /> Close &amp; Discard Snapshot
+                      </div>
+                    </ButtonItem>
+                  </PanelSectionRow>
+                </div>
+              );
+            })}
+
+            {standaloneSlots.map((slot) => (
+              <div key={slot.slot_id} style={{ width: "100%", marginBottom: "8px" }}>
+                <PanelSectionRow>
+                  <div style={{ width: "100%" }}>
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                      }}
+                    >
+                      <span style={{ fontSize: "13px", fontWeight: 600 }}>{slot.title}</span>
+                      <span style={{ fontSize: "11px", color: "#67c1f5" }}>
+                        {formatBytes(slot.size_bytes)}
+                      </span>
+                    </div>
+                    <div style={{ fontSize: "11px", color: "#8f98a0" }}>
+                      Suspended {formatSuspendedTimestamp(slot.created_at_wall)} •{" "}
+                      {slot.compression} ({slot.compression_ratio}x)
+                      {slot.game_on_microsd ? " • MicroSD install" : ""}
+                    </div>
+                    {devEnabled && <StageTimingsCard timings={slot.timings} />}
+                  </div>
+                </PanelSectionRow>
+                <PanelSectionRow>
+                  <ButtonItem
+                    layout="below"
+                    disabled={busyAction !== null}
+                    onClick={() => void handleResumeLegacy(slot)}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                      <FaPlay />{" "}
+                      {busyAction === `resume:${slot.slot_id}` ? "Resuming…" : "Resume Game"}
+                    </div>
+                  </ButtonItem>
+                </PanelSectionRow>
+                <PanelSectionRow>
+                  <ButtonItem
+                    layout="below"
+                    disabled={busyAction !== null}
+                    onClick={() => void handleDiscardLegacy(slot)}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                      <FaTrash /> Discard Snapshot
+                    </div>
+                  </ButtonItem>
+                </PanelSectionRow>
+              </div>
+            ))}
+          </>
         )}
       </PanelSection>
 
-      {/* 3. Storage Allocation, Speed Check & Compression */}
-      <PanelSection title="Storage & Snapshot Quota">
+      {/* 2. Running Games Section */}
+      <PanelSection title="Running Games">
+        {runningSessions.length === 0 && standaloneRunning.length === 0 ? (
+          <PanelSectionRow>
+            <div style={{ fontSize: "12px", color: "#8f98a0" }}>
+              No SleepyMachine-wrapped games currently running. Add{" "}
+              <code>sleepymachine-wrap %command%</code> to a game&apos;s Steam Launch Options.
+            </div>
+          </PanelSectionRow>
+        ) : (
+          <>
+            {runningSessions.map((sess) => (
+              <div key={sess.session_id} style={{ width: "100%", marginBottom: "8px" }}>
+                <PanelSectionRow>
+                  <div style={{ width: "100%" }}>
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                      }}
+                    >
+                      <span style={{ fontSize: "13px", fontWeight: 600 }}>{sess.title}</span>
+                      <span style={{ fontSize: "10px", color: "#4ade80", fontWeight: 600 }}>
+                        READY
+                      </span>
+                    </div>
+                    <div style={{ fontSize: "11px", color: "#8f98a0" }}>
+                      AppID {sess.app_id} • PID {sess.pid}
+                      {sess.game_on_microsd ? " • MicroSD (NVMe snapshots)" : " • Internal NVMe"}
+                    </div>
+                  </div>
+                </PanelSectionRow>
+                <PanelSectionRow>
+                  <ButtonItem
+                    layout="below"
+                    disabled={busyAction !== null}
+                    onClick={() => void handleSuspendRemote(sess)}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                      <FaPause />{" "}
+                      {busyAction === `suspend:${sess.sock_path}`
+                        ? "Suspending to NVMe…"
+                        : "Suspend Game"}
+                    </div>
+                  </ButtonItem>
+                </PanelSectionRow>
+              </div>
+            ))}
+
+            {standaloneRunning.map((game) => (
+              <div key={game.socket_path} style={{ width: "100%", marginBottom: "8px" }}>
+                <PanelSectionRow>
+                  <div style={{ width: "100%" }}>
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                      }}
+                    >
+                      <span style={{ fontSize: "13px", fontWeight: 600 }}>{game.title}</span>
+                      <span style={{ fontSize: "11px", color: "#8f98a0" }}>
+                        {formatBytes(game.tracked_vram_bytes)} VRAM
+                      </span>
+                    </div>
+                    {!game.anticheat_allowed && (
+                      <div
+                        style={{
+                          fontSize: "11px",
+                          color: "#ff6b6b",
+                          display: "flex",
+                          alignItems: "center",
+                          gap: "4px",
+                          marginTop: "3px",
+                        }}
+                      >
+                        <FaShieldAlt /> Protected by Anti-Cheat Guardrail ({game.anticheat_reason})
+                      </div>
+                    )}
+                    {game.game_on_microsd && (
+                      <div style={{ fontSize: "11px", color: "#f6c343", marginTop: "3px" }}>
+                        MicroSD install detected — snapshots still save to Internal NVMe. For best
+                        compression &amp; load speeds, install on Internal NVMe.
+                      </div>
+                    )}
+                  </div>
+                </PanelSectionRow>
+                <PanelSectionRow>
+                  <ButtonItem
+                    layout="below"
+                    disabled={!game.anticheat_allowed || busyAction !== null}
+                    onClick={() => void handleSuspendLegacy(game)}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                      <FaPause />{" "}
+                      {busyAction === `suspend:${game.pid}`
+                        ? "Suspending to NVMe…"
+                        : "Suspend Game"}
+                    </div>
+                  </ButtonItem>
+                </PanelSectionRow>
+              </div>
+            ))}
+          </>
+        )}
+      </PanelSection>
+
+      {/* 3. Storage Allocation, NVMe Tip & Disk Speed Check */}
+      <PanelSection title="Storage & Compression">
         <PanelSectionRow>
           <div style={{ width: "100%" }}>
             <div style={{ display: "flex", justifyContent: "space-between", fontSize: "12px" }}>
-              <span style={{ display: "inline-flex", alignItems: "center", gap: "5px" }}>
-                <FaHdd /> {storage.media_type.toUpperCase()} ({storage.mountpoint})
+              <span>
+                <FaHdd style={{ marginRight: "5px" }} />
+                NVMe Snapshot Pool ({storage.media_type.toUpperCase()})
               </span>
               <span>
-                {formatBytes(storage.current_snapshot_usage_bytes)} /{" "}
-                {formatBytes(storage.configured_quota_bytes)}
+                {formatBytes(slots.total_usage_bytes)} / {formatBytes(slots.max_quota_bytes)}
               </span>
             </div>
             <ProgressBar
               ratio={quotaUsageRatio}
-              color={quotaUsageRatio > 0.85 ? "#ff9800" : "#1a9fff"}
+              color={quotaUsageRatio > 0.85 ? "#f6c343" : "#1a9fff"}
             />
-            <div style={{ fontSize: "11px", color: "#8f98a0", marginTop: "3px" }}>
-              Drive Free: {formatBytes(storage.free_bytes)} • Allowed Range: {minQuotaGiB}–
-              {maxQuotaGiB} GiB (keeps 10 GiB OS headroom)
+            <div style={{ fontSize: "11px", color: "#8f98a0", marginTop: "4px" }}>
+              Free space on drive: {formatBytes(storage.free_bytes)} • Allowed quota: {minGiB}–
+              {maxGiB} GiB
+            </div>
+            <div style={{ fontSize: "11px", color: "#93c5fd", marginTop: "4px" }}>
+              Recommended: Keep games on <strong>Internal NVMe</strong> storage for fastest
+              compression and resume speeds.
             </div>
             {storage.warning && (
-              <div
-                style={{
-                  marginTop: "6px",
-                  padding: "6px 8px",
-                  borderRadius: "4px",
-                  background: "rgba(255, 193, 7, 0.14)",
-                  border: "1px solid rgba(255, 193, 7, 0.45)",
-                  fontSize: "11px",
-                  color: "#ffd56b",
-                }}
-              >
+              <div style={{ fontSize: "11px", color: "#f6c343", marginTop: "4px" }}>
                 {storage.warning}
               </div>
             )}
@@ -524,13 +862,13 @@ const QuickResumeContent: FC = () => {
 
         <PanelSectionRow>
           <SliderField
-            label="Snapshot Space Allocation"
-            description={`Min ${minQuotaGiB} GiB • Max ${maxQuotaGiB} GiB`}
-            value={quotaSliderGiB}
-            min={minQuotaGiB}
-            max={maxQuotaGiB}
+            label="Quick Resume Disk Quota"
+            description="Dynamic bounds reserve free space for SteamOS updates"
+            value={clampedSliderGiB}
+            min={minGiB}
+            max={maxGiB}
             step={2}
-            showValue
+            showValue={true}
             valueSuffix=" GiB"
             onChange={(val) => void handleQuotaCommit(val)}
           />
@@ -541,46 +879,28 @@ const QuickResumeContent: FC = () => {
             label="Snapshot Compression"
             rgOptions={CODEC_OPTIONS}
             selectedOption={config.compression}
-            onChange={(opt) => void handleCompressionChange(String(opt.data))}
+            onChange={(opt) => void handleCodecChange(String(opt.data))}
           />
         </PanelSectionRow>
 
         <PanelSectionRow>
           <ButtonItem
             layout="below"
-            disabled={busyAction !== null}
-            onClick={() => void handleRunBenchmark()}
+            disabled={benchmarking}
+            onClick={() => void handleDiskBenchmark()}
           >
-            <span style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
-              <FaBolt />
-              {busyAction === "benchmark"
-                ? "Running 64 MiB Speed Check…"
-                : "Check Storage Read/Write Speed"}
-            </span>
+            {benchmarking ? "Testing NVMe Speed (64 MiB)…" : "Test Disk Speed (64 MiB)"}
           </ButtonItem>
         </PanelSectionRow>
 
         {bench && (
           <PanelSectionRow>
-            <div
-              style={{
-                width: "100%",
-                background: "rgba(255,255,255,0.04)",
-                borderRadius: "6px",
-                padding: "6px 8px",
-              }}
-            >
+            <div style={{ width: "100%", fontSize: "11px", color: "#b8bcbf" }}>
+              <TimingRow label="Sequential Write" value={`${bench.write_mb_per_sec.toFixed(0)} MB/s`} />
+              <TimingRow label="Sequential Read" value={`${bench.read_mb_per_sec.toFixed(0)} MB/s`} />
               <TimingRow
-                label="Sequential Write"
-                value={`${bench.write_mb_per_sec.toFixed(0)} MB/s`}
-              />
-              <TimingRow
-                label="Sequential Read"
-                value={`${bench.read_mb_per_sec.toFixed(0)} MB/s`}
-              />
-              <TimingRow
-                label="Est. 8 GiB / 16 GiB Resume"
-                value={`~${bench.est_8gb_resume_sec.toFixed(1)}s / ~${bench.est_16gb_resume_sec.toFixed(1)}s`}
+                label="Est. 8 GiB Resume I/O"
+                value={`~${bench.est_8gb_resume_sec.toFixed(1)} s`}
                 highlight
               />
             </div>
@@ -588,14 +908,32 @@ const QuickResumeContent: FC = () => {
         )}
       </PanelSection>
 
-      {/* 4. Developer Options Toggle & Live Diagnostics */}
-      <PanelSection title="Advanced">
+      {/* 4. Developer Options & Live System Diagnostics */}
+      <PanelSection title="Diagnostics & Advanced">
+        {health && (
+          <PanelSectionRow>
+            <div style={{ width: "100%", fontSize: "11px", color: "#b8bcbf" }}>
+              <TimingRow
+                label="Fan Control"
+                value={health.fan_control_detail}
+                highlight={health.fan_control_healthy}
+              />
+              <TimingRow
+                label="CPU / GPU Temp"
+                value={`${health.cpu_temp_c !== null ? `${health.cpu_temp_c.toFixed(0)}°C` : "—"} / ${
+                  health.gpu_jxn_temp_c !== null ? `${health.gpu_jxn_temp_c.toFixed(0)}°C` : "—"
+                }`}
+              />
+            </div>
+          </PanelSectionRow>
+        )}
+
         <PanelSectionRow>
           <ToggleField
             label="Developer Options"
-            description="Show per-stage resume timings, VRAM telemetry & diagnostics"
+            description="Show low-level FREEZE/THAW timings, VRAM telemetry, DRM FDs & logs"
             checked={devEnabled}
-            onChange={(checked) => void handleDevToggle(checked)}
+            onChange={(v) => void handleDevToggle(v)}
           />
         </PanelSectionRow>
 
@@ -614,7 +952,7 @@ const QuickResumeContent: FC = () => {
                     marginBottom: "4px",
                   }}
                 >
-                  <FaWrench /> Live Hardware & Layer Diagnostics
+                  <FaWrench /> Live Hardware &amp; Layer Diagnostics
                 </div>
 
                 <TimingRow
@@ -638,6 +976,9 @@ const QuickResumeContent: FC = () => {
                     } / ${diagnostics?.tools.lz4 ? "OK" : "Missing"}`}
                   />
                   <TimingRow label="Snapshot Device" value={storage.device} />
+                  {health?.persistent_log_dir && (
+                    <TimingRow label="Persistent Logs" value="~/.local/share/steam-quick-resume/logs" />
+                  )}
                 </div>
 
                 {running_games.map((g) => (
@@ -666,10 +1007,10 @@ const QuickResumeContent: FC = () => {
                   </div>
                 ))}
 
-                {lastOpResult?.timings && (
+                {lastTimings?.timings && (
                   <StageTimingsCard
-                    timings={lastOpResult.timings}
-                    title={`Last Operation: ${lastOpResult.ok ? "OK" : "ERROR"}`}
+                    timings={lastTimings.timings}
+                    title={`Last Operation: ${lastTimings.ok ? "OK" : "ERROR"}`}
                   />
                 )}
               </div>
@@ -687,10 +1028,15 @@ const QuickResumeContent: FC = () => {
   );
 };
 
-export default definePlugin(() => ({
-  name: "SteamOS Quick Resume",
-  titleView: <div className={staticClasses.Title}>Quick Resume</div>,
-  content: <QuickResumeContent />,
-  icon: <FaBolt />,
-  onDismount() {},
-}));
+export default definePlugin(() => {
+  installSteamPatches();
+  return {
+    name: "SleepyMachine",
+    titleView: <div className={staticClasses.Title}>SleepyMachine</div>,
+    content: <QuickResumeContent />,
+    icon: <FaBolt />,
+    onDismount() {
+      uninstallSteamPatches();
+    },
+  };
+});

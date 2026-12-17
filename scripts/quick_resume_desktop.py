@@ -15,6 +15,7 @@ forth to Gaming Mode / Decky Loader:
 from __future__ import annotations
 
 import os
+import queue
 import re
 import signal
 import subprocess
@@ -22,10 +23,11 @@ import sys
 import threading
 import time
 import tkinter as tk
+import traceback
 from dataclasses import dataclass
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 ROOT = Path(__file__).resolve().parent.parent
 DAEMON_SRC = ROOT / "daemon" / "src"
@@ -35,6 +37,12 @@ if str(DAEMON_SRC) not in sys.path:
 
 from quick_resume_daemon.anticheat_guard import AntiCheatGuard
 from quick_resume_daemon.criu_session import CriuGameSession, PrivilegedCriuRunner
+from quick_resume_daemon.health_guard import (
+    check_thermal_and_fan_health,
+    cleanup_orphaned_snapshots,
+    find_orphaned_snapshots,
+    get_persistent_log_dir,
+)
 from quick_resume_daemon.ipc_client import IpcStatus, LayerIpcClient, LayerStatus, LifecycleState
 from quick_resume_daemon.session_server import RemoteCriuSessionClient, discover_remote_sessions
 from quick_resume_daemon.snapshot_store import DEFAULT_QUOTA_BYTES, SnapshotStore, StageTimingsMs
@@ -78,6 +86,22 @@ def fmt_ms(ms: Optional[float]) -> str:
     if ms >= 1000.0:
         return f"{ms / 1000.0:.2f} s"
     return f"{ms:.1f} ms"
+
+
+def fmt_suspended_when(wall_ts: float) -> str:
+    if wall_ts <= 0:
+        return ""
+    delta = max(0, int(time.time() - wall_ts))
+    if delta < 60:
+        rel = f"{delta}s ago"
+    elif delta < 3600:
+        rel = f"{delta // 60}m ago"
+    elif delta < 86400:
+        rel = f"{delta // 3600}h ago"
+    else:
+        rel = f"{delta // 86400}d ago"
+    clock = time.strftime("%I:%M %p", time.localtime(wall_ts)).lstrip("0")
+    return f"{rel} ({clock})"
 
 
 def read_proc_rss_bytes(pid: int) -> int:
@@ -409,11 +433,15 @@ class QuickResumeDesktopApp:
         self._last_disk_is_real_criu: bool = False
         self._cycle_count: int = 0
         self._busy: bool = False
+        self._last_health_check: float = 0.0
+        self._fan_warning_logged: bool = False
+        self._ui_queue: "queue.SimpleQueue[Callable[[], None]]" = queue.SimpleQueue()
 
         self._configure_styles()
         self._build_ui()
         self._refresh_storage_panel()
         self._refresh_processes(auto_pick=True)
+        self._check_startup_health_and_orphans()
         self._schedule_poll()
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -456,6 +484,18 @@ class QuickResumeDesktopApp:
         self._update_criu_badge()
         self.sys_mem_var = tk.StringVar(value="GPU VRAM: querying…")
         ttk.Label(hdr, textvariable=self.sys_mem_var, foreground=FG_MUTED).pack(side=tk.RIGHT)
+
+        # System Health & Background Suspended Sessions Status Bar
+        health_bar = ttk.Frame(outer, style="Card.TFrame", padding=(10, 6))
+        health_bar.pack(fill=tk.X, pady=(0, 8))
+        self.health_var = tk.StringVar(value="System Health: checking sensors & fan control…")
+        self.health_lbl = ttk.Label(health_bar, textvariable=self.health_var, style="Muted.TLabel")
+        self.health_lbl.pack(side=tk.LEFT)
+        self.bg_sessions_var = tk.StringVar(value="Suspended in Background: None")
+        self.bg_sessions_lbl = ttk.Label(
+            health_bar, textvariable=self.bg_sessions_var, style="Card.TLabel", foreground=ACCENT
+        )
+        self.bg_sessions_lbl.pack(side=tk.RIGHT)
 
         # Card 1: Quick Launch Game with VK_LAYER_STEAM_QUICK_RESUME
         launch_card = ttk.Frame(outer, style="Card.TFrame", padding=10)
@@ -578,6 +618,22 @@ class QuickResumeDesktopApp:
         self.proc_status_lbl = ttk.Label(proc_card, textvariable=self.proc_status_var, style="Muted.TLabel")
         self.proc_status_lbl.pack(anchor=tk.W, pady=(6, 0))
 
+        # Live Operation Progress Banner (shows stage, elapsed, ETA & compression speed during Suspend/Resume)
+        prog_card = ttk.Frame(outer, style="Card.TFrame", padding=(10, 6))
+        prog_card.pack(fill=tk.X, pady=(0, 8))
+        prow_top = ttk.Frame(prog_card, style="Card.TFrame")
+        prow_top.pack(fill=tk.X)
+        self.op_stage_var = tk.StringVar(value="Idle — Ready to Suspend or Resume")
+        self.op_stage_lbl = ttk.Label(prow_top, textvariable=self.op_stage_var, style="CardTitle.TLabel")
+        self.op_stage_lbl.pack(side=tk.LEFT)
+        self.op_eta_var = tk.StringVar(value="")
+        ttk.Label(prow_top, textvariable=self.op_eta_var, style="Muted.TLabel").pack(side=tk.RIGHT)
+        self.op_progress_var = tk.DoubleVar(value=0.0)
+        self.op_progress_bar = ttk.Progressbar(
+            prog_card, orient=tk.HORIZONTAL, mode="determinate", maximum=100.0, variable=self.op_progress_var
+        )
+        self.op_progress_bar.pack(fill=tk.X, pady=(4, 0))
+
         # Action Buttons Row
         act_row = ttk.Frame(outer)
         act_row.pack(fill=tk.X, pady=(0, 8))
@@ -625,7 +681,23 @@ class QuickResumeDesktopApp:
             font=("Sans", 10, "bold"),
             command=self._on_auto_cycle_clicked,
         )
-        self.btn_cycle.pack(side=tk.LEFT)
+        self.btn_cycle.pack(side=tk.LEFT, padx=(0, 6))
+
+        self.btn_discard = tk.Button(
+            act_row,
+            text="🗑 Discard Slot",
+            bg="#991b1b",
+            fg="#ffffff",
+            activebackground="#dc2626",
+            disabledforeground="#94a3b8",
+            relief=tk.FLAT,
+            padx=12,
+            pady=9,
+            font=("Sans", 10, "bold"),
+            command=self._on_discard_clicked,
+            state=tk.DISABLED,
+        )
+        self.btn_discard.pack(side=tk.LEFT)
 
         # Metrics Grid (3 Cards side-by-side)
         grid = ttk.Frame(outer)
@@ -721,6 +793,11 @@ class QuickResumeDesktopApp:
 
         self.bench_result_var = tk.StringVar(value="Disk speed: not tested yet")
         ttk.Label(stor_card, textvariable=self.bench_result_var, style="Muted.TLabel").pack(anchor=tk.W, pady=(4, 0))
+        ttk.Label(
+            stor_card,
+            text="Tip: For fastest suspend/resume & best compression throughput, keep games on Internal NVMe storage (MicroSD games still save snapshots to NVMe).",
+            style="Muted.TLabel",
+        ).pack(anchor=tk.W, pady=(2, 0))
 
         # Card 5: Live Log Console
         log_card = ttk.Frame(outer, style="Card.TFrame", padding=8)
@@ -742,6 +819,28 @@ class QuickResumeDesktopApp:
 
         self._log("SteamOS Quick Resume Desktop Tester ready.")
         self._log(f"Vulkan Layer: {LAYER_BUILD / 'libVkLayer_STEAM_QUICK_RESUME.so'}")
+        self._log(f"Persistent Logs: {get_persistent_log_dir()}")
+
+    def _check_startup_health_and_orphans(self) -> None:
+        tf = check_thermal_and_fan_health()
+        if tf.warnings:
+            for w in tf.warnings:
+                self._log(f"⚠ {w}")
+        orph = find_orphaned_snapshots(self.store.root_dir)
+        if orph.orphaned_slot_ids:
+            self._log(
+                f"⚠ Found {len(orph.orphaned_slot_ids)} orphaned snapshot(s) from previous boot/crash "
+                f"({fmt_bytes(orph.total_reclaimable_bytes)} reclaimable)."
+            )
+            if messagebox.askyesno(
+                "Clean Up Orphaned Snapshots?",
+                f"Found {len(orph.orphaned_slot_ids)} stale snapshot(s) ({fmt_bytes(orph.total_reclaimable_bytes)}) "
+                "from a previous boot or crashed session that can no longer be resumed.\n\n"
+                "Delete them now to free NVMe space?",
+            ):
+                cleanup_orphaned_snapshots(self.store.root_dir)
+                self._log(f"Reclaimed {fmt_bytes(orph.total_reclaimable_bytes)} of orphaned snapshot storage.")
+                self._refresh_storage_panel()
 
     def _update_criu_badge(self) -> None:
         self.criu_available = self.criu_runner.is_available()
@@ -751,6 +850,21 @@ class QuickResumeDesktopApp:
         else:
             self.criu_badge_var.set("● GPU-Only (run: sudo ./scripts/enable_dev_sudoers.sh for Full CRIU)")
             self.criu_badge_lbl.configure(foreground=AMBER)
+
+    def _post_ui(self, fn: Callable[[], None]) -> None:
+        """Enqueue a UI callback from any worker thread; drained strictly on the Tk main thread."""
+        self._ui_queue.put(fn)
+
+    def _drain_ui_queue(self) -> None:
+        while True:
+            try:
+                fn = self._ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                fn()
+            except Exception:
+                pass
 
     def _log(self, msg: str) -> None:
         ts = time.strftime("%H:%M:%S")
@@ -762,7 +876,7 @@ class QuickResumeDesktopApp:
             self.log_box.see(tk.END)
             self.log_box.configure(state=tk.DISABLED)
 
-        self.root.after(0, _append)
+        self._post_ui(_append)
 
     def _refresh_storage_panel(self) -> None:
         info = inspect_storage(self.store.root_dir, existing_snapshot_usage_bytes=self.store.total_usage_bytes())
@@ -1293,6 +1407,7 @@ class QuickResumeDesktopApp:
             self.btn_freeze.configure(state=tk.NORMAL if (can_control and not is_suspended) else tk.DISABLED)
             self.btn_thaw.configure(state=tk.NORMAL if (can_control and is_suspended) else tk.DISABLED)
             self.btn_cycle.configure(state=tk.NORMAL if (can_control and not is_suspended) else tk.DISABLED)
+            self.btn_discard.configure(state=tk.NORMAL if (not self._busy and is_suspended) else tk.DISABLED)
         else:
             self.btn_freeze.configure(text="❄  FREEZE (GPU-Only)")
             self.btn_thaw.configure(text="🔥  UNFREEZE / THAW")
@@ -1301,10 +1416,62 @@ class QuickResumeDesktopApp:
             self.btn_freeze.configure(state=tk.NORMAL if (can_control and not is_frozen) else tk.DISABLED)
             self.btn_thaw.configure(state=tk.NORMAL if (can_control and is_frozen) else tk.DISABLED)
             self.btn_cycle.configure(state=tk.NORMAL if (can_control and not is_frozen) else tk.DISABLED)
+            self.btn_discard.configure(state=tk.DISABLED)
 
     def _schedule_poll(self) -> None:
-        self._poll_once()
-        self.root.after(500, self._schedule_poll)
+        self._drain_ui_queue()
+        try:
+            self._poll_once()
+        except Exception:
+            try:
+                log_file = get_persistent_log_dir() / "desktop-tester.log"
+                with log_file.open("a", encoding="utf-8") as fh:
+                    fh.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] _poll_once error:\n{traceback.format_exc()}\n")
+            except OSError:
+                pass
+        self._drain_ui_queue()
+        self.root.after(250, self._schedule_poll)
+
+    def _update_busy_progress(self) -> None:
+        """Safely poll in-memory `op_progress` during Suspend/Resume (never touches `layer-*.sock`)."""
+        p = self.selected_proc
+        prog: Optional[Dict[str, object]] = None
+        if p and p.remote_session_sock:
+            try:
+                rst = RemoteCriuSessionClient(Path(p.remote_session_sock), timeout=0.6).get_status()
+                if isinstance(rst.get("op_progress"), dict):
+                    prog = rst["op_progress"]  # type: ignore[assignment]
+            except OSError:
+                pass
+        elif p and p.criu_session_id and p.criu_session_id in self.criu_sessions:
+            prog = self.criu_sessions[p.criu_session_id].get_progress_snapshot()
+
+        if not prog:
+            return
+        active = bool(prog.get("active"))
+        op = str(prog.get("operation") or "").upper()
+        stage_lbl = str(prog.get("stage_label") or "Working…")
+        idx = int(prog.get("stage_index") or 0)
+        tot = int(prog.get("stage_total") or 3)
+        pct = float(prog.get("progress_pct") or 0.0)
+        elapsed = float(prog.get("elapsed_sec") or 0.0)
+        eta = float(prog.get("eta_sec") or 0.0)
+        mbps = float(prog.get("compression_mb_per_sec") or 0.0)
+
+        if active:
+            step_txt = f"Step {idx}/{tot}: " if idx > 0 else ""
+            self.op_stage_var.set(f"⏳ {op or 'WORKING'} — {step_txt}{stage_lbl} (Do not force-close!)")
+            self.op_stage_lbl.configure(foreground=AMBER)
+            eta_txt = f"Elapsed: {elapsed:.1f}s • Est. remaining: ~{eta:.0f}s ({int(pct)}%)"
+            if mbps > 0:
+                eta_txt += f" • {mbps:.0f} MB/s"
+            self.op_eta_var.set(eta_txt)
+            self.op_progress_var.set(pct)
+        else:
+            self.op_stage_var.set(f"● {stage_lbl}")
+            self.op_stage_lbl.configure(foreground=GREEN if prog.get("stage") == "done" else FG_MUTED)
+            self.op_eta_var.set(f"{mbps:.0f} MB/s" if mbps > 0 else "")
+            self.op_progress_var.set(100.0 if prog.get("stage") == "done" else 0.0)
 
     def _poll_once(self) -> None:
         # System VRAM/RAM header
@@ -1316,6 +1483,65 @@ class QuickResumeDesktopApp:
             )
         except Exception:
             pass
+
+        # Update System Health & Background Suspended Sessions bar every 2.5s
+        now_m = time.monotonic()
+        if now_m - self._last_health_check >= 2.5:
+            self._last_health_check = now_m
+            try:
+                tf = check_thermal_and_fan_health()
+                c_str = f"CPU {tf.cpu_temp_c:.0f}°C" if tf.cpu_temp_c is not None else "CPU —"
+                g_str = f"GPU {tf.gpu_jxn_temp_c:.0f}°C" if tf.gpu_jxn_temp_c is not None else "GPU —"
+                if tf.critical:
+                    self.health_var.set(f"⚠ HEALTH ALERT: {tf.fan_control_detail} | {c_str} • {g_str}")
+                    self.health_lbl.configure(foreground=RED)
+                    if not self._fan_warning_logged and tf.warnings:
+                        self._fan_warning_logged = True
+                        self._log(f"⚠ {tf.warnings[0]}")
+                else:
+                    self.health_var.set(f"● System Health OK • Fan: {tf.fan_control_detail} • {c_str} • {g_str}")
+                    self.health_lbl.configure(foreground=GREEN if tf.fan_control_healthy else AMBER)
+                    self._fan_warning_logged = False
+            except Exception:
+                pass
+            try:
+                bg_list: List[str] = []
+                for rst in discover_remote_sessions():
+                    if rst.get("state") == "SUSPENDED":
+                        sz = int(rst.get("slot_compressed_bytes") or 0)
+                        when_s = fmt_suspended_when(float(rst.get("suspended_at_wall") or 0.0))
+                        parts = [x for x in (fmt_bytes(sz) if sz > 0 else "", when_s) if x]
+                        meta = f" ({' • '.join(parts)})" if parts else ""
+                        bg_list.append(f"{rst.get('title', 'Game')}{meta}")
+                for sess in self.criu_sessions.values():
+                    if sess.state == "SUSPENDED":
+                        when_s = fmt_suspended_when(sess.suspended_at_wall)
+                        parts = [
+                            x
+                            for x in (
+                                fmt_bytes(sess.last_slot_compressed_bytes) if sess.last_slot_compressed_bytes > 0 else "",
+                                when_s,
+                            )
+                            if x
+                        ]
+                        meta = f" ({' • '.join(parts)})" if parts else ""
+                        bg_list.append(f"{sess.title}{meta}")
+                if bg_list:
+                    self.bg_sessions_var.set(f"🌙 Suspended ({len(bg_list)}): {', '.join(bg_list)}")
+                    self.bg_sessions_lbl.configure(foreground=AMBER)
+                else:
+                    self.bg_sessions_var.set("Suspended in Background: None")
+                    self.bg_sessions_lbl.configure(foreground=FG_MUTED)
+            except Exception:
+                pass
+
+        # CRITICAL CRIU SAFETY: Never open a new Unix socket connection to `layer-*.sock`
+        # while a SUSPEND/RESUME operation is in progress! Query ONLY the session control
+        # RPC (in-memory `op_progress`) to animate the progress bar & ETA safely!
+        if self._busy:
+            self._update_busy_progress()
+            self._update_buttons(None)
+            return
 
         # If nothing hooked is selected, check opportunistically for newly launched hooked or Steam-wrapped games
         if self.selected_proc is None or not self.selected_proc.hooked:
@@ -1329,6 +1555,35 @@ class QuickResumeDesktopApp:
 
         # Special handling when selected CRIU game is SUSPENDED ON DISK (process completely closed!)
         if p.suspended_on_disk and p.is_criu_managed:
+            # Verify the remote session still exists and hasn't been auto-resumed or discarded by Steam Play!
+            if p.remote_session_sock:
+                r_path = Path(p.remote_session_sock)
+                if not r_path.exists():
+                    self._log(f"Remote suspended session for {p.name} closed/discarded externally; rescanning…")
+                    self.selected_proc = None
+                    self._refresh_storage_panel()
+                    self._refresh_processes(auto_pick=True)
+                    return
+                try:
+                    rst = RemoteCriuSessionClient(r_path, timeout=0.6).get_status()
+                    r_state = str(rst.get("state") or "")
+                    if r_state == "RUNNING":
+                        self._log(f"Remote session for {p.name} resumed externally (Steam Play); switching to live view…")
+                        self._refresh_storage_panel()
+                        self._refresh_processes(auto_pick=True)
+                        return
+                    if r_state not in ("SUSPENDED", "SUSPENDING", "RESUMING"):
+                        self.selected_proc = None
+                        self._refresh_storage_panel()
+                        self._refresh_processes(auto_pick=True)
+                        return
+                except OSError:
+                    self._log(f"Remote suspended session for {p.name} disconnected; rescanning…")
+                    self.selected_proc = None
+                    self._refresh_storage_panel()
+                    self._refresh_processes(auto_pick=True)
+                    return
+
             self.live_fps_var.set("CLOSED ON DISK")
             pre_s = f"{self._pre_freeze_fps:.1f} FPS" if self._pre_freeze_fps is not None else "—"
             self.fps_detail_var.set(
@@ -1501,7 +1756,20 @@ class QuickResumeDesktopApp:
                         self._last_comp_ratio = float(res.get("compression_ratio", 1.0))
                         self._last_vram_evicted_bytes = int(res.get("vram_evicted_bytes", 0))
                         self._last_disk_is_real_criu = True
-                        self._log(f"SUSPEND TO DISK OK: {res.get('message')}")
+                        comp_ms = self._last_timings.compress_ms
+                        mbps = (self._last_raw_bytes / 1048576.0) / (comp_ms / 1000.0) if comp_ms > 0 else 0.0
+                        self._post_ui(
+                            lambda m=mbps: (
+                                self.op_stage_var.set(
+                                    f"✓ Suspended {p.name} — {fmt_bytes(self._last_disk_bytes or 0)} on NVMe "
+                                    f"({self._last_comp_ratio or 1.0:.2f}x • {m:.0f} MB/s)"
+                                ),
+                                self.op_stage_lbl.configure(foreground=GREEN),
+                                self.op_eta_var.set(f"Completed in {fmt_ms(self._last_timings.total_suspend_ms if self._last_timings else 0)}"),
+                                self.op_progress_var.set(100.0),
+                            ),
+                        )
+                        self._log(f"SUSPEND TO DISK OK: {res.get('message')} ({mbps:.0f} MB/s compress)")
                     else:
                         self._log(f"CRIU SUSPEND FAILED: {res.get('message')}")
                         if res.get("error_detail"):
@@ -1517,7 +1785,7 @@ class QuickResumeDesktopApp:
                         if ok and on_done:
                             on_done()
 
-                    self.root.after(0, _finish)
+                    self._post_ui(_finish)
 
             threading.Thread(target=_remote_suspend_work, daemon=True).start()
             return
@@ -1570,7 +1838,7 @@ class QuickResumeDesktopApp:
                         if ok and on_done:
                             on_done()
 
-                    self.root.after(0, _finish)
+                    self._post_ui(_finish)
 
             threading.Thread(target=_criu_suspend_work, daemon=True).start()
             return
@@ -1638,6 +1906,17 @@ class QuickResumeDesktopApp:
                         self._last_thaw_ms = self._last_timings.thaw_ms
                         self._last_warmup_ms = float(res.get("first_frame_ms", self._last_timings.total_resume_ms))
                         self._cycle_count += 1
+                        self._post_ui(
+                            lambda: (
+                                self.op_stage_var.set(
+                                    f"✓ Resumed {p.name} in {fmt_ms(self._last_timings.total_resume_ms if self._last_timings else 0)} "
+                                    f"(1st frame {fmt_ms(self._last_warmup_ms)})"
+                                ),
+                                self.op_stage_lbl.configure(foreground=GREEN),
+                                self.op_eta_var.set("Running"),
+                                self.op_progress_var.set(100.0),
+                            ),
+                        )
                         self._log(f"RESUME FROM DISK OK: {res.get('message')} (PID {res.get('pid')})")
 
                         def _arm_fps() -> None:
@@ -1646,11 +1925,13 @@ class QuickResumeDesktopApp:
                             self._post_resume_start_time = None
                             self._post_resume_collecting_until = time.monotonic() + 2.8
 
-                        self.root.after(500, _arm_fps)
+                        self._post_ui(lambda: self.root.after(500, _arm_fps))
                     else:
-                        self._log(f"CRIU RESUME FAILED: {res.get('message')}")
+                        msg = str(res.get("message") or "Unknown CRIU resume failure")
+                        self._log(f"CRIU RESUME FAILED: {msg}")
                         if res.get("error_detail"):
                             self._log(f"CRIU detail:\n{res['error_detail']}")
+                        self._post_ui(lambda m=msg: messagebox.showwarning("Resume Blocked / Failed", m))
                 except Exception as exc:
                     self._log(f"CRIU RESUME error: {exc}")
                 finally:
@@ -1660,7 +1941,7 @@ class QuickResumeDesktopApp:
                         self._refresh_processes(auto_pick=False)
                         self._poll_once()
 
-                    self.root.after(0, _finish)
+                    self._post_ui(_finish)
 
             threading.Thread(target=_remote_resume_work, daemon=True).start()
             return
@@ -1693,9 +1974,11 @@ class QuickResumeDesktopApp:
 
                         self.root.after(500, _arm_fps)
                     else:
-                        self._log(f"CRIU RESUME FAILED: {res.message}")
+                        msg = str(res.message or "Unknown CRIU resume failure")
+                        self._log(f"CRIU RESUME FAILED: {msg}")
                         if res.error_detail:
                             self._log(f"CRIU detail:\n{res.error_detail}")
+                        self.root.after(0, lambda m=msg: messagebox.showwarning("Resume Blocked / Failed", m))
                 except Exception as exc:
                     self._log(f"CRIU RESUME error: {exc}")
                 finally:
@@ -1778,6 +2061,43 @@ class QuickResumeDesktopApp:
         delay_ms = 3000 if (p and p.is_criu_managed) else 2000
         self._log(f"Starting 1-click Auto Cycle: SUSPEND → sleep {delay_ms / 1000.0:.1f}s → RESUME…")
         self._do_freeze(on_done=lambda: self.root.after(delay_ms, self._do_thaw))
+
+    def _on_discard_clicked(self) -> None:
+        p = self.selected_proc
+        if self._busy or not (p and p.is_criu_managed and p.suspended_on_disk):
+            return
+        if not messagebox.askyesno(
+            "Discard Suspended Game?",
+            f"Permanently discard the suspended NVMe snapshot for {p.name}?\n\n"
+            "Any unsaved in-game progress since your last in-game save will be lost, "
+            "and disk space will be reclaimed immediately.",
+        ):
+            return
+        self._busy = True
+        self._log(f"Discarding suspended session & NVMe snapshot for {p.name}…")
+
+        def _discard_work() -> None:
+            try:
+                if p.remote_session_sock:
+                    res = RemoteCriuSessionClient(Path(p.remote_session_sock)).discard()
+                    self._log(f"DISCARD: {res.get('message')}")
+                elif p.criu_session_id and p.criu_session_id in self.criu_sessions:
+                    sess = self.criu_sessions[p.criu_session_id]
+                    sess.terminate(store=self.store, discard_slot=True)
+                    self._log(f"DISCARD: Discarded suspended session & NVMe snapshot for {sess.title}")
+            except Exception as exc:
+                self._log(f"DISCARD error: {exc}")
+            finally:
+                def _finish() -> None:
+                    self._busy = False
+                    self.selected_proc = None
+                    self._refresh_storage_panel()
+                    self._refresh_processes(auto_pick=True)
+                    self._poll_once()
+
+                self._post_ui(_finish)
+
+        threading.Thread(target=_discard_work, daemon=True).start()
 
     def _on_close(self) -> None:
         # Leave any externally launched games running, cleanly ask about games we spawned

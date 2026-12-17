@@ -18,6 +18,7 @@
    - [2.8 X11 Window Withdrawal & Audio Continuity](#28-x11-window-withdrawal--audio-continuity)
    - [2.9 NVMe Streaming Compression, Dynamic Quota & MicroSD Awareness](#29-nvme-streaming-compression-dynamic-quota--microsd-awareness)
    - [2.10 Anti-Cheat Guardrail & Stock Read-Only SteamOS Compatibility](#210-anti-cheat-guardrail--stock-read-only-steamos-compatibility)
+   - [2.11 Safety Checkpoints, Thermal/RAM Guards & Same-AppID Protection](#211-safety-checkpoints-thermalram-guards--same-appid-protection)
 3. [Measured Benchmark Stats](#3-measured-benchmark-stats)
 4. [Dead Ends, Bugs Caught & Performance Breakthroughs](#4-dead-ends-bugs-caught--performance-breakthroughs)
 5. [Steamworks Playtime & Reconnect (`SteamIpcProxy`)](#5-steamworks-playtime--reconnect-steamipcproxy)
@@ -90,7 +91,7 @@ RESUME FROM DISK (REOPEN):
   1. We copy the contents of every mapped allocation into a host RAM vector.
   2. We call `vkDestroyDevice()` (which unmaps the kernel DRM GEM VMAs).
   3. We immediately call `mmap(exact_old_va, size, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS|MAP_FIXED, -1, 0)` and `memcpy` the backup right back to the **exact same virtual address**!
-- CRIU checkpoints plain anonymous host RAM at that exact address, and on `THAW` we copy it back into the newly mapped real RADV GPU memory (only syncing GPU→shadow for `VK_MEMORY_PROPERTY_HOST_CACHED_BIT` readback buffers so write-combined upload rings are never clobbered).
+- CRIU checkpoints plain anonymous host RAM at that exact address. On `THAW`, after uploading the data into the newly allocated RADV `VkDeviceMemory`, `alias_drm_vma_to_app_va()` safely probes the owning `/dev/dri/renderD128` fd (without `MAP_FIXED`) and atomically aliases the real hardware GEM BO directly onto each allocation's exact pre-freeze `app_va` via `mmap(app_va, len, PROT_READ|PROT_WRITE, MAP_SHARED|MAP_FIXED, owning_fd, map_off)`. This achieves **zero-copy direct GPU mapping after resume** with zero per-submit shadow copies, zero `PM_SOFT_DIRTY` races, and full `VK_EXT_map_memory_placed` (`vkMapMemory2`) fallback support for VKD3D-Proton (DirectX 12).
 
 ### 2.3 Exact 64-Bit GPU Virtual Address & Descriptor Buffer Replay
 Modern Vulkan engines (including Mesa Zink, VKD3D-Proton, and DXVK) use `VK_KHR_buffer_device_address` (BDA) and `VK_EXT_descriptor_buffer`, embedding raw 64-bit GPU virtual addresses directly inside uniform buffers and descriptor buffers in RAM/VRAM.
@@ -138,6 +139,24 @@ Games open **multiple simultaneous connections** to desktop and audio services (
 - **Anti-Cheat Safety Guardrail (`anticheat_guard.py`):** Before hooking or suspending any game, checks an AreWeAntiCheatYet (AWACY) list + scans game directories/command lines for EAC, BattlEye, Vanguard, Ricochet, Javelin, GameGuard, and XignCode3 binaries. Flagged titles are hard-blocked to protect users from account bans.
 - **Immutable SteamOS Preserved:** Never disables `steamos-readonly` or writes to `/usr`. C++ compilation happens in a reproducible Podman container (`vk_layer/Containerfile` on Ubuntu 24.04, ABI-compatible with SteamOS's glibc 2.43). The Decky plugin lives in `~/homebrew/plugins/` (`"flags": ["root"]` natively in Game Mode).
 
+### 2.11 Safety Checkpoints, Thermal/RAM Guards & Same-AppID Protection
+Real-world testing on heavy **Unreal Engine 5.3 + DirectX 12 (`DragonSword Awakening`, 7.6 GiB RAM + 3.5 GiB VRAM)** exposed critical console-readiness edge cases that are now enforced across `sleepymachine-wrap`, `CriuGameSession`, `CriuSessionServer`, the Desktop Tester, and the Decky QAM backend (`daemon/src/quick_resume_daemon/health_guard.py`):
+
+1. **SteamOS Fan-Control & Thermal Pre-Flight (`check_thermal_and_fan_health`):**
+   - After an `amdgpu` GPU reset, `amdgpu` hwmon sysfs temporarily returns `EBUSY` (`Errno 16`), which can cause SteamOS's `jupiter-fan-control.service` to hit systemd's `start-limit-hit` and stay dead silently — leading to an EC emergency thermal shutdown under heavy load.
+   - SleepyMachine monitors `/var/log/jupiter-fan-control.log` freshness and live `k10temp`/`amdgpu` sensors, displays a live health indicator, and **blocks multi-GiB restores** when `jupiter-fan-control` is inactive with exact recovery instructions (`sudo systemctl restart jupiter-fan-control`).
+2. **RAM + Swap Headroom Guard (`check_resume_memory_headroom`):**
+   - Before decompressing or calling `criu restore`, compares the snapshot's `raw_bytes` against `MemAvailable` and `SwapFree`, blocking restores that would exhaust RAM or induce severe swap thrashing on 16 GiB systems.
+3. **Same-AppID & Proton `wineserver` Lock Guard + Seamless Steam Play Auto-Resume (`check_same_app_conflict`):**
+   - Two copies of the same Proton title share `/tmp/.wine-<uid>/server-<dev>-<ino>/lock` and the same save directory (including active-session `.bak` files synced by Steam AutoCloud). Launching a second copy while the first is suspended on disk caused `criu restore` (`wineserver`) to deadlock on `fcntl(F_SETLKW)` until the running copy exited.
+   - `sleepymachine-wrap` now detects an existing `SUSPENDED` session for the same `app_id` when the user clicks **Play** in Steam and **automatically resumes it** (or cleanly discards a broken suspended slot before launching fresh). `resume_from_disk()` also hard-blocks if any active session, process, or `wineserver` already holds that AppID/prefix.
+4. **CRIU Dump IPC Isolation & Non-Fatal X11 Error Handling:**
+   - Sessions transition to `state = "SUSPENDING"` *before* `FREEZE`, and all UI/Decky/server pollers skip `layer-*.sock` while `SUSPENDING` or busy — preventing external status polls from creating a CRIU `Runaway socket` mid-dump.
+   - `x11_window.py` installs a non-fatal `XSetErrorHandler` so a vanished window (`BadWindow`) during rollback can never `exit(1)` the session server.
+5. **Persistent Reboot-Surviving Logs & Orphaned Snapshot Cleanup:**
+   - Session logs mirror to `~/.local/share/steam-quick-resume/logs/` (flushed line-by-line, rotated to keep the latest 30) so diagnostics survive crashes and hard reboots (unlike `/tmp`).
+   - Startup checks detect and offer 1-click cleanup of orphaned snapshot directories from prior boots or crashed sessions, and both the Desktop Tester and Decky QAM backend prominently surface all background `[SUSPENDED ON DISK ★]` games with a 1-click **Discard Slot** action.
+
 ---
 
 ## 3. Measured Benchmark Stats
@@ -179,6 +198,13 @@ Games open **multiple simultaneous connections** to desktop and audio services (
 | `amdgpu` GPU Page Faults in `dmesg` | **0** | **0** |
 | Live Gameplay Verification (Mid-Action Suspend → Resume) | Passed (window closed & reopened, action completed seamlessly) | Passed |
 
+### D. `TurretGirls` (4K `3840×2160`, Windows Unity + DirectX 11 + DXVK + Proton 11.0)
+| Stage | Live FPS | Tracked VRAM | Suspend (`process_closed=True`) | Resume (1st Frame) | NVMe Snapshot | `amdgpu` Faults |
+|---|---:|---:|---:|---:|---:|---:|
+| **Pre-Suspend** | **153.3 FPS** | `1636.0 MiB` (`17` allocs) | — | — | — | `0` |
+| **Cycle 1** | **150.0 FPS** | `1636.0 MiB` (`17` allocs) | **5.46 s** (`freeze 2.48s`, `dump 1.11s`, `zstd 1.87s`) | **3.15 s** (`3.35 s` 1st frame, `thaw 435ms`) | `617.4 MiB` (`4.46×`) | **0** |
+| **Cycle 2** | **152.7 FPS** | `1636.0 MiB` (`16` allocs) | **4.90 s** (`freeze 2.09s`, `dump 1.08s`, `zstd 1.73s`) | **3.13 s** (`3.33 s` 1st frame, `thaw 420ms`) | `611.2 MiB` (`4.53×`) | **0** |
+
 ---
 
 ## 4. Dead Ends, Bugs Caught & Performance Breakthroughs
@@ -205,6 +231,16 @@ Every major snag we hit and how we overcame it:
    - *Fix:* Write `20000` to `/proc/sys/kernel/ns_last_pid` inside the PID namespace right before `criu restore`, giving `criu restore` PID `20001` and leaving TIDs `2..20000` completely free.
 10. **Bug Caught — PipeWire shared `memfd` audio silence across CRIU:** PipeWire shares `pipewire-memfd` ring buffers with the audio server; CRIU restores them as private copies.
     - *Fix:* Route audio through `PulseProxy` via `ALSOFT_DRIVERS=pulse` + `SDL_AUDIODRIVER=pulseaudio`.
+11. **Bug Caught — `criu dump` `Runaway socket` caused by Desktop Tester polling `layer-*.sock` mid-dump:** During `DragonSword Awakening` Run 1, `quick_resume_desktop.py`'s 500 ms timer polled `layer-113.sock` while `criu dump` was running, creating an untracked external Unix socket (`ino 2000359`).
+    - *Fix:* Set `state = "SUSPENDING"` before `FREEZE`, skip all `layer-*.sock` polling whenever `_busy` or `SUSPENDING`, and drain 100 ms before scanning socket inodes.
+12. **Bug Caught — Unhandled X11 `BadWindow` killing the session server on crash rollback:** When a game crashed before `show_windows()` ran, `libX11`'s default error handler called `exit(1)` and orphaned root-owned `unshare`/`wineserver` helpers.
+    - *Fix:* Installed a non-fatal `XSetErrorHandler` callback in `x11_window.py` and guarded rollback `show_windows()` + slot cleanup.
+13. **Bug Caught — Concurrent same-AppID launch deadlocking Proton `wineserver` POSIX lock (`46.85 s` stall) & Steam AutoCloud `.bak` save warnings:** Launching a fresh copy of a suspended game held `/tmp/.wine-1000/server-.../lock`, blocking CRIU's `wineserver` restore in `fcntl(F_SETLKW)` while two 4K UE5 instances consumed ~14+ GiB RAM.
+    - *Fix:* Added `check_same_app_conflict()` + `check_resume_memory_headroom()` + automatic seamless resume when clicking **Play** in Steam on a suspended AppID + visible background suspended-session indicator & **Discard Slot** button.
+14. **Hazard Caught — SteamOS `jupiter-fan-control` crashing silently on `EBUSY` after `amdgpu` GPU resets:** A prior GPU reset left `jupiter-fan-control.service` in `start-limit-hit` (dead), causing an EC thermal shutdown 33 minutes later under heavy UE5 load.
+    - *Fix:* Added live `check_thermal_and_fan_health()` monitoring, Desktop/Decky health alerts, and pre-resume thermal/fan safety gating.
+15. **Bug Caught — DX12 / VKD3D-Proton & Vulkan 1.4 `THAW` gaps (`DSClient.exe` `GameThread` `SIGSEGV`):** VKD3D-Proton uses `VK_EXT_map_memory_placed` (`vkMapMemory2`), `vkCreateRenderPass2`, `vkCreateDescriptorUpdateTemplate`, `vkCreatePrivateDataSlot`, bindless/mutable descriptor `pNext` chains (`VkMutableDescriptorTypeCreateInfoEXT`, `VkDescriptorSetLayoutBindingFlagsCreateInfo`, `VkDescriptorSetVariableDescriptorCountAllocateInfo`, `pTexelBufferView`, `VkWriteDescriptorSetInlineUniformBlock`), and `VkPhysicalDeviceVulkan14Features`.
+    - *Fix:* Implemented full capture/replay for all of the above in `vk_layer` (including ABI-compatible Vulkan 1.4 / `VK_EXT_map_memory_placed` fallbacks when building in the Ubuntu 24.04 Vulkan 1.3 container).
 
 ---
 

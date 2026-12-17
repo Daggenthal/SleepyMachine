@@ -37,7 +37,18 @@ sys.path.insert(0, str(DAEMON_SRC))
 
 from quick_resume_daemon.anticheat_guard import AntiCheatGuard  # noqa: E402
 from quick_resume_daemon.criu_session import CriuGameSession, PrivilegedCriuRunner  # noqa: E402
-from quick_resume_daemon.session_server import CriuSessionServer, SESSION_SOCK_DIR  # noqa: E402
+from quick_resume_daemon.health_guard import (  # noqa: E402
+    check_same_app_conflict,
+    check_thermal_and_fan_health,
+    get_persistent_log_dir,
+    prune_old_logs,
+)
+from quick_resume_daemon.session_server import (  # noqa: E402
+    CriuSessionServer,
+    RemoteCriuSessionClient,
+    SESSION_SOCK_DIR,
+    discover_remote_sessions,
+)
 from quick_resume_daemon.snapshot_store import SnapshotStore  # noqa: E402
 
 # Native OpenGL games that benefit from automatic Mesa Zink routing when launched via Steam
@@ -107,10 +118,28 @@ def _serve_session(spec_path: Path) -> int:
     sess_dir = Path(f"/tmp/sleepymachine-sess-{app_id}-{os.getpid()}")
     log_path = sess_dir / "wrapper.log"
     sess_dir.mkdir(parents=True, exist_ok=True)
+    plog_dir = get_persistent_log_dir()
+    persistent_log_path = plog_dir / f"session-{app_id}-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}.log"
+    prune_old_logs(plog_dir, keep_latest=30)
 
     def _log(msg: str) -> None:
-        with log_path.open("a", encoding="utf-8") as lf:
-            lf.write(f"[{time.strftime('%H:%M:%S')}] {msg}\n")
+        line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n"
+        for lp in (log_path, persistent_log_path):
+            try:
+                with lp.open("a", encoding="utf-8") as lf:
+                    lf.write(line)
+                    lf.flush()
+            except OSError:
+                pass
+
+    # Pre-flight thermal/fan health check recorded into persistent log
+    tf = check_thermal_and_fan_health()
+    _log(
+        f"Session host starting for {title} (AppID {app_id}) | "
+        f"fan={tf.fan_control_detail} cpu={tf.cpu_temp_c}C gpu={tf.gpu_jxn_temp_c}C"
+    )
+    for w in tf.warnings:
+        _log(f"HEALTH WARNING: {w}")
 
     session = CriuGameSession(
         title=title,
@@ -121,6 +150,7 @@ def _serve_session(spec_path: Path) -> int:
         layer_build_dir=LAYER_BUILD,
         log_fn=_log,
     )
+    session.persistent_log_path = persistent_log_path
 
     try:
         # Preserve Steam's launch env (Steam Overlay LD_PRELOAD, Steam Input, Proton, etc.)
@@ -228,90 +258,134 @@ def main() -> int:
             os.environ["MESA_LOADER_DRIVER_OVERRIDE"] = "zink"
         return _exec_untouched(cmd)
 
-    # 3. Hand off to detached SleepyMachine session host so Steam Overlay/Proton/Input are preserved
-    #    and Steam tracks only SteamIpcProxy's ephemeral sentinel PID!
-    use_zink = os.environ.get("SQR_USE_ZINK") == "1" or (
-        app_id in _AUTO_ZINK_APPIDS and os.environ.get("SQR_USE_ZINK") != "0"
-    )
-    ready_file = Path(tempfile.mktemp(prefix="sleepymachine-ready-", dir="/tmp"))
-    spec_file = Path(tempfile.mktemp(prefix="sleepymachine-spec-", dir="/tmp"))
-    spec_file.write_text(
-        json.dumps(
-            {
-                "cmd": cmd,
-                "cwd": str(cwd),
-                "title": title,
-                "app_id": app_id,
-                "use_zink": use_zink,
-                "ready_file": str(ready_file),
-                "env": dict(os.environ),
-            }
-        ),
-        encoding="utf-8",
-    )
-    os.chmod(spec_file, 0o600)
-
-    # Spawn session host in its own independent `systemd --user` transient service so
-    # Steam's `steam-runtime-supervisor` cgroup/subreaper NEVER kills X11Proxy / sessiond
-    # when `sleepymachine-wrap` returns 0 after handoff!
-    serve_cmd = [sys.executable, str(Path(__file__).resolve()), "--serve-session", str(spec_file)]
-    unit_name = f"sleepymachine-{app_id}-{os.getpid()}"
-    launched_via_systemd = False
-    try:
-        res_sd = subprocess.run(
-            [
-                "systemd-run",
-                "--user",
-                "--quiet",
-                "--collect",
-                f"--unit={unit_name}",
-                "--description=SleepyMachine Quick Resume Session",
-                "--",
-                *serve_cmd,
-            ],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=5.0,
-        )
-        launched_via_systemd = res_sd.returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        launched_via_systemd = False
-
-    if not launched_via_systemd:
-        subprocess.Popen(
-            serve_cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-            close_fds=True,
-        )
-
-    # Wait until the session host has launched the game & opened its session control socket
+    # 2b. Same-AppID Concurrency Guard & Automatic Seamless Quick Resume!
+    #     If the user clicked "Play" in Steam for a game that is already SUSPENDED ON DISK
+    #     under SleepyMachine, auto-resume it instead of launching a colliding second copy
+    #     (which would clobber save files and deadlock Proton's wineserver lock)!
     sess_sock_path: Path | None = None
-    deadline = time.monotonic() + 55.0
-    while time.monotonic() < deadline:
-        if ready_file.is_file():
+    if app_id != "0":
+        existing_sessions = discover_remote_sessions(SESSION_SOCK_DIR)
+        conflict = check_same_app_conflict(app_id=app_id, remote_sessions=existing_sessions)
+        if conflict.running_sessions:
+            # Already running under SleepyMachine — attach supervisor to the existing session
+            sess_sock_path = Path(str(conflict.running_sessions[0]["sock_path"]))
+        elif conflict.suspended_sessions and not conflict.has_running_conflict:
+            susp_sock = Path(str(conflict.suspended_sessions[0]["sock_path"]))
+            plog = get_persistent_log_dir() / f"wrap-{app_id}.log"
             try:
-                info = json.loads(ready_file.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                info = {}
-            try:
-                ready_file.unlink(missing_ok=True)
+                with plog.open("a", encoding="utf-8") as lf:
+                    lf.write(
+                        f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Steam Play detected existing SUSPENDED "
+                        f"session {susp_sock.name} for AppID {app_id} — auto-resuming...\n"
+                    )
             except OSError:
                 pass
-            if info.get("ok") and info.get("sock_path"):
-                sess_sock_path = Path(info["sock_path"])
-                break
-            # If CRIU session failed for any reason, transparently fall back to running directly!
-            return _exec_untouched(cmd)
-        time.sleep(0.1)
+            try:
+                rcli = RemoteCriuSessionClient(susp_sock, timeout=120.0)
+                rres = rcli.resume()
+                if rres.get("ok"):
+                    sess_sock_path = susp_sock
+                else:
+                    # Cleanly discard the failed suspended session so the fresh launch has no conflict
+                    try:
+                        with plog.open("a", encoding="utf-8") as lf:
+                            lf.write(
+                                f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] Auto-resume failed "
+                                f"({rres.get('message')}); discarding stale session and launching fresh.\n"
+                            )
+                    except OSError:
+                        pass
+                    try:
+                        rcli.discard()
+                    except OSError:
+                        pass
+            except OSError:
+                pass
 
-    try:
-        ready_file.unlink(missing_ok=True)
-    except OSError:
-        pass
+    # 3. Hand off to detached SleepyMachine session host so Steam Overlay/Proton/Input are preserved
+    #    and Steam tracks only SteamIpcProxy's ephemeral sentinel PID!
+    if sess_sock_path is None:
+        use_zink = os.environ.get("SQR_USE_ZINK") == "1" or (
+            app_id in _AUTO_ZINK_APPIDS and os.environ.get("SQR_USE_ZINK") != "0"
+        )
+        ready_file = Path(tempfile.mktemp(prefix="sleepymachine-ready-", dir="/tmp"))
+        spec_file = Path(tempfile.mktemp(prefix="sleepymachine-spec-", dir="/tmp"))
+        spec_file.write_text(
+            json.dumps(
+                {
+                    "cmd": cmd,
+                    "cwd": str(cwd),
+                    "title": title,
+                    "app_id": app_id,
+                    "use_zink": use_zink,
+                    "ready_file": str(ready_file),
+                    "env": dict(os.environ),
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.chmod(spec_file, 0o600)
+
+        # Spawn session host in its own independent `systemd --user` transient service so
+        # Steam's `steam-runtime-supervisor` cgroup/subreaper NEVER kills X11Proxy / sessiond
+        # when `sleepymachine-wrap` returns 0 after handoff!
+        serve_cmd = [sys.executable, str(Path(__file__).resolve()), "--serve-session", str(spec_file)]
+        unit_name = f"sleepymachine-{app_id}-{os.getpid()}"
+        launched_via_systemd = False
+        try:
+            res_sd = subprocess.run(
+                [
+                    "systemd-run",
+                    "--user",
+                    "--quiet",
+                    "--collect",
+                    f"--unit={unit_name}",
+                    "--description=SleepyMachine Quick Resume Session",
+                    "--",
+                    *serve_cmd,
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5.0,
+            )
+            launched_via_systemd = res_sd.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            launched_via_systemd = False
+
+        if not launched_via_systemd:
+            subprocess.Popen(
+                serve_cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                close_fds=True,
+            )
+
+        # Wait until the session host has launched the game & opened its session control socket
+        deadline = time.monotonic() + 55.0
+        while time.monotonic() < deadline:
+            if ready_file.is_file():
+                try:
+                    info = json.loads(ready_file.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    info = {}
+                try:
+                    ready_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                if info.get("ok") and info.get("sock_path"):
+                    sess_sock_path = Path(info["sock_path"])
+                    break
+                # If CRIU session failed for any reason, transparently fall back to running directly!
+                return _exec_untouched(cmd)
+            time.sleep(0.1)
+
+        try:
+            ready_file.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     if sess_sock_path is None:
         return 0
@@ -320,7 +394,6 @@ def main() -> int:
     # sentinel or game! Exit 0 cleanly the instant the game transitions to SUSPENDED (so Steam
     # immediately flips to "Not Playing" with 0 fake playtime!) or CLOSED!
     import signal as _sig
-    from quick_resume_daemon.session_server import RemoteCriuSessionClient
 
     stop_requested = False
 
