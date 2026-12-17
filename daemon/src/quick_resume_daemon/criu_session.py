@@ -91,6 +91,33 @@ _MAX_EPHEMERAL_FILE_BYTES = 128 * 1024 * 1024
 _MAX_EPHEMERAL_TOTAL_BYTES = 256 * 1024 * 1024
 
 
+def heal_wine_tmp_dir_permissions(uid: Optional[int] = None) -> bool:
+    """Ensure `/tmp/.wine-<uid>` (and `server-*` subdirs) have strict `0700` permissions.
+
+    `wineserver` refuses to start ANY Proton game (`wineserver: /tmp/.wine-1000 must not be
+    accessible by other users`) if `/tmp/.wine-<uid>` has any group/other permission bits set.
+    """
+    eff_uid = os.getuid() if uid is None else int(uid)
+    wine_dir = Path(f"/tmp/.wine-{eff_uid}")
+    if not wine_dir.is_dir() or wine_dir.is_symlink():
+        return False
+    healed = False
+    try:
+        st = wine_dir.stat()
+        if st.st_uid == eff_uid and (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+            os.chmod(wine_dir, 0o700)
+            healed = True
+        for child in wine_dir.iterdir():
+            if child.is_dir() and not child.is_symlink() and child.name.startswith("server-"):
+                cst = child.stat()
+                if cst.st_uid == eff_uid and (stat.S_IMODE(cst.st_mode) & 0o077) != 0:
+                    os.chmod(child, 0o700)
+                    healed = True
+    except OSError:
+        pass
+    return healed
+
+
 def capture_ephemeral_tree_state(
     root_pid: int,
     backup_dir: Path,
@@ -214,9 +241,23 @@ def capture_ephemeral_tree_state(
         )
         dir_paths.add(str(fpath.parent))
 
+    # Include EVERY intermediate ancestor directory inside `_EPHEMERAL_PREFIXES`
+    # (critical for `/tmp/.wine-1000`, which MUST be restored as `0700`, NOT `0755`!).
+    all_dir_paths: Set[str] = set()
+    for dpath_str in dir_paths:
+        cur = Path(dpath_str)
+        while True:
+            s_cur = str(cur)
+            if not any(s_cur.startswith(pref) and s_cur != pref.rstrip("/") for pref in _EPHEMERAL_PREFIXES):
+                break
+            all_dir_paths.add(s_cur)
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+
     dirs_manifest: List[Dict[str, Any]] = []
-    for dpath_str in sorted(dir_paths):
-        mode = 0o755
+    for dpath_str in sorted(all_dir_paths, key=lambda s: (len(Path(s).parts), s)):
+        mode = 0o700 if Path(dpath_str).name.startswith(".wine-") else 0o755
         try:
             st = Path(dpath_str).stat()
             mode = int(stat.S_IMODE(st.st_mode))
@@ -275,13 +316,18 @@ def restore_ephemeral_tree_state(manifest: Dict[str, Any], backup_dir: Path) -> 
     restored_files = 0
     cleared_socks = 0
 
-    for dspec in manifest.get("dirs") or []:
+    raw_dirs = list(manifest.get("dirs") or [])
+    raw_dirs.sort(key=lambda d: (len(Path(str(d.get("path", ""))).parts), str(d.get("path", ""))))
+    for dspec in raw_dirs:
         dp = Path(str(dspec["path"]))
         if not str(dp).startswith(_EPHEMERAL_PREFIXES):
             continue
         try:
             dp.mkdir(parents=True, exist_ok=True)
-            os.chmod(dp, int(dspec.get("mode", 0o755)))
+            mode = int(dspec.get("mode", 0o755))
+            if dp.name.startswith(".wine-") or dp.parent.name.startswith(".wine-"):
+                mode = 0o700
+            os.chmod(dp, mode)
             restored_dirs += 1
         except OSError:
             pass
@@ -295,6 +341,9 @@ def restore_ephemeral_tree_state(manifest: Dict[str, Any], backup_dir: Path) -> 
             continue
         try:
             fp.parent.mkdir(parents=True, exist_ok=True)
+            if fp.parent.name.startswith("server-") and fp.parent.parent.name.startswith(".wine-"):
+                os.chmod(fp.parent.parent, 0o700)
+                os.chmod(fp.parent, 0o700)
             shutil.copyfile(src, fp)
             os.chmod(fp, int(fspec.get("mode", 0o644)))
             restored_files += 1
@@ -307,11 +356,17 @@ def restore_ephemeral_tree_state(manifest: Dict[str, Any], backup_dir: Path) -> 
             continue
         try:
             sp.parent.mkdir(parents=True, exist_ok=True)
+            if sp.parent.name.startswith("server-") and sp.parent.parent.name.startswith(".wine-"):
+                os.chmod(sp.parent.parent, 0o700)
+                os.chmod(sp.parent, 0o700)
             if sp.exists() or sp.is_symlink():
                 sp.unlink(missing_ok=True)
                 cleared_socks += 1
         except OSError:
             pass
+
+    # Final safety guard: `/tmp/.wine-<uid>` MUST always be 0700 (even for older snapshots!)
+    heal_wine_tmp_dir_permissions()
 
     return {
         "dirs": restored_dirs,
@@ -574,6 +629,8 @@ class CriuGameSession:
         self.suspended_slot_id: Optional[str] = None
         self.suspended_at_monotonic: float = 0.0
         self.suspended_at_boottime: float = 0.0
+        self.active_timens_mono_offset: int = 0
+        self.active_timens_boot_offset: int = 0
         self.hidden_window_ids: List[int] = []
         self._pre_launch_windows: Set[int] = set()
         self.dumped_inodes: Set[int] = set()
@@ -1220,6 +1277,7 @@ class CriuGameSession:
         extra_env: Optional[Dict[str, str]] = None,
         wait_ipc_timeout: float = 20.0,
     ) -> int:
+        heal_wine_tmp_dir_permissions(self.uid)
         self.session_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(self.session_dir, 0o755)
         self.layer_socks_dir.mkdir(parents=True, exist_ok=True)
@@ -1583,8 +1641,10 @@ class CriuGameSession:
             empty_plugins_dir = images_dir.parent / "empty_plugins"
             empty_plugins_dir.mkdir(parents=True, exist_ok=True)
 
-        self.suspended_at_monotonic = time.monotonic()
-        self.suspended_at_boottime = read_boottime_seconds()
+        # Record the game's ACTUAL virtual CLOCK_MONOTONIC / CLOCK_BOOTTIME (including any active
+        # CLONE_NEWTIME offset from previous resumes) so multi-cycle suspends + reboots never drift!
+        self.suspended_at_monotonic = time.monotonic() + float(self.active_timens_mono_offset)
+        self.suspended_at_boottime = read_boottime_seconds() + float(self.active_timens_boot_offset)
         slot.suspended_at_monotonic = self.suspended_at_monotonic
         slot.suspended_at_boottime = self.suspended_at_boottime
 
@@ -2385,6 +2445,8 @@ class CriuGameSession:
         restored_host_pid = int(restore_res.get("pid", 0))
         if restored_host_pid > 0:
             self.pid = restored_host_pid
+        self.active_timens_mono_offset = int(offset_sec)
+        self.active_timens_boot_offset = int(boottime_offset_sec)
 
         # 5. Reconnect Steamworks IPC (spawns fresh sentinel PID & replays setup handshake) and resume proxies
         new_sentinel, recon_cnt = self.steam_proxy.reconnect_and_resume()

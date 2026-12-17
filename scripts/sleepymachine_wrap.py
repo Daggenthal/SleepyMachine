@@ -37,7 +37,12 @@ LAYER_BUILD = REPO_ROOT / "vk_layer" / "build"
 sys.path.insert(0, str(DAEMON_SRC))
 
 from quick_resume_daemon.anticheat_guard import AntiCheatGuard  # noqa: E402
-from quick_resume_daemon.criu_session import CriuGameSession, PrivilegedCriuRunner, is_pid_alive  # noqa: E402
+from quick_resume_daemon.criu_session import (
+    CriuGameSession,
+    PrivilegedCriuRunner,
+    heal_wine_tmp_dir_permissions,
+    is_pid_alive,
+)  # noqa: E402
 from quick_resume_daemon.health_guard import (  # noqa: E402
     check_same_app_conflict,
     check_thermal_and_fan_health,
@@ -281,6 +286,12 @@ def _serve_session(spec_path: Path) -> int:
             # CRIU natively checkpoints fsync (futex/shm) & esync (eventfd), but Linux 6.14+
             # /dev/ntsync char devices do not yet have a CRIU kernel dump plugin.
             os.environ.setdefault("PROTON_NO_NTSYNC", "1")
+            # Disable Proton's direct userspace RDTSC fast-path for QueryPerformanceCounter()
+            # and remap CLOCK_MONOTONIC_RAW -> CLOCK_MONOTONIC in libsqr_steam_shim.so so
+            # Linux CLONE_NEWTIME shifts ALL Windows QPC/Unity/Unreal timers seamlessly across
+            # full reboots (hardware TSC & CLOCK_MONOTONIC_RAW reset to 0 on reboot!).
+            os.environ.setdefault("WINE_DISABLE_QPC_TSC", "1")
+            os.environ.setdefault("SQR_REMAP_MONOTONIC_RAW", "1")
             # Wine's ntdll opens anon_inode:[userfaultfd] for write-watch acceleration, which
             # CRIU cannot dump; returning EPERM via libsqr_steam_shim makes Wine fall back
             # cleanly to standard mprotect/SIGSEGV write-watches (100% CRIU-compatible).
@@ -295,7 +306,7 @@ def _serve_session(spec_path: Path) -> int:
                 use_zink = True
             _log(
                 f"Unwrapped Proton from pressure-vessel/srt-bwrap for CRIU "
-                f"(PROTON_NO_NTSYNC=1, zink={use_zink}): {launch_cmd[0]}"
+                f"(PROTON_NO_NTSYNC=1, WINE_DISABLE_QPC_TSC=1, zink={use_zink}): {launch_cmd[0]}"
             )
         elif launch_cmd != cmd:
             _log(f"Stripped Steam launcher wrapper(s) for CRIU: {launch_cmd[0]}")
@@ -444,6 +455,7 @@ def _find_cold_boot_slot_for_app(store: SnapshotStore, app_id: str) -> Optional[
 
 
 def main() -> int:
+    heal_wine_tmp_dir_permissions()
     if len(sys.argv) >= 3 and sys.argv[1] == "--serve-session":
         return _serve_session(Path(sys.argv[2]))
     if len(sys.argv) >= 3 and sys.argv[1] == "--cold-resume-slot":

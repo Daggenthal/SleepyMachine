@@ -1,13 +1,36 @@
 # SleepyMachine — Session Progress & Pickup Guide
 
-**Last Updated:** 2026-12-17 11:35 CST  
+**Last Updated:** 2026-12-17 11:58 CST  
 **Repository:** `https://github.com/Daggenthal/SleepyMachine`  
 **Workspace:** `/home/deck/Documents/SleepyMachine`  
 **Target Hardware:** Valve Steam Machine (RADV NAVI33, 8 GiB VRAM + 16 GiB RAM, Micron 2500 512 GB NVMe, Linux 7.2.15-valve1, 4K `3840×2160` 240 Hz Wayland/KWin + Xwayland `:0`). Secondary target: Steam Deck (16 GiB unified APU + optional non-Express MicroSD).
 
 ---
 
-## Latest Update (2026-12-17 11:35 CST) — Critical Fixes: Decky/SteamOS UI Crashes, Reboot Hang, and Cold-Boot Black Screen / `wineserver` Crash
+## Latest Update (2026-12-17 11:58 CST) — Fix `/tmp/.wine-1000` `0700` Permissions Bug + Cold-Boot QPC/TSC Clock Stall
+
+### Root Causes Diagnosed (from `SleepyMachine-Report-20261217-114837.txt`):
+- Verified from previous fix: **zero Decky crashes, zero SteamOS UI crashes, zero reboot hangs** (`power_hooks.units_valid=true`), controller quick-suspend chord & thumbnails working, same-boot resume working (~2.0s), and cold-boot `wineserver` fsync crash completely eliminated (`drm_fds=3`, `rss=1083.9 MiB`, `procs=15`).
+1. **Why ALL Proton Games Stopped Launching After Cold-Boot Resume (`wineserver: /tmp/.wine-1000 must not be accessible by other users`):**
+   - `capture_ephemeral_tree_state()` saved `/tmp/.wine-1000/server-...` (`0700`) without saving its parent `/tmp/.wine-1000` (`0700`). `restore_ephemeral_tree_state()` called `mkdir(parents=True)` creating `/tmp/.wine-1000` with mode `0755`, causing `wineserver` to reject every Proton game on Steam (even after disabling SleepyMachine or verifying game files).
+2. **Why TurretGirls (Unity + Proton 11.0) Stalled in `futex_do_wait` (`0x7f9928c6413c`) After Cold-Boot Resume:**
+   - Proton 11.0 reads hardware `RDTSC` (and falls back to `CLOCK_MONOTONIC_RAW`) for Windows `QueryPerformanceCounter()`. Both hardware `RDTSC` and `CLOCK_MONOTONIC_RAW` reset to `0` on reboot and are NOT shifted by Linux `CLONE_NEWTIME`, causing Unity's frame timer/sleep loop to compute huge timeouts and stall indefinitely.
+   - Multi-cycle suspend/resume also recorded host `time.monotonic()` rather than the process's virtual `CLONE_NEWTIME` clock.
+
+### Fixes Implemented:
+1. **Strict `0700` Preservation & Immediate Auto-Heal for `/tmp/.wine-<uid>` (`criu_session.py`, `sleepymachine_wrap.py`, `decky_plugin/main.py`):**
+   - `capture_ephemeral_tree_state()` now captures every ancestor dir under `/tmp`, `/dev/shm`, `/run/user` shallow-to-deep; `restore_ephemeral_tree_state()` enforces `0700` on `.wine-*` and `server-*` dirs (even for older snapshots).
+   - Added `heal_wine_tmp_dir_permissions()` called automatically on Decky startup, wrapper launch, and session launch/cold-resume.
+2. **Cold-Boot-Safe Windows QPC & Monotonic Clocks (`vk_layer/src/steam_ipc_shim.c`, `scripts/sleepymachine_wrap.py`, `criu_session.py`):**
+   - Set `WINE_DISABLE_QPC_TSC=1` and `SQR_REMAP_MONOTONIC_RAW=1` for Proton launches.
+   - Intercepted `clock_gettime()` & `SYS_clock_gettime` in `libsqr_steam_shim.so` to remap `CLOCK_MONOTONIC_RAW` -> `CLOCK_MONOTONIC` (vDSO-shifted seamlessly by `CLONE_NEWTIME` across full reboots).
+   - Tracked `active_timens_mono_offset` / `active_timens_boot_offset` across multi-cycle suspends & resumes.
+3. **Upgraded Diagnostics (`scripts/sqr_criu_helper.py`, `decky_plugin/main.py`):**
+   - `_cmd_diag()` now captures up to 64 primary/graphics/audio/IO threads (filtering idle worker pools separately) so `UnityGfxDeviceW`/`dxvk`/`winepulse` are never truncated; `export_diagnostic_report()` always preserves the latest `-cold-` log.
+
+---
+
+## Earlier Update (2026-12-17 11:35 CST) — Critical Fixes: Decky/SteamOS UI Crashes, Reboot Hang, and Cold-Boot Black Screen / `wineserver` Crash
 
 ### Root Causes Diagnosed (from `SleepyMachine-Report-20261217-111121.txt`, `111224.txt`, & `111653.txt`):
 1. **Decky & SteamOS UI Repeated Crashes / Hard Reloads + Reboot Hang (`power_guard.py`, `decky_plugin/main.py`):**

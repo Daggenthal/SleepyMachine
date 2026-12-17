@@ -770,22 +770,37 @@ def _cmd_diag(args: argparse.Namespace) -> int:
         out["wchan"] = Path(f"/proc/{pid}/wchan").read_text(encoding="utf-8", errors="replace").strip()
     except OSError:
         pass
-    # Collect per-thread comm + wchan + syscall (always works across PID namespaces!)
+    # Collect per-thread comm + wchan + syscall (prioritizing main/graphics/audio/IO threads over idle worker pools!)
     threads_summary: List[Dict[str, str]] = []
+    worker_summary: List[Dict[str, str]] = []
     task_dir = Path(f"/proc/{pid}/task")
+    total_threads = 0
     if task_dir.is_dir():
-        for tdir in sorted(task_dir.iterdir(), key=lambda p: p.name)[:32]:
+        for tdir in sorted(task_dir.iterdir(), key=lambda p: int(p.name) if p.name.isdigit() else 9999999):
             if not tdir.name.isdigit():
                 continue
+            total_threads += 1
             try:
                 tcomm = (tdir / "comm").read_text(encoding="utf-8", errors="replace").strip()
                 twchan = (tdir / "wchan").read_text(encoding="utf-8", errors="replace").strip()
-                tsc = (tdir / "syscall").read_text(encoding="utf-8", errors="replace").strip().split()[:2]
-                threads_summary.append({"tid": tdir.name, "comm": tcomm, "wchan": twchan, "sc": " ".join(tsc)})
+                tsc = (tdir / "syscall").read_text(encoding="utf-8", errors="replace").strip().split()[:4]
+                item = {"tid": tdir.name, "comm": tcomm, "wchan": twchan, "sc": " ".join(tsc)}
+                is_worker_pool = (
+                    tcomm.startswith(("Job.Worker", "Background Job", "AssetGarbageCol"))
+                    and twchan in ("futex_do_wait", "futex_wait_multiple")
+                )
+                if is_worker_pool:
+                    if len(worker_summary) < 8:
+                        worker_summary.append(item)
+                else:
+                    if len(threads_summary) < 64:
+                        threads_summary.append(item)
             except OSError:
                 continue
-    if threads_summary:
-        out["threads"] = threads_summary
+    out["total_threads"] = total_threads
+    combined_threads = threads_summary + worker_summary
+    if combined_threads:
+        out["threads"] = combined_threads
     if getattr(args, "bt", False):
         # If target runs in a child PID namespace, enter its PID+mount ns so gdb resolves all threads reliably!
         ns_pid_val = pid

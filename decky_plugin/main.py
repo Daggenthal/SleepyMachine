@@ -330,6 +330,19 @@ class Plugin:
             rotate_persistent_logs(self._log_dir)
         except Exception:
             pass
+        # Auto-heal `/tmp/.wine-<uid>` permissions (must be 0700 or wineserver refuses ALL Proton games!)
+        try:
+            from quick_resume_daemon.criu_session import heal_wine_tmp_dir_permissions
+            target_uid = None
+            try:
+                target_uid = int(self._user_home.stat().st_uid)
+            except OSError:
+                target_uid = None
+            if heal_wine_tmp_dir_permissions(uid=target_uid):
+                self._dlog(f"Auto-healed /tmp/.wine-{target_uid or os.getuid()} permissions to 0700")
+        except Exception as exc:
+            self._dlog(f"Wine tmp dir check warning: {exc}")
+
         if os.geteuid() == 0 and self._criu_helper_path is not None:
             sync_res = ensure_criu_helper_sudoers(
                 helper_path=self._criu_helper_path,
@@ -1190,15 +1203,25 @@ class Plugin:
             extra_live_logs=self._collect_active_live_game_logs(),
         )
         seen_cats: Dict[str, int] = {}
+        included_paths: set[str] = set()
         for entry in logs:
             cat = entry["category"]
             limit = 3 if cat in ("live", "live_game") else 2
             if seen_cats.get(cat, 0) >= limit:
                 continue
             seen_cats[cat] = seen_cats.get(cat, 0) + 1
+            included_paths.add(str(entry["path"]))
             tail = read_log_tail(Path(entry["path"]), max_lines=160 if cat in ("live", "live_game") else 120, only_errors=False)
             sections.append(f"\n--- LOG: {entry['name']} ({entry['size_bytes']} bytes, errors={tail['error_count']}) ---")
             sections.append(tail["text"])
+
+        # Always include the latest cold-boot recovery session log so it is never pushed out by newer logs
+        for entry in logs:
+            if "-cold-" in str(entry.get("name", "")) and str(entry["path"]) not in included_paths:
+                tail = read_log_tail(Path(entry["path"]), max_lines=120, only_errors=False)
+                sections.append(f"\n--- LOG: {entry['name']} ({entry['size_bytes']} bytes, errors={tail['error_count']}) ---")
+                sections.append(tail["text"])
+                break
 
         report_text = "\n".join(sections) + "\n"
         latest_path = self._log_dir / "latest-report.txt"

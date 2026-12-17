@@ -20,6 +20,7 @@ from quick_resume_daemon.criu_controller import compute_restore_clock_offset  # 
 from quick_resume_daemon.criu_session import (  # noqa: E402
     capture_ephemeral_tree_state,
     discover_live_display_env,
+    heal_wine_tmp_dir_permissions,
     refresh_ephemeral_tree_files,
     restore_ephemeral_tree_state,
 )
@@ -543,6 +544,69 @@ class TestColdBootRebootRecovery(unittest.TestCase):
         wrap_src = (REPO_ROOT / "scripts" / "sleepymachine_wrap.py").read_text(encoding="utf-8")
         self.assertIn("--setenv={ek}={ev}", wrap_src)
         self.assertIn("GAMESCOPE_WAYLAND_DISPLAY", wrap_src)
+        self.assertIn("WINE_DISABLE_QPC_TSC", wrap_src)
+        self.assertIn("SQR_REMAP_MONOTONIC_RAW", wrap_src)
+
+    def test_ephemeral_restore_preserves_wine_tmp_dir_0700_and_auto_heals(self) -> None:
+        import stat as _stat
+
+        with tempfile.TemporaryDirectory(prefix="sqr-wineperm-", dir="/tmp") as tmp_s:
+            tmp = Path(tmp_s)
+            fake_wine = tmp / ".wine-99999"
+            fake_srv = fake_wine / "server-123-456"
+            fake_srv.mkdir(parents=True, exist_ok=True)
+            os.chmod(fake_wine, 0o700)
+            os.chmod(fake_srv, 0o700)
+            lock_f = fake_srv / "lock"
+            lock_f.write_bytes(b"")
+
+            bdir = tmp / "backup"
+            with lock_f.open("rb"):
+                manifest = capture_ephemeral_tree_state(
+                    root_pid=os.getpid(),
+                    backup_dir=bdir,
+                    extra_dirs=[fake_srv],
+                )
+            # Parent `.wine-*` directory MUST be captured in manifest with mode 0700
+            dir_modes = {d["path"]: d["mode"] for d in manifest["dirs"]}
+            self.assertIn(str(fake_wine), dir_modes)
+            self.assertEqual(dir_modes[str(fake_wine)], 0o700)
+
+            # Simulate reboot wiping `.wine-99999`
+            import shutil as _shutil
+            _shutil.rmtree(fake_wine)
+            restore_ephemeral_tree_state(manifest, bdir)
+            self.assertEqual(_stat.S_IMODE(fake_wine.stat().st_mode), 0o700)
+            self.assertEqual(_stat.S_IMODE(fake_srv.stat().st_mode), 0o700)
+
+            # Also verify pre-fix manifests (missing `.wine-*` parent entry) still restore `.wine-*` as 0700!
+            _shutil.rmtree(fake_wine)
+            old_manifest = dict(manifest)
+            old_manifest["dirs"] = [d for d in manifest["dirs"] if d["path"] != str(fake_wine)]
+            restore_ephemeral_tree_state(old_manifest, bdir)
+            self.assertEqual(_stat.S_IMODE(fake_wine.stat().st_mode), 0o700)
+            self.assertEqual(_stat.S_IMODE(fake_srv.stat().st_mode), 0o700)
+
+            # Verify heal_wine_tmp_dir_permissions fixes a broken 0755 `/tmp/.wine-<uid>`
+            broken_dir = Path(f"/tmp/.wine-{os.getuid()}")
+            had_before = broken_dir.exists()
+            old_mode = _stat.S_IMODE(broken_dir.stat().st_mode) if had_before else None
+            try:
+                broken_dir.mkdir(exist_ok=True)
+                os.chmod(broken_dir, 0o755)
+                self.assertTrue(heal_wine_tmp_dir_permissions(os.getuid()))
+                self.assertEqual(_stat.S_IMODE(broken_dir.stat().st_mode), 0o700)
+            finally:
+                if not had_before:
+                    try:
+                        broken_dir.rmdir()
+                    except OSError:
+                        pass
+                elif old_mode is not None:
+                    try:
+                        os.chmod(broken_dir, old_mode)
+                    except OSError:
+                        pass
 
 
 if __name__ == "__main__":
