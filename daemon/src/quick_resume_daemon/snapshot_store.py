@@ -64,6 +64,8 @@ class SnapshotSlot:
     game_on_microsd: bool = False
     vram_evicted_bytes: int = 0
     boot_id: str = ""
+    suspended_at_boottime: float = 0.0
+    cold_boot_capable: bool = False
     thumbnail_path: Optional[str] = None
     timings: StageTimingsMs = field(default_factory=StageTimingsMs)
 
@@ -543,6 +545,8 @@ class SnapshotStore:
             game_on_microsd=bool(data.get("game_on_microsd", False)),
             vram_evicted_bytes=int(data.get("vram_evicted_bytes", 0)),
             boot_id=str(data.get("boot_id", "")),
+            suspended_at_boottime=float(data.get("suspended_at_boottime", 0.0) or 0.0),
+            cold_boot_capable=bool(data.get("cold_boot_capable", False)),
             thumbnail_path=data.get("thumbnail_path"),
             timings=timings,
         )

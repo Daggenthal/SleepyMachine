@@ -931,8 +931,33 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateXcbSurfaceKHR(
 
     std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
     VkSurfaceKHR real_surf = VK_NULL_HANDLE;
-    VkResult res = inst->dispatch.CreateXcbSurfaceKHR(
-        inst->real_instance, pCreateInfo, pAllocator, &real_surf);
+    void* owned_xcb = nullptr;
+    VkResult res = VK_ERROR_INITIALIZATION_FAILED;
+    if (pCreateInfo) {
+        const uint32_t orig_win = static_cast<uint32_t>(pCreateInfo->window);
+        const uint32_t mapped_win = remap_x11_window_id(orig_win);
+        if (mapped_win != orig_win) {
+            void* priv_conn = open_private_xcb_connection();
+            if (priv_conn) {
+                VkXcbSurfaceCreateInfoKHR xci = *pCreateInfo;
+                xci.connection = static_cast<xcb_connection_t*>(priv_conn);
+                xci.window = static_cast<xcb_window_t>(mapped_win);
+                res = inst->dispatch.CreateXcbSurfaceKHR(inst->real_instance, &xci, pAllocator, &real_surf);
+                if (res == VK_SUCCESS && real_surf != VK_NULL_HANDLE) {
+                    owned_xcb = priv_conn;
+                    SQR_LOG_INFO("CreateXcbSurfaceKHR: cold-boot remapped win 0x%x -> 0x%x (private XCB %p)",
+                                 orig_win, mapped_win, priv_conn);
+                } else {
+                    void* dummy_xlib = nullptr;
+                    close_owned_surface_connections(priv_conn, dummy_xlib);
+                }
+            }
+        }
+    }
+    if (real_surf == VK_NULL_HANDLE) {
+        res = inst->dispatch.CreateXcbSurfaceKHR(
+            inst->real_instance, pCreateInfo, pAllocator, &real_surf);
+    }
     if (res == VK_SUCCESS && pCreateInfo && pSurface) {
         VkSurfaceKHR vh = alloc_virtual_handle<VkSurfaceKHR>();
         SurfaceRecord rec{};
@@ -941,6 +966,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateXcbSurfaceKHR(
         rec.platform = SurfacePlatform::Xcb;
         rec.xcb_connection = pCreateInfo->connection;
         rec.xcb_window = static_cast<uint32_t>(pCreateInfo->window);
+        rec.owned_xcb_connection = owned_xcb;
         std::lock_guard<std::mutex> lock(inst->state_mutex);
         inst->surfaces[vh] = rec;
         *pSurface = vh;
@@ -962,8 +988,34 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateXlibSurfaceKHR(
 
     std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
     VkSurfaceKHR real_surf = VK_NULL_HANDLE;
-    VkResult res = inst->dispatch.CreateXlibSurfaceKHR(
-        inst->real_instance, pCreateInfo, pAllocator, &real_surf);
+    void* owned_xcb = nullptr;
+    VkResult res = VK_ERROR_INITIALIZATION_FAILED;
+    if (pCreateInfo && inst->dispatch.CreateXcbSurfaceKHR) {
+        const uint32_t orig_win = static_cast<uint32_t>(pCreateInfo->window);
+        const uint32_t mapped_win = remap_x11_window_id(orig_win);
+        if (mapped_win != orig_win) {
+            void* priv_conn = open_private_xcb_connection();
+            if (priv_conn) {
+                VkXcbSurfaceCreateInfoKHR xci{};
+                xci.sType = VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR;
+                xci.connection = static_cast<xcb_connection_t*>(priv_conn);
+                xci.window = static_cast<xcb_window_t>(mapped_win);
+                res = inst->dispatch.CreateXcbSurfaceKHR(inst->real_instance, &xci, pAllocator, &real_surf);
+                if (res == VK_SUCCESS && real_surf != VK_NULL_HANDLE) {
+                    owned_xcb = priv_conn;
+                    SQR_LOG_INFO("CreateXlibSurfaceKHR: cold-boot remapped win 0x%x -> 0x%x (private XCB %p)",
+                                 orig_win, mapped_win, priv_conn);
+                } else {
+                    void* dummy_xlib = nullptr;
+                    close_owned_surface_connections(priv_conn, dummy_xlib);
+                }
+            }
+        }
+    }
+    if (real_surf == VK_NULL_HANDLE) {
+        res = inst->dispatch.CreateXlibSurfaceKHR(
+            inst->real_instance, pCreateInfo, pAllocator, &real_surf);
+    }
     if (res == VK_SUCCESS && pCreateInfo && pSurface) {
         VkSurfaceKHR vh = alloc_virtual_handle<VkSurfaceKHR>();
         SurfaceRecord rec{};
@@ -972,6 +1024,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateXlibSurfaceKHR(
         rec.platform = SurfacePlatform::Xlib;
         rec.xlib_dpy = pCreateInfo->dpy;
         rec.xlib_window = static_cast<unsigned long>(pCreateInfo->window);
+        rec.owned_xcb_connection = owned_xcb;
         std::lock_guard<std::mutex> lock(inst->state_mutex);
         inst->surfaces[vh] = rec;
         *pSurface = vh;

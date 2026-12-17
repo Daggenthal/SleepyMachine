@@ -340,6 +340,23 @@ class Plugin:
                 )
             elif not sync_res.get("ok"):
                 self._dlog(f"CRIU helper sudoers sync warning: {sync_res.get('error')}")
+        if self._store.config.auto_suspend_on_power_event:
+            try:
+                cur_hooks = get_power_hook_status(user_home=self._user_home)
+                if not cur_hooks.get("installed") or not cur_hooks.get("shutdown_hook_enabled"):
+                    hook_candidates = [
+                        _PLUGIN_DIR.parent / "scripts" / "sleepymachine-power-hook.py",
+                        Path(self._wrapper_path).resolve().parent / "sleepymachine-power-hook.py",
+                    ]
+                    hook_script = next((p for p in hook_candidates if p.is_file()), None)
+                    if hook_script is not None:
+                        hres = install_power_hooks(hook_script, enable=True, user_home=self._user_home)
+                        self._dlog(
+                            f"Auto-synced power auto-suspend hooks: installed={hres.get('installed')} "
+                            f"shutdown_enabled={hres.get('shutdown_hook_enabled')}"
+                        )
+            except Exception as exc:
+                self._dlog(f"Power hook auto-sync warning: {exc}")
         self._dlog("SleepyMachine Decky backend initialized")
 
     def _dlog(self, msg: str) -> None:
@@ -455,6 +472,15 @@ class Plugin:
             item["from_previous_boot"] = bool(
                 cur_boot_id and (not slot.boot_id or slot.boot_id != cur_boot_id)
             )
+            rb_file = Path(slot.images_dir).parent / "reboot_state.json"
+            cold_rec = False
+            if rb_file.is_file():
+                try:
+                    rb_data = json.loads(rb_file.read_text(encoding="utf-8"))
+                    cold_rec = bool(rb_data.get("cold_boot_capable", False))
+                except (OSError, json.JSONDecodeError):
+                    cold_rec = False
+            item["cold_boot_recoverable"] = cold_rec
             item["thumbnail_data_url"] = (
                 thumbnail_to_data_url(Path(slot.thumbnail_path)) if slot.thumbnail_path else ""
             )
@@ -482,6 +508,7 @@ class Plugin:
         out["orphaned_slots"] = orph.orphaned_slot_ids
         out["orphaned_details"] = orph.orphaned_details
         out["reboot_stale_count"] = orph.reboot_stale_count
+        out["cold_boot_recoverable_count"] = orph.cold_boot_recoverable_count
         out["orphaned_reclaimable_bytes"] = orph.total_reclaimable_bytes
         out["persistent_log_dir"] = str(get_persistent_log_dir())
         out["battery"] = asdict(bat)
@@ -627,6 +654,10 @@ class Plugin:
 
     async def cleanup_orphaned_snapshots(self) -> Dict[str, Any]:
         rep = cleanup_orphaned_snapshots(self._store.root_dir)
+        self._dlog(
+            f"Cleaned {len(rep.orphaned_slot_ids)} orphaned snapshot(s) "
+            f"({rep.total_reclaimable_bytes} B freed; preserved {rep.cold_boot_recoverable_count} cold-boot recoverable)"
+        )
         return asdict(rep)
 
     async def check_resume_preflight(
@@ -815,6 +846,122 @@ class Plugin:
 
     async def reconcile_boot(self) -> Dict[str, Any]:
         return await asyncio.to_thread(reconcile_boot_state, self._store.root_dir)
+
+    async def cold_resume_slot(self, slot_id: str) -> Dict[str, Any]:
+        """Resume a persistent cold-boot-recoverable NVMe snapshot after a full reboot / shutdown."""
+        self._dlog(f"COLD_RESUME request: slot_id={slot_id}")
+
+        def _do_cold_resume() -> Dict[str, Any]:
+            import tempfile
+            from quick_resume_daemon.criu_session import discover_live_display_env
+
+            slot = self._store.get_slot(slot_id)
+            if slot is None:
+                return {"ok": False, "message": f"Snapshot slot {slot_id} not found"}
+
+            # Respect Xbox Quick Switch: auto-suspend any currently running managed game first
+            auto_suspended: List[str] = []
+            if self._store.config.auto_suspend_on_switch:
+                existing = discover_remote_sessions()
+                other = find_running_steam_games(remote_sessions=existing, exclude_app_id=slot.app_id)
+                if other.get("unmanaged_running"):
+                    names = ", ".join(g.get("title", "Game") for g in other["unmanaged_running"])
+                    return {
+                        "ok": False,
+                        "message": f"Close unmanaged running game ({names}) before resuming {slot.title}.",
+                    }
+                for rs in other.get("managed_running", []):
+                    sres = RemoteCriuSessionClient(Path(str(rs["sock_path"])), timeout=120.0).suspend(
+                        codec=self._store.config.compression or "zstd-fast"
+                    )
+                    if not sres.get("ok"):
+                        return {
+                            "ok": False,
+                            "message": f"Could not auto-suspend {rs.get('title')}: {sres.get('message')}",
+                        }
+                    auto_suspended.append(str(rs.get("title") or rs.get("app_id")))
+
+            wrap_py = Path(self._wrapper_path).resolve().parent / "sleepymachine_wrap.py"
+            if not wrap_py.is_file():
+                wrap_py = _PLUGIN_DIR.parent / "scripts" / "sleepymachine_wrap.py"
+            if not wrap_py.is_file():
+                return {"ok": False, "message": f"sleepymachine_wrap.py not found at {wrap_py}"}
+
+            uid: Optional[int] = None
+            gid: Optional[int] = None
+            if os.geteuid() == 0:
+                try:
+                    st = self._user_home.stat()
+                    if st.st_uid != 0:
+                        uid = int(st.st_uid)
+                        gid = int(st.st_gid)
+                except OSError:
+                    pass
+            eff_uid = uid if uid is not None else os.getuid()
+            env = dict(os.environ)
+            env["HOME"] = str(self._user_home)
+            env["XDG_RUNTIME_DIR"] = f"/run/user/{eff_uid}"
+            bus_p = Path(f"/run/user/{eff_uid}/bus")
+            if bus_p.exists():
+                env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus_p}"
+            env["STEAM_QUICK_RESUME_STORE"] = str(self._store.root_dir)
+            for k, v in discover_live_display_env(uid=eff_uid).items():
+                env[k] = v
+
+            ready_file = Path(tempfile.mktemp(prefix="sleepymachine-cold-ready-", dir="/tmp"))
+            cold_cmd = [
+                sys.executable,
+                str(wrap_py),
+                "--cold-resume-slot",
+                slot_id,
+                "--ready-file",
+                str(ready_file),
+            ]
+            popen_kwargs: Dict[str, Any] = {
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+                "start_new_session": True,
+                "close_fds": True,
+                "env": env,
+            }
+            if uid is not None and gid is not None:
+                popen_kwargs["user"] = uid
+                popen_kwargs["group"] = gid
+
+            subprocess.Popen(cold_cmd, **popen_kwargs)
+
+            deadline = time.monotonic() + 110.0
+            while time.monotonic() < deadline:
+                if ready_file.is_file():
+                    try:
+                        info = json.loads(ready_file.read_text(encoding="utf-8"))
+                    except (OSError, json.JSONDecodeError):
+                        time.sleep(0.05)
+                        continue
+                    try:
+                        ready_file.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    info["auto_suspended_games"] = auto_suspended
+                    return info
+                time.sleep(0.1)
+            try:
+                ready_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return {
+                "ok": False,
+                "message": f"Timed out waiting for cold-boot resume of {slot.title}",
+                "error_detail": "Cold-boot session host did not report ready within 110s",
+            }
+
+        res = await asyncio.to_thread(_do_cold_resume)
+        self._dlog(
+            f"COLD_RESUME result ({slot_id}): ok={res.get('ok')} msg={res.get('message')} "
+            f"err={str(res.get('error') or res.get('error_detail') or '')[:300]}"
+        )
+        return res
 
     async def resume_remote_session(self, sock_path: str) -> Dict[str, Any]:
         self._dlog(f"RESUME request: sock={Path(sock_path).name}")
@@ -1072,7 +1219,9 @@ class Plugin:
         return asdict(verdict)
 
     async def discard_slot(self, slot_id: str) -> bool:
-        return self._store.discard_slot(slot_id)
+        ok = self._store.discard_slot(slot_id)
+        self._dlog(f"DISCARD slot_id={slot_id} ok={ok}")
+        return ok
 
     async def suspend_game(
         self,

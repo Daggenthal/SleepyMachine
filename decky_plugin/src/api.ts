@@ -103,6 +103,10 @@ export const resumeRemoteSession = callable<[sock_path: string], RemoteOperation
   "resume_remote_session"
 );
 
+export const coldResumeSlot = callable<[slot_id: string], RemoteOperationResult>(
+  "cold_resume_slot"
+);
+
 export const switchAndResumeSession = callable<
   [sock_path: string, auto_suspend_running?: boolean],
   RemoteOperationResult

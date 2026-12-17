@@ -101,7 +101,10 @@ def suspend_all_running_sessions(
         title = str(sess.get("title") or sess.get("app_id") or "Game")
         sp = Path(str(sess["sock_path"]))
         try:
-            out = RemoteCriuSessionClient(sp, timeout=timeout).suspend(codec=codec or "zstd-fast")
+            out = RemoteCriuSessionClient(sp, timeout=timeout).suspend(
+                codec=codec or "zstd-fast",
+                background_compress=False,
+            )
             if out.get("ok"):
                 res.suspended_games.append(title)
             else:
@@ -128,6 +131,47 @@ def _user_systemd_dir(user_home: Optional[Path] = None) -> Path:
     return home / ".config" / "systemd" / "user"
 
 
+def _resolve_target_user_context(user_home: Optional[Path] = None) -> tuple[Optional[int], Optional[int], Dict[str, str]]:
+    """Return `(uid, gid, env)` for running `systemctl --user` even when invoked as root (Decky)."""
+    home = user_home or Path(os.environ.get("DECKY_USER_HOME") or str(Path.home()))
+    env = dict(os.environ)
+    env["HOME"] = str(home)
+    uid: Optional[int] = None
+    gid: Optional[int] = None
+    if os.geteuid() == 0:
+        try:
+            st = home.stat()
+            if st.st_uid != 0:
+                uid = int(st.st_uid)
+                gid = int(st.st_gid)
+        except OSError:
+            pass
+    eff_uid = uid if uid is not None else os.getuid()
+    env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{eff_uid}")
+    bus_path = Path(env["XDG_RUNTIME_DIR"]) / "bus"
+    if bus_path.exists():
+        env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus_path}"
+    return (uid, gid, env)
+
+
+def _run_systemctl_user(
+    args: List[str],
+    user_home: Optional[Path] = None,
+    timeout: float = 4.0,
+) -> subprocess.CompletedProcess[str]:
+    uid, gid, env = _resolve_target_user_context(user_home)
+    kwargs: Dict[str, Any] = {
+        "capture_output": True,
+        "text": True,
+        "timeout": timeout,
+        "env": env,
+    }
+    if uid is not None and gid is not None:
+        kwargs["user"] = uid
+        kwargs["group"] = gid
+    return subprocess.run(["systemctl", "--user", *args], **kwargs)
+
+
 def get_power_hook_status(user_home: Optional[Path] = None) -> Dict[str, Any]:
     """Check whether the user systemd shutdown & critical-battery auto-suspend hooks are installed."""
     unit_dir = _user_systemd_dir(user_home)
@@ -137,12 +181,7 @@ def get_power_hook_status(user_home: Optional[Path] = None) -> Dict[str, Any]:
 
     def _is_enabled(unit_name: str) -> bool:
         try:
-            proc = subprocess.run(
-                ["systemctl", "--user", "is-enabled", unit_name],
-                capture_output=True,
-                text=True,
-                timeout=2.0,
-            )
+            proc = _run_systemctl_user(["is-enabled", unit_name], user_home=user_home, timeout=2.0)
             return proc.returncode == 0 and proc.stdout.strip() == "enabled"
         except (OSError, subprocess.SubprocessError):
             return False
@@ -204,20 +243,33 @@ AccuracySec=5s
 WantedBy=timers.target
 """
 
-    (unit_dir / PRE_SHUTDOWN_UNIT).write_text(pre_shutdown_content, encoding="utf-8")
-    (unit_dir / BATTERY_WATCH_SERVICE).write_text(battery_service_content, encoding="utf-8")
-    (unit_dir / BATTERY_WATCH_TIMER).write_text(battery_timer_content, encoding="utf-8")
+    written_paths = [
+        unit_dir / PRE_SHUTDOWN_UNIT,
+        unit_dir / BATTERY_WATCH_SERVICE,
+        unit_dir / BATTERY_WATCH_TIMER,
+    ]
+    written_paths[0].write_text(pre_shutdown_content, encoding="utf-8")
+    written_paths[1].write_text(battery_service_content, encoding="utf-8")
+    written_paths[2].write_text(battery_timer_content, encoding="utf-8")
 
-    # Best-effort systemctl --user enable/disable (handles Decky root context gracefully)
+    # Ensure deck owns the unit files & ~/.config/systemd/user when installed by root Decky backend
+    uid, gid, _env = _resolve_target_user_context(user_home)
+    if uid is not None and gid is not None:
+        for p in (unit_dir.parent.parent, unit_dir.parent, unit_dir, *written_paths):
+            try:
+                os.chown(p, uid, gid)
+            except OSError:
+                pass
+
+    # Best-effort systemctl --user enable/disable (runs under target user context when invoked as root)
     systemctl_ok = False
     systemctl_err = ""
     try:
-        subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True, timeout=4.0)
+        _run_systemctl_user(["daemon-reload"], user_home=user_home, timeout=4.0)
         action = "enable" if enable else "disable"
-        p1 = subprocess.run(
-            ["systemctl", "--user", action, "--now", PRE_SHUTDOWN_UNIT, BATTERY_WATCH_TIMER],
-            capture_output=True,
-            text=True,
+        p1 = _run_systemctl_user(
+            [action, "--now", PRE_SHUTDOWN_UNIT, BATTERY_WATCH_TIMER],
+            user_home=user_home,
             timeout=5.0,
         )
         systemctl_ok = p1.returncode == 0

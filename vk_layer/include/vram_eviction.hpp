@@ -9,6 +9,9 @@
 namespace sqr {
 
 void close_owned_surface_connections(void*& owned_xcb, void*& owned_xlib);
+void* open_private_xcb_connection();
+void reload_x11_window_remap();
+uint32_t remap_x11_window_id(uint32_t old_win);
 
 class VramEvictionController {
 public:

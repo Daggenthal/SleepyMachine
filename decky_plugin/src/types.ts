@@ -197,6 +197,7 @@ export interface SystemHealthInfo {
   orphaned_slots: string[];
   orphaned_details?: OrphanedSlotDetail[];
   reboot_stale_count?: number;
+  cold_boot_recoverable_count?: number;
   orphaned_reclaimable_bytes: number;
   persistent_log_dir: string;
   battery?: BatteryStatusInfo;
@@ -258,6 +259,8 @@ export interface SnapshotSlot {
   vram_evicted_bytes: number;
   boot_id?: string;
   from_previous_boot?: boolean;
+  cold_boot_capable?: boolean;
+  cold_boot_recoverable?: boolean;
   thumbnail_path?: string | null;
   thumbnail_data_url?: string;
   timings: StageTimingsMs;

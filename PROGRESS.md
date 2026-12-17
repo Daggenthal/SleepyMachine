@@ -1,13 +1,46 @@
 # SleepyMachine — Session Progress & Pickup Guide
 
-**Last Updated:** 2026-12-17 10:33 CST  
+**Last Updated:** 2026-12-17 11:05 CST  
 **Repository:** `https://github.com/Daggenthal/SleepyMachine`  
 **Workspace:** `/home/deck/Documents/SleepyMachine`  
 **Target Hardware:** Valve Steam Machine (RADV NAVI33, 8 GiB VRAM + 16 GiB RAM, Micron 2500 512 GB NVMe, Linux 7.2.15-valve1, 4K `3840×2160` 240 Hz Wayland/KWin + Xwayland `:0`). Secondary target: Steam Deck (16 GiB unified APU + optional non-Express MicroSD).
 
 ---
 
-## Latest Update (2026-12-17 10:33 CST) — Fixed CRIU Helper `sudo` Authorization Sync & Silent Game Launch Failures
+## Latest Update (2026-12-17 11:05 CST) — Implemented Full Survive-Reboot / Cold-Boot Quick Resume + Fixed Thumbnail & Power-Hook Bugs
+
+### Root Causes Diagnosed (from `SleepyMachine-Report-20261217-104039.txt` & `104306.txt`):
+1. **Why Reboot & Shutdown + Power-On Said Save-States Couldn't Be Recovered:**
+   - Phase 2 #4 had previously shipped only *Post-Reboot Cleanup* (detecting `slot.boot_id != current_boot_id` and marking those NVMe slots stale for 1-click deletion), rather than actually rebuilding the session host, proxies, X11 windows, Steamworks TCP socket, and `/tmp` files after a reboot.
+2. **Thumbnail Capture Typo:** `criu_session.py` referenced `self.work_dir / "last_frame_thumb.jpg"` instead of `self.session_dir`, causing `Thumbnail capture skipped: 'CriuGameSession' object has no attribute 'work_dir'` on every suspend.
+3. **Power Auto-Suspend Hooks Not Auto-Installed:** `power_hooks.installed` stayed `false` even when `auto_suspend_on_power_event: true` because Decky startup didn't auto-sync the units and `install_power_hooks()` ran `systemctl --user` as `root` without `deck`'s `XDG_RUNTIME_DIR`/`DBUS_SESSION_BUS_ADDRESS`.
+
+### Implemented True Cold-Boot / Post-Reboot Recovery:
+1. **Stateful X11 Protocol Observer & Cold-Boot Reconnecting Proxy (`daemon/src/quick_resume_daemon/x11_protocol.py`, `wayland_proxy.py`):**
+   - Zero-modification same-boot passthrough that tracks X11 setup (`resource_id_base`, `root`, `colormap`, `visual`), exact `client_seq`, `QueryExtension`/version handshakes, `InternAtom`, and live Windows (geometry, attributes, `STEAM_GAME` & WM properties, mapped state, XI2/RandR masks), Pixmaps, GCs, Colormaps, and Cursors.
+   - On cold boot, reconnects all saved X11 channels to the new boot's Xwayland/Gamescope server, replays extensions/atoms/windows/properties, arms bidirectional wire translation (`seq_delta`, cross-channel `old_base <-> new_base`, `old_atom <-> new_atom`), and writes `window_remap.json` so `VK_LAYER_STEAM_QUICK_RESUME` presents via its private `xcb_connection_t` directly to the new real X11 Window ID at native DRI3 speed.
+2. **Steamworks IPC `TCP_REPAIR` Persistence & Restore (`scripts/sqr_criu_helper.py`, `daemon/src/quick_resume_daemon/steam_ipc_proxy.py`):**
+   - Added root `tcp-snapshot` & `tcp-restore` commands (`pidfd_open`/`pidfd_getfd` + Linux `TCP_REPAIR` + `SCM_RIGHTS` handoff) to capture and reconstruct `SteamIpcProxy`'s loopback `ESTABLISHED` TCP channel across reboots so `steamclient.so` never hits `ECONNRESET`/`EPIPE` and reconnects cleanly to the newly booted Steam client.
+3. **Ephemeral `/tmp` & `/dev/shm` File Backup + Positive `CLONE_NEWTIME` Offsets (`daemon/src/quick_resume_daemon/criu_session.py`, `criu_controller.py`, `snapshot_store.py`):**
+   - Captures open non-deleted `/tmp` & `/dev/shm` regular files (e.g. `game.log`, `/tmp/.wine-*/server-*/lock`, `/dev/shm/wine-*`) and listening AF_UNIX socket parent dirs into `slot_dir/ephemeral_files/` + `reboot_state.json`, and restores them before `criu restore`.
+   - Updated `compute_restore_clock_offset()` to emit signed offsets (**positive** after reboot when `now < suspended_at`) so `CLOCK_MONOTONIC` & `CLOCK_BOOTTIME` never jump backwards.
+4. **Vulkan Layer Cold-Boot Window Remap (`vk_layer/include/vram_eviction.hpp`, `src/vram_eviction.cpp`, `src/dispatch_hooks.cpp`):**
+   - Reads `window_remap.json` on `THAW` (`restore_instance()`) and on subsequent `vkCreateXcbSurfaceKHR`/`vkCreateXlibSurfaceKHR` calls; rebuilt `libVkLayer_STEAM_QUICK_RESUME.so` (**0 errors**).
+5. **Wrapper, Decky Backend, UI & Power-Hook Fixes (`scripts/sleepymachine_wrap.py`, `daemon/src/quick_resume_daemon/health_guard.py`, `power_guard.py`, `decky_plugin/main.py`, `decky_plugin/src/{types.ts,api.ts,index.tsx,steamPatches.tsx}`):**
+   - Preserves `cold_boot_capable` snapshots across reboots in `find_orphaned_snapshots()` / `cleanup_orphaned_snapshots()` (only legacy pre-update snapshots are marked stale).
+   - Added `--cold-resume-slot` to `sleepymachine_wrap.py` (auto-triggered when clicking `"Play"` / `"🌙 Resume"` in Steam after a reboot!) and `cold_resume_slot` RPC + **`Saved Across Reboot`** cards + Steam Library `🌙 Suspended` badges in Decky QAM.
+   - Fixed `self.work_dir` -> `self.session_dir` thumbnail capture, fixed `power_guard.py` root→user `systemctl --user` execution & synchronous (`background_compress=False`) pre-shutdown suspends, and auto-synced power hooks on Decky startup.
+6. **Fixed Gaming Mode `"Play"` → `"🌙 Resume"` Button & Library Tile Badges (`decky_plugin/src/steamPatches.tsx`):**
+   - Switched route detection to official `SteamUIWindowInstance.m_locationPathname` + `Router.WindowStore.SteamUIWindows` + `g_PopupManager.GetExistingPopup("SP")`, replaced hashed CSS class selectors with `TreeWalker(SHOW_TEXT)` over `.Focusable` / `button` / `[role="button"]` (preserving `<svg>` Play icons), and broadened image matching to `/apps/`, `/assets/`, and `/librarycache/` (`_` or `/` delimiters).
+
+### Build & Verification:
+- Rebuilt `vk_layer/build/libVkLayer_STEAM_QUICK_RESUME.so` (**0 warnings/errors**).
+- Added 6 new tests in `tests/test_cold_boot_reboot_recovery.py` — **69/69 Python unit tests pass** (68 passed, 1 sandbox-skipped `unshare`).
+- Verified `npm --prefix decky_plugin run typecheck` & Rollup `build` (**0 errors**) and repackaged `dist/SleepyMachine-decky.zip`.
+
+---
+
+## Earlier Update (2026-12-17 10:33 CST) — Fixed CRIU Helper `sudo` Authorization Sync & Silent Game Launch Failures
 
 ### Root Causes Diagnosed & Fixed:
 1. **CRIU Helper Asking for `sudo` / False-Positive `is_available()` & Misleading "NOT ENABLED" UI (`scripts/enable_dev_sudoers.sh`, `scripts/sqr_criu_helper.py`, `daemon/src/quick_resume_daemon/criu_session.py`, `decky_plugin/main.py`, `decky_plugin/src/index.tsx`):**

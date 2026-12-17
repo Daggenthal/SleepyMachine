@@ -469,7 +469,10 @@ class WaylandSocketProxy:
                     )
 
             if listen_sock is not None:
-                sel.register(listen_sock, selectors.EVENT_READ, ("accept", 0))
+                try:
+                    sel.register(listen_sock, selectors.EVENT_READ, ("accept", 0))
+                except (OSError, ValueError):
+                    pass
             for cid, cli, up, need_cli_w, need_up_w in channel_snapshot:
                 if cli is not None:
                     # Keep reading client->upstream even while paused so in-flight requests
@@ -903,11 +906,20 @@ def create_x11_proxy(
     upstream_display: str = ":0",
     proxy_display_num: int = 99,
 ) -> tuple[UnixStreamProxy, str]:
-    """Create a stateful X11/XWayland proxy socket at /tmp/.X11-unix/X<proxy_display_num>."""
+    """Create a stateful X11/XWayland protocol-aware proxy socket at /tmp/.X11-unix/X<proxy_display_num>."""
+    from .x11_protocol import X11ProtocolProxy
+
     upstream_num = upstream_display.lstrip(":").split(".", 1)[0]
     upstream_path = Path(f"/tmp/.X11-unix/X{upstream_num}")
     listen_path = Path(f"/tmp/.X11-unix/X{proxy_display_num}")
-    return (UnixStreamProxy(upstream_path=upstream_path, listen_path=listen_path, name=f"X11Proxy(:{proxy_display_num})"), f":{proxy_display_num}")
+    return (
+        X11ProtocolProxy(
+            upstream_path=upstream_path,
+            listen_path=listen_path,
+            name=f"X11Proxy(:{proxy_display_num})",
+        ),
+        f":{proxy_display_num}",
+    )
 
 
 def create_pipewire_proxy(
@@ -1046,7 +1058,7 @@ class GameProxyBundle:
         self.env_overrides: Dict[str, str] = {}
         self._started = False
 
-    def start(self) -> Dict[str, str]:
+    def start(self, preferred_x11_display_num: Optional[int] = None) -> Dict[str, str]:
         if self._started:
             return dict(self.env_overrides)
 
@@ -1082,7 +1094,34 @@ class GameProxyBundle:
         up_num = self.upstream_display.lstrip(":").split(".", 1)[0]
         x11_up = Path(f"/tmp/.X11-unix/X{up_num}")
         if x11_up.exists():
-            proxy_num = _pick_free_x11_display_num()
+            if preferred_x11_display_num is not None:
+                pref_sock = Path(f"/tmp/.X11-unix/X{preferred_x11_display_num}")
+                if pref_sock.exists():
+                    # Reclaim stale preferred display socket if not actively listening
+                    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    try:
+                        probe.settimeout(0.15)
+                        probe.connect(str(pref_sock))
+                        proxy_num = _pick_free_x11_display_num()
+                    except OSError:
+                        try:
+                            pref_sock.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        proxy_num = (
+                            preferred_x11_display_num
+                            if not pref_sock.exists()
+                            else _pick_free_x11_display_num()
+                        )
+                    finally:
+                        try:
+                            probe.close()
+                        except OSError:
+                            pass
+                else:
+                    proxy_num = preferred_x11_display_num
+            else:
+                proxy_num = _pick_free_x11_display_num()
             x11_proxy, display_val = create_x11_proxy(self.upstream_display, proxy_num)
             x11_proxy.start(mode=0o666)
             self.proxies["x11"] = x11_proxy
@@ -1140,6 +1179,23 @@ class GameProxyBundle:
         self.env_overrides = env
         self._started = True
         return dict(env)
+
+    def export_x11_state(self, allowed_inodes: Optional[set[int]] = None) -> Dict[str, object]:
+        x11_prx = self.proxies.get("x11")
+        if x11_prx is not None and hasattr(x11_prx, "export_state"):
+            return x11_prx.export_state(allowed_inodes=allowed_inodes)
+        return {}
+
+    def cold_reconnect_x11(self, state: Dict[str, object]) -> Dict[int, int]:
+        x11_prx = self.proxies.get("x11")
+        if x11_prx is None or not hasattr(x11_prx, "cold_reconnect_from_state"):
+            return {}
+        up_num = self.upstream_display.lstrip(":").split(".", 1)[0]
+        return x11_prx.cold_reconnect_from_state(
+            state=state,
+            xauth_path=self.xauthority_src,
+            upstream_display_num=up_num,
+        )
 
     def pause_all(self) -> Dict[str, List[int]]:
         """Pause all proxies for checkpoint and return `{proxy_name: [client_peer_inodes]}`."""

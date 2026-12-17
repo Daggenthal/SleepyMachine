@@ -36,7 +36,9 @@ Why this exists:
 
 from __future__ import annotations
 
+import base64
 import errno
+import json
 import os
 import selectors
 import signal
@@ -47,7 +49,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 DEFAULT_STEAM_IPC_PORT = 57343
 
@@ -212,8 +214,8 @@ class SteamIpcProxy:
         except OSError:
             return False
 
-    def start(self) -> Dict[str, str]:
-        """Start listening on an ephemeral loopback port and return LD_PRELOAD env overrides."""
+    def start(self, bind_port: int = 0) -> Dict[str, str]:
+        """Start listening on an ephemeral (or explicit cold-boot) loopback port."""
         if self._running:
             return self.env_overrides()
         if not self.shim_path.is_file():
@@ -221,7 +223,13 @@ class SteamIpcProxy:
 
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("127.0.0.1", 0))
+        try:
+            srv.bind(("127.0.0.1", int(bind_port)))
+        except OSError:
+            if bind_port != 0:
+                srv.bind(("127.0.0.1", 0))
+            else:
+                raise
         self.listen_port = int(srv.getsockname()[1])
         srv.listen(16)
         srv.setblocking(False)
@@ -231,6 +239,75 @@ class SteamIpcProxy:
         self._thread = threading.Thread(target=self._loop, name="SteamIpcProxy", daemon=True)
         self._thread.start()
         return self.env_overrides()
+
+    def get_client_socket_fds(self) -> List[Tuple[int, int]]:
+        """Return `[(channel_id, fileno), ...]` for all active client-facing loopback TCP sockets."""
+        out: List[Tuple[int, int]] = []
+        with self._lock:
+            for cid in sorted(self._channels):
+                ch = self._channels[cid]
+                if ch.client_sock is not None:
+                    try:
+                        out.append((cid, ch.client_sock.fileno()))
+                    except OSError:
+                        pass
+        return out
+
+    def export_state(self, tcp_snapshots_by_fd: Optional[Dict[int, Dict[str, Any]]] = None) -> Dict[str, Any]:
+        """Serialize SteamIpcProxy state (listen port, setup frames & TCP_REPAIR info) for cold-boot resume."""
+        snaps = tcp_snapshots_by_fd or {}
+        channels_out: List[Dict[str, Any]] = []
+        with self._lock:
+            for cid in sorted(self._channels):
+                ch = self._channels[cid]
+                if ch.client_sock is None:
+                    continue
+                try:
+                    fd = ch.client_sock.fileno()
+                except OSError:
+                    continue
+                channels_out.append(
+                    {
+                        "channel_id": cid,
+                        "client_pid": ch.client_pid,
+                        "setup_frames": [base64.b64encode(f).decode("ascii") for f in ch.setup_frames],
+                        "tcp_repair": snaps.get(fd),
+                    }
+                )
+        return {
+            "listen_port": self.listen_port,
+            "upstream_port": self.upstream_port,
+            "channels": channels_out,
+        }
+
+    def attach_repaired_channels(
+        self,
+        channel_specs: List[Dict[str, Any]],
+        repaired_sockets: Dict[int, socket.socket],
+    ) -> int:
+        """Attach reconstructed TCP_REPAIR server-side sockets into paused SteamIpcProxy before CRIU restore."""
+        attached = 0
+        with self._lock:
+            self._paused = True
+            for idx, spec in enumerate(channel_specs):
+                sock = repaired_sockets.get(idx)
+                if sock is None:
+                    continue
+                sock.setblocking(False)
+                cid = self._next_channel_id
+                self._next_channel_id += 1
+                frames = [base64.b64decode(s) for s in (spec.get("setup_frames") or [])]
+                self._channels[cid] = _SteamChannel(
+                    channel_id=cid,
+                    client_sock=sock,
+                    upstream_sock=None,
+                    client_pid=spec.get("client_pid"),
+                    setup_frames=frames,
+                    seen_setup_keys=set(frames),
+                )
+                attached += 1
+        self._wake()
+        return attached
 
     def env_overrides(self) -> Dict[str, str]:
         if not self._running or not self.listen_port or not self.shim_path.is_file():

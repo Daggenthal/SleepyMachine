@@ -46,6 +46,7 @@ import { LogViewerView } from "./LogViewerView";
 import {
   checkResumePreflight,
   cleanupOrphanedSnapshots,
+  coldResumeSlot,
   discardRemoteSession,
   discardSlot,
   getDashboard,
@@ -260,7 +261,8 @@ const QuickResumeContent: FC = () => {
       setDashboard(dash);
       suspendedStore.updateFromRemoteSessions(
         dash.remote_sessions,
-        Boolean(dash.config.controller_quick_suspend)
+        Boolean(dash.config.controller_quick_suspend),
+        dash.slots?.slots
       );
       setQuotaSliderGiB(bytesToGiB(dash.config.quota_bytes));
       if (includeDiagnostics || dash.config.developer_options_enabled) {
@@ -485,6 +487,24 @@ const QuickResumeContent: FC = () => {
   const handleResumeLegacy = async (slot: SnapshotSlot) => {
     setBusyAction(`resume:${slot.slot_id}`);
     try {
+      if (slot.cold_boot_recoverable) {
+        toaster.toast({
+          title: "⚡ Resuming Across Reboot",
+          body: `Restoring ${slot.title} from NVMe snapshot…`,
+        });
+        const res = await coldResumeSlot(slot.slot_id);
+        setLastTimings({ ok: res.ok, timings: res.timings });
+        if (!res.ok) {
+          setLastErrorMsg(res.error_detail || res.message || "Cold-boot resume failed");
+        } else {
+          setLastErrorMsg("");
+        }
+        toaster.toast({
+          title: res.ok ? "⚡ Game Resumed" : "Resume Failed (See Logs)",
+          body: res.message,
+        });
+        return;
+      }
       const res = await resumeSlot(slot.slot_id);
       setLastTimings({ ok: res.ok, timings: res.timings });
       toaster.toast({
@@ -492,6 +512,7 @@ const QuickResumeContent: FC = () => {
         body: res.message,
       });
     } catch (err) {
+      setLastErrorMsg(String(err));
       toaster.toast({ title: "Resume Error", body: String(err) });
     } finally {
       setBusyAction(null);
@@ -1408,7 +1429,8 @@ const QuickResumeContent: FC = () => {
                 })}
 
                 {standaloneSlots.map((slot) => {
-                  const isStaleReboot = Boolean(slot.from_previous_boot);
+                  const isColdRecoverable = Boolean(slot.cold_boot_recoverable);
+                  const isStaleReboot = Boolean(slot.from_previous_boot) && !isColdRecoverable;
                   return (
                   <div key={slot.slot_id} style={{ width: "100%", marginBottom: "8px" }}>
                     <PanelSectionRow>
@@ -1438,7 +1460,11 @@ const QuickResumeContent: FC = () => {
                         >
                           <span style={{ fontSize: "13px", fontWeight: 600 }}>
                             {slot.title}
-                            {isStaleReboot ? " (Previous Boot)" : ""}
+                            {isColdRecoverable && slot.from_previous_boot
+                              ? " (Saved Across Reboot)"
+                              : isStaleReboot
+                                ? " (Legacy Previous Boot)"
+                                : ""}
                           </span>
                           <span style={{ fontSize: "11px", color: isStaleReboot ? "#fbbf24" : "#67c1f5" }}>
                             {formatBytes(slot.size_bytes)}
@@ -1446,8 +1472,8 @@ const QuickResumeContent: FC = () => {
                         </div>
                         <div style={{ fontSize: "11px", color: "#8f98a0" }}>
                           {isStaleReboot
-                            ? "Stale after reboot — safe to discard & reclaim space"
-                            : `Suspended ${formatSuspendedTimestamp(slot.created_at_wall)} • ${slot.compression} (${slot.compression_ratio}x)`}
+                            ? "Legacy pre-reboot snapshot — safe to discard & reclaim space"
+                            : `Suspended ${formatSuspendedTimestamp(slot.created_at_wall)} • ${slot.compression} (${slot.compression_ratio}x)${isColdRecoverable ? " • Cold-Boot Ready" : ""}`}
                           {slot.game_on_microsd ? " • MicroSD install" : ""}
                         </div>
                         {devEnabled && <StageTimingsCard timings={slot.timings} />}

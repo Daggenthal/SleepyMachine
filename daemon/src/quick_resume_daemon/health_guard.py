@@ -772,6 +772,8 @@ class OrphanedSnapshotReport:
     orphaned_slot_ids: List[str] = field(default_factory=list)
     total_reclaimable_bytes: int = 0
     reboot_stale_count: int = 0
+    cold_boot_recoverable_count: int = 0
+    recoverable_slot_ids: List[str] = field(default_factory=list)
     orphaned_details: List[Dict[str, Any]] = field(default_factory=list)
 
 
@@ -830,6 +832,18 @@ def find_orphaned_snapshots(
                     meta = {}
             slot_boot_id = str(meta.get("boot_id", "") or "")
             from_previous_boot = bool(cur_boot_id and (not slot_boot_id or slot_boot_id != cur_boot_id))
+            reboot_state_file = d / "reboot_state.json"
+            is_cold_recoverable = False
+            if reboot_state_file.is_file():
+                try:
+                    rb = json.loads(reboot_state_file.read_text(encoding="utf-8"))
+                    is_cold_recoverable = bool(rb.get("cold_boot_capable", False))
+                except (OSError, json.JSONDecodeError):
+                    is_cold_recoverable = False
+            if is_cold_recoverable:
+                report.cold_boot_recoverable_count += 1
+                report.recoverable_slot_ids.append(d.name)
+                continue
             if from_previous_boot:
                 report.reboot_stale_count += 1
             report.orphaned_slot_ids.append(d.name)
@@ -854,8 +868,8 @@ def reconcile_boot_state(
 ) -> Dict[str, Any]:
     """Reconcile `/tmp/sleepymachine-sessions` vs persistent NVMe snapshots (e.g. after a reboot).
 
-    Removes stale/dead session sockets and reports any unresumable snapshots left on disk
-    so the UI can surface a clear 1-click cleanup prompt.
+    Removes stale/dead session sockets and reports both cold-boot-recoverable snapshots
+    and any legacy unresumable snapshots left on disk.
     """
     from .session_server import SESSION_SOCK_DIR, discover_remote_sessions
 
@@ -873,6 +887,8 @@ def reconcile_boot_state(
         "orphaned_slot_ids": orph.orphaned_slot_ids,
         "orphaned_details": orph.orphaned_details,
         "reboot_stale_count": orph.reboot_stale_count,
+        "cold_boot_recoverable_count": orph.cold_boot_recoverable_count,
+        "recoverable_slot_ids": orph.recoverable_slot_ids,
         "total_reclaimable_bytes": orph.total_reclaimable_bytes,
     }
 

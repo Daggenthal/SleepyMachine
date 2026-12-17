@@ -20,11 +20,11 @@
  */
 
 import { routerHook, toaster } from "@decky/api";
-import { afterPatch, findInReactTree } from "@decky/ui";
+import { Router, afterPatch, findInReactTree } from "@decky/ui";
 import { FC, ReactElement, useEffect, useState } from "react";
 
 import { getDashboard, quickSuspendActive } from "./api";
-import { RemoteSessionInfo, formatBytes, formatSuspendedTimestamp } from "./types";
+import { RemoteSessionInfo, SnapshotSlot, formatBytes, formatSuspendedTimestamp } from "./types";
 
 type StoreListener = (sessions: Map<string, RemoteSessionInfo>) => void;
 
@@ -80,7 +80,8 @@ class SuspendedSessionStore {
 
   public updateFromRemoteSessions(
     list: RemoteSessionInfo[] | undefined,
-    controllerChordEnabled?: boolean
+    controllerChordEnabled?: boolean,
+    slots?: SnapshotSlot[] | undefined
   ): void {
     const next = new Map<string, RemoteSessionInfo>();
     let running = false;
@@ -95,6 +96,40 @@ class SuspendedSessionStore {
       ) {
         next.set(String(s.app_id), s);
       }
+    }
+    // Also surface cold-boot-recoverable NVMe snapshots after a full reboot / shutdown
+    // so Steam Library tiles and Game Details "Play" -> "🌙 Resume" work immediately!
+    for (const sl of slots ?? []) {
+      const aid = String(sl.app_id || "");
+      if (!aid || aid === "0" || next.has(aid) || !sl.cold_boot_recoverable) {
+        continue;
+      }
+      next.set(aid, {
+        ok: true,
+        session_id: sl.slot_id,
+        sock_path: "",
+        title: sl.title,
+        app_id: aid,
+        cwd: "",
+        pid: 0,
+        ns_pid: 2,
+        state: "SUSPENDED",
+        ipc_socket: "",
+        suspended_slot_id: sl.slot_id,
+        slot_raw_bytes: sl.raw_bytes,
+        slot_compressed_bytes: sl.size_bytes,
+        slot_vram_evicted_bytes: sl.vram_evicted_bytes,
+        compression_mb_per_sec: 0,
+        suspended_at_wall: sl.created_at_wall,
+        game_on_microsd: sl.game_on_microsd,
+        bg_compressing: false,
+        last_error: "",
+        persistent_log_path: "",
+        thumbnail_data_url: sl.thumbnail_data_url,
+        sentinel_pid: 0,
+        last_suspend: null,
+        last_resume: null,
+      });
     }
     this.hasRunningGame = running;
     if (typeof controllerChordEnabled === "boolean") {
@@ -111,7 +146,8 @@ class SuspendedSessionStore {
       const dash = await getDashboard();
       this.updateFromRemoteSessions(
         dash.remote_sessions,
-        Boolean(dash.config?.controller_quick_suspend)
+        Boolean(dash.config?.controller_quick_suspend),
+        dash.slots?.slots
       );
     } catch {
       // Backend temporarily unavailable during reload; keep last known state
@@ -145,9 +181,22 @@ export function getSteamUIDocuments(): Document[] {
   };
 
   try {
-    const winStore = (window as any).SteamUIStore?.WindowStore;
+    const winStore =
+      (window as any).SteamUIStore?.WindowStore || (Router as any)?.WindowStore;
     addDoc(winStore?.GamepadUIMainWindowInstance?.BrowserWindow?.document);
+    addDoc(winStore?.GamepadUIMainWindowInstance?.m_BrowserWindow?.document);
     addDoc(winStore?.MainWindowInstance?.BrowserWindow?.document);
+    addDoc(winStore?.MainWindowInstance?.m_BrowserWindow?.document);
+    const focused = (window as any).SteamUIStore?.GetFocusedWindowInstance?.();
+    addDoc(focused?.BrowserWindow?.document);
+    addDoc(focused?.m_BrowserWindow?.document);
+    const uiWindows = winStore?.SteamUIWindows;
+    if (Array.isArray(uiWindows)) {
+      for (const inst of uiWindows) {
+        addDoc(inst?.BrowserWindow?.document);
+        addDoc(inst?.m_BrowserWindow?.document);
+      }
+    }
     const instances = winStore?.BrowserWindowInstances;
     if (Array.isArray(instances)) {
       for (const inst of instances) {
@@ -159,7 +208,15 @@ export function getSteamUIDocuments(): Document[] {
   }
 
   try {
-    const popups = (window as any).g_PopupManager?.GetPopups?.();
+    const pm = (window as any).g_PopupManager;
+    addDoc(pm?.GetExistingPopup?.("SP")?.window?.document);
+    const mapPopups = pm?.m_mapPopups;
+    if (mapPopups && typeof mapPopups.values === "function") {
+      for (const pop of mapPopups.values()) {
+        addDoc(pop?.window?.document);
+      }
+    }
+    const popups = pm?.GetPopups?.();
     if (Array.isArray(popups)) {
       for (const pop of popups) {
         addDoc(pop?.window?.document);
@@ -177,55 +234,86 @@ export function getSteamUIDocuments(): Document[] {
 let routerReportedAppId: string | null = null;
 let routerReportedAtMs = 0;
 
+const APP_ROUTE_REGEX = /\/library\/app\/(\d+)/;
+const APP_IMG_REGEX = /\/(?:apps|assets|librarycache)\/(\d+)(?:\/|_|\.)/;
+
+/**
+ * Resolve the current Steam Gaming Mode pathname from `SteamUIWindowInstance.m_locationPathname`
+ * (official Valve GamepadUI property) or the window's location.
+ */
+function getSteamPathnameForDoc(doc: Document): string {
+  try {
+    const winStore =
+      (window as any).SteamUIStore?.WindowStore || (Router as any)?.WindowStore;
+    const candidates = [
+      (window as any).SteamUIStore?.GetFocusedWindowInstance?.(),
+      winStore?.GamepadUIMainWindowInstance,
+      winStore?.MainWindowInstance,
+      ...(Array.isArray(winStore?.SteamUIWindows) ? winStore.SteamUIWindows : []),
+    ];
+    for (const inst of candidates) {
+      if (!inst) continue;
+      const bdoc = inst.BrowserWindow?.document || inst.m_BrowserWindow?.document;
+      if (bdoc === doc && typeof inst.m_locationPathname === "string" && inst.m_locationPathname) {
+        return inst.m_locationPathname;
+      }
+    }
+    const mainPath =
+      winStore?.GamepadUIMainWindowInstance?.m_locationPathname ||
+      winStore?.MainWindowInstance?.m_locationPathname ||
+      (window as any).SteamUIStore?.GetFocusedWindowInstance?.()?.m_locationPathname ||
+      (Router as any)?.MainWindowBrowserManager?.m_history?.location?.pathname ||
+      "";
+    if (mainPath) return String(mainPath);
+  } catch {
+    // Ignore store read errors
+  }
+
+  try {
+    const loc = doc.defaultView?.location;
+    if (loc) return `${loc.pathname || ""} ${loc.hash || ""}`;
+  } catch {
+    // Ignore cross-frame location errors
+  }
+  return "";
+}
+
 /**
  * Determine which Steam Game Details `/library/app/:appid` is currently displayed in `doc`.
  */
 function detectActiveDetailAppId(doc: Document): string | null {
-  // 1. Check the SP window's actual URL (pathname & hash)
-  try {
-    const loc = doc.defaultView?.location;
-    const href = `${loc?.pathname || ""} ${loc?.hash || ""}`;
-    const m = href.match(/\/library\/app\/(\d+)/);
+  // 1. Official SteamUIWindowInstance.m_locationPathname & window location
+  const pathname = getSteamPathnameForDoc(doc);
+  if (pathname) {
+    const m = pathname.match(APP_ROUTE_REGEX);
     if (m) return m[1];
-  } catch {
-    // Ignore cross-frame location errors
+    // If Steam explicitly reports we are on a non-app-details route (e.g. /library/home, /library/collections),
+    // do not relabel unrelated buttons!
+    if (
+      pathname.includes("/library/home") ||
+      pathname.includes("/library/collections") ||
+      pathname.includes("/settings") ||
+      pathname.includes("/store")
+    ) {
+      return null;
+    }
   }
 
-  // 2. Check Steam's GamepadUI Navigator / History if available
-  try {
-    const mainWin = (window as any).SteamUIStore?.WindowStore?.GamepadUIMainWindowInstance;
-    const path =
-      mainWin?.Navigator?.m_history?.location?.pathname ||
-      mainWin?.BrowserWindow?.location?.pathname ||
-      "";
-    const m = String(path).match(/\/library\/app\/(\d+)/);
-    if (m) return m[1];
-  } catch {
-    // Ignore navigator errors
+  // 2. RouterHook-reported active AppID (works even if m_locationPathname is empty)
+  if (routerReportedAppId && Date.now() - routerReportedAtMs < 60_000) {
+    return routerReportedAppId;
   }
 
-  // 3. Check if a Game Details view is mounted in `doc` and extract AppID from its hero/logo art
+  // 3. Fallback: inspect large visible hero banner image on the Game Details page
   try {
-    const detailsRoot = doc.querySelector<HTMLElement>(
-      '[class*="appdetails_Globa"], [class*="appdetails_Container"], [class*="sharedappdetailsheader_"], [class*="appdetailsplaysection_"]'
+    const imgs = doc.querySelectorAll<HTMLImageElement>(
+      'img[src*="/apps/"], img[src*="/assets/"], img[src*="/librarycache/"]'
     );
-    if (detailsRoot) {
-      // Prefer router-reported AppID if fresh (within 2s) and details view is visibly mounted
-      if (routerReportedAppId && Date.now() - routerReportedAtMs < 60_000) {
-        return routerReportedAppId;
-      }
-      const headerScope =
-        detailsRoot.closest('[class*="appdetails"]') ||
-        doc.querySelector('[class*="appdetails"]') ||
-        detailsRoot.parentElement;
-      if (headerScope) {
-        const imgs = headerScope.querySelectorAll<HTMLImageElement>(
-          'img[src*="/apps/"], img[src*="/assets/"], img[src*="/library_hero"], img[src*="/logo"]'
-        );
-        for (const img of Array.from(imgs)) {
-          const m = img.src.match(/\/(?:apps|assets)\/(\d+)\//);
-          if (m) return m[1];
-        }
+    for (const img of Array.from(imgs)) {
+      const rect = img.getBoundingClientRect();
+      if (rect.width >= 600 && rect.height >= 150 && rect.top >= -120 && rect.top < 350) {
+        const m = img.src.match(APP_IMG_REGEX);
+        if (m) return m[1];
       }
     }
   } catch {
@@ -235,18 +323,33 @@ function detectActiveDetailAppId(doc: Document): string | null {
   return null;
 }
 
-const APP_IMG_REGEX = /\/(?:apps|assets)\/(\d+)\//;
-
 /**
  * Relabel the primary "Play" action button on the currently displayed Game Details page
  * inside `doc`, or cleanly restore all previously relabeled buttons when `targetLabel` is null.
+ *
+ * Uses `TreeWalker(SHOW_TEXT)` over `.Focusable`, `button`, and `[role="button"]` elements
+ * so it works even with Valve's hashed CSS module class names AND preserves sibling `<svg>` icons!
  */
 function syncPlayButtonLabelInDoc(doc: Document, targetLabel: string | null): void {
   if (!targetLabel) {
     doc.querySelectorAll<HTMLElement>("[data-sqr-orig-play]").forEach((el) => {
       const orig = el.dataset.sqrOrigPlay;
       if (orig) {
-        el.textContent = orig;
+        // Restore only the matching text node so sibling <svg> icons stay intact
+        let restored = false;
+        const walker = doc.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+        let node: Node | null;
+        while ((node = walker.nextNode())) {
+          const t = (node.nodeValue || "").trim();
+          if (t && (t.includes("Resume") || t.includes("RESUME") || t.includes("Suspending") || t.includes("Resuming"))) {
+            node.nodeValue = orig;
+            restored = true;
+            break;
+          }
+        }
+        if (!restored && el.children.length === 0) {
+          el.textContent = orig;
+        }
       }
       delete el.dataset.sqrOrigPlay;
     });
@@ -258,41 +361,61 @@ function syncPlayButtonLabelInDoc(doc: Document, targetLabel: string | null): vo
     return;
   }
 
-  // Broad selector covering Gaming Mode (GamepadUI) and Big Picture Game Details Play button variants
-  const selector = [
-    '[class*="appactionbutton_"] button',
-    '[class*="appactionbutton_"] span',
-    '[class*="appactionbutton_"] div',
-    '[class*="appdetailsplaysection_"] button',
-    '[class*="appdetailsplaysection_"] span',
-    '[class*="appdetailsplaysection_"] div',
-    '[class*="PlayButton"]',
-    '[class*="playbutton"]',
-    '[class*="ActionButton"] span',
-    '[class*="ActionButton"] div',
-  ].join(", ");
+  // Match all interactive Steam GamepadUI buttons without relying on un-hashed CSS class prefixes
+  const btnCandidates = doc.querySelectorAll<HTMLElement>(
+    'button, [role="button"], .Focusable, [class*="appactionbutton_"], [class*="appdetailsplaysection_"]'
+  );
+  const visitedTextNodes = new Set<Node>();
 
-  const candidates = doc.querySelectorAll<HTMLElement>(selector);
-  candidates.forEach((el) => {
-    // Only edit leaf text elements (never clobber child icons/SVGs)
-    if (el.children.length > 0) return;
-    const cur = (el.textContent || "").trim();
-    const isPlay = cur === "Play" || cur === "PLAY";
-    if (!isPlay && !el.dataset.sqrOrigPlay) return;
+  btnCandidates.forEach((btn) => {
+    // Skip hidden, tiny, or off-screen elements
+    const rect = btn.getBoundingClientRect();
+    if (rect.width < 55 || rect.height < 26 || rect.width > 520 || rect.height > 120) return;
+    if (rect.bottom < 0 || rect.top > (doc.defaultView?.innerHeight || 1200)) return;
+    // Skip elements inside Decky's own QAM sidebar (on the far right edge) or modal menus
+    const vw = doc.defaultView?.innerWidth || 1280;
+    if (rect.left > vw * 0.72) return;
 
-    if (!el.dataset.sqrOrigPlay) {
-      el.dataset.sqrOrigPlay = cur || "Play";
-    }
-    const desired = cur === "PLAY" ? targetLabel.toUpperCase() : targetLabel;
-    if (el.textContent !== desired) {
-      el.textContent = desired;
-    }
+    const walker = doc.createTreeWalker(btn, NodeFilter.SHOW_TEXT);
+    let node: Node | null;
+    while ((node = walker.nextNode())) {
+      if (visitedTextNodes.has(node)) continue;
+      visitedTextNodes.add(node);
 
-    // Highlight the outer Play button container with a subtle SleepyMachine cyan accent
-    const btn = el.closest<HTMLElement>('button, [role="button"], [class*="appactionbutton_ButtonChild"]');
-    if (btn && !btn.dataset.sqrPlayBtn) {
-      btn.dataset.sqrPlayBtn = "1";
-      btn.style.boxShadow = "0 0 0 2px rgba(103, 193, 245, 0.75)";
+      const parent = node.parentElement;
+      if (!parent) continue;
+      const cur = (node.nodeValue || "").trim();
+      if (!cur) continue;
+
+      const isPlay = cur === "Play" || cur === "PLAY";
+      const alreadyTagged = Boolean(parent.dataset.sqrOrigPlay);
+      if (!isPlay && !alreadyTagged) continue;
+
+      // Ensure the whole button's combined text is solely Play / our own replacement (never "Play Next", "Remote Play", etc.)
+      const btnText = (btn.textContent || "").trim();
+      if (
+        !alreadyTagged &&
+        btnText !== "Play" &&
+        btnText !== "PLAY"
+      ) {
+        continue;
+      }
+
+      if (!alreadyTagged) {
+        parent.dataset.sqrOrigPlay = cur;
+      }
+      const orig = parent.dataset.sqrOrigPlay || "Play";
+      const desired = orig === "PLAY" ? targetLabel.toUpperCase() : targetLabel;
+      if (node.nodeValue !== desired) {
+        node.nodeValue = desired;
+      }
+
+      const outerBtn =
+        parent.closest<HTMLElement>('button, [role="button"], .Focusable') || btn;
+      if (outerBtn && !outerBtn.dataset.sqrPlayBtn) {
+        outerBtn.dataset.sqrPlayBtn = "1";
+        outerBtn.style.boxShadow = "0 0 0 2px rgba(103, 193, 245, 0.80)";
+      }
     }
   });
 }
@@ -317,8 +440,10 @@ function syncDomDetailBannerInDoc(doc: Document, session: RemoteSessionInfo | un
   const host =
     doc.querySelector<HTMLElement>('[class*="sharedappdetailsheader_"]') ||
     doc.querySelector<HTMLElement>('[class*="appdetails_Container"]') ||
-    doc.querySelector<HTMLElement>('[class*="appdetailsplaysection_"]')?.parentElement;
+    doc.querySelector<HTMLElement>('[class*="appdetailsplaysection_"]')?.parentElement ||
+    doc.body;
   if (!host) return;
+  const isBodyFallback = host === doc.body;
 
   const isSusp = session.state === "SUSPENDING";
   const isRes = session.state === "RESUMING";
@@ -348,9 +473,9 @@ function syncDomDetailBannerInDoc(doc: Document, session: RemoteSessionInfo | un
     pill = doc.createElement("div");
     pill.dataset.sqrDomBanner = session.app_id;
     Object.assign(pill.style, {
-      position: "absolute",
-      top: "14px",
-      right: "18px",
+      position: isBodyFallback ? "fixed" : "absolute",
+      top: isBodyFallback ? "52px" : "14px",
+      right: "20px",
       zIndex: "60",
       pointerEvents: "none",
       display: "flex",
@@ -407,7 +532,9 @@ function syncLibraryTileBadgesInDoc(doc: Document, sessions: Map<string, RemoteS
 
   if (sessions.size === 0) return;
 
-  const imgs = doc.querySelectorAll<HTMLImageElement>("img[src*='/apps/'], img[src*='/assets/']");
+  const imgs = doc.querySelectorAll<HTMLImageElement>(
+    "img[src*='/apps/'], img[src*='/assets/'], img[src*='/librarycache/']"
+  );
   imgs.forEach((img) => {
     const m = img.src.match(APP_IMG_REGEX);
     if (!m) return;
@@ -671,10 +798,14 @@ export function installSteamPatches(): void {
                   ret,
                   (x: any) => Boolean(x?.props?.overview?.appid)
                 );
+                const routeArgAppId =
+                  _args?.[0]?.match?.params?.appid ??
+                  (props as any)?.computedMatch?.params?.appid;
                 const appId = String(
                   overviewNode?.props?.overview?.appid ??
                     ret?.props?.children?.props?.overview?.appid ??
                     ret?.props?.overview?.appid ??
+                    routeArgAppId ??
                     ""
                 );
                 if (!appId || appId === "undefined") return ret;

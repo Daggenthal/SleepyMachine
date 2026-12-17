@@ -15,12 +15,15 @@ import json
 import os
 import shutil
 import signal
+import socket
+import stat
 import subprocess
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 from .criu_controller import compute_restore_clock_offset, read_boottime_seconds
 from .health_guard import (
@@ -36,6 +39,7 @@ from .snapshot_store import SnapshotSlot, SnapshotStore, StageTimingsMs, _dir_si
 from .steam_ipc_proxy import SteamIpcProxy
 from .wayland_proxy import (
     GameProxyBundle,
+    _recv_with_fds,
     find_tree_connected_unix_stream_inodes,
     find_tree_external_char_devices,
     find_tree_nonblock_socket_inodes,
@@ -71,15 +75,295 @@ def is_pid_alive(pid: int) -> bool:
         return True
     # Check zombie state
     try:
-        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="ignore")
-        rparen = stat.rfind(")")
+        stat_txt = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="ignore")
+        rparen = stat_txt.rfind(")")
         if rparen >= 0:
-            state = stat[rparen + 2 :].split()[0]
+            state = stat_txt[rparen + 2 :].split()[0]
             if state == "Z":
                 return False
     except OSError:
         return False
     return True
+
+
+_EPHEMERAL_PREFIXES = ("/tmp/", "/dev/shm/", "/run/user/")
+_MAX_EPHEMERAL_FILE_BYTES = 32 * 1024 * 1024
+_MAX_EPHEMERAL_TOTAL_BYTES = 64 * 1024 * 1024
+
+
+def capture_ephemeral_tree_state(
+    root_pid: int,
+    backup_dir: Path,
+    extra_dirs: Sequence[Path] = (),
+    extra_listening_paths: Sequence[Path] = (),
+) -> Dict[str, Any]:
+    """Snapshot open non-deleted ephemeral files & listening AF_UNIX socket parent dirs in `/tmp`, `/dev/shm`, `/run/user`.
+
+    On a full reboot or shutdown+power-on, `tmpfs` mounts (`/tmp`, `/dev/shm`, `/run/user`)
+    are wiped. Restoring these tiny files (such as `game.log`, `/tmp/.wine-1000/server-.../lock`,
+    `/dev/shm/wine-*`) and socket parent directories before `criu restore` ensures CRIU's path
+    + file-size validation and socket re-binding succeed cleanly across boots.
+    """
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    pids = _collect_tree_pids(root_pid, include_ns_pids=False) if root_pid > 0 else []
+
+    regular_paths: Set[str] = set()
+    dir_paths: Set[str] = set()
+    listening_unix_paths: Set[str] = {str(p) for p in extra_listening_paths if str(p)}
+    tree_sock_inodes: Set[int] = set()
+
+    for d in extra_dirs:
+        if str(d).startswith(_EPHEMERAL_PREFIXES):
+            dir_paths.add(str(d))
+
+    for p in pids:
+        fd_dir = Path(f"/proc/{p}/fd")
+        if fd_dir.is_dir():
+            try:
+                entries = list(fd_dir.iterdir())
+            except OSError:
+                entries = []
+            for entry in entries:
+                try:
+                    target = os.readlink(entry)
+                except OSError:
+                    continue
+                if target.startswith("socket:[") and target.endswith("]"):
+                    try:
+                        tree_sock_inodes.add(int(target[8:-1]))
+                    except ValueError:
+                        pass
+                    continue
+                if target.endswith(" (deleted)") or not target.startswith(_EPHEMERAL_PREFIXES):
+                    continue
+                tp = Path(target)
+                try:
+                    st = tp.stat()
+                except OSError:
+                    continue
+                if stat.S_ISREG(st.st_mode):
+                    regular_paths.add(target)
+                elif stat.S_ISDIR(st.st_mode):
+                    dir_paths.add(target)
+
+        maps_file = Path(f"/proc/{p}/maps")
+        if maps_file.is_file():
+            try:
+                for line in maps_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    parts = line.split(None, 5)
+                    if len(parts) < 6:
+                        continue
+                    mp = parts[5].strip()
+                    if not mp.startswith(_EPHEMERAL_PREFIXES) or mp.endswith(" (deleted)"):
+                        continue
+                    try:
+                        if Path(mp).is_file():
+                            regular_paths.add(mp)
+                    except OSError:
+                        pass
+            except OSError:
+                pass
+
+    # Find listening AF_UNIX socket paths owned by the tree (e.g. wineserver socket, layer-*.sock)
+    if tree_sock_inodes:
+        try:
+            for line in Path("/proc/net/unix").read_text(encoding="utf-8", errors="ignore").splitlines()[1:]:
+                parts = line.split()
+                if len(parts) < 8:
+                    continue
+                try:
+                    ino = int(parts[6])
+                except ValueError:
+                    continue
+                if ino in tree_sock_inodes:
+                    spath = parts[7]
+                    if spath.startswith(_EPHEMERAL_PREFIXES) and not spath.startswith("@"):
+                        listening_unix_paths.add(spath)
+                        dir_paths.add(str(Path(spath).parent))
+        except OSError:
+            pass
+
+    files_manifest: List[Dict[str, Any]] = []
+    total_copied = 0
+    idx = 0
+    for fpath_str in sorted(regular_paths):
+        fpath = Path(fpath_str)
+        try:
+            st = fpath.stat()
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        if st.st_size > _MAX_EPHEMERAL_FILE_BYTES or (total_copied + st.st_size) > _MAX_EPHEMERAL_TOTAL_BYTES:
+            continue
+        rel_name = f"f{idx:04d}.bin"
+        idx += 1
+        dst = backup_dir / rel_name
+        try:
+            shutil.copyfile(fpath, dst)
+            total_copied += st.st_size
+        except OSError:
+            continue
+        files_manifest.append(
+            {
+                "path": fpath_str,
+                "rel_backup": rel_name,
+                "mode": int(stat.S_IMODE(st.st_mode)),
+                "size": int(st.st_size),
+            }
+        )
+        dir_paths.add(str(fpath.parent))
+
+    dirs_manifest: List[Dict[str, Any]] = []
+    for dpath_str in sorted(dir_paths):
+        mode = 0o755
+        try:
+            st = Path(dpath_str).stat()
+            mode = int(stat.S_IMODE(st.st_mode))
+        except OSError:
+            pass
+        dirs_manifest.append({"path": dpath_str, "mode": mode})
+
+    return {
+        "files": files_manifest,
+        "dirs": dirs_manifest,
+        "listening_unix_paths": sorted(listening_unix_paths),
+        "total_bytes": total_copied,
+    }
+
+
+def restore_ephemeral_tree_state(manifest: Dict[str, Any], backup_dir: Path) -> Dict[str, int]:
+    """Recreate backed-up `/tmp` & `/dev/shm` directories/files and clear stale listening sockets."""
+    restored_dirs = 0
+    restored_files = 0
+    cleared_socks = 0
+
+    for dspec in manifest.get("dirs") or []:
+        dp = Path(str(dspec["path"]))
+        if not str(dp).startswith(_EPHEMERAL_PREFIXES):
+            continue
+        try:
+            dp.mkdir(parents=True, exist_ok=True)
+            os.chmod(dp, int(dspec.get("mode", 0o755)))
+            restored_dirs += 1
+        except OSError:
+            pass
+
+    for fspec in manifest.get("files") or []:
+        fp = Path(str(fspec["path"]))
+        if not str(fp).startswith(_EPHEMERAL_PREFIXES):
+            continue
+        src = backup_dir / str(fspec["rel_backup"])
+        if not src.is_file():
+            continue
+        try:
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, fp)
+            os.chmod(fp, int(fspec.get("mode", 0o644)))
+            restored_files += 1
+        except OSError:
+            pass
+
+    for spath_str in manifest.get("listening_unix_paths") or []:
+        sp = Path(str(spath_str))
+        if not str(sp).startswith(_EPHEMERAL_PREFIXES):
+            continue
+        try:
+            sp.parent.mkdir(parents=True, exist_ok=True)
+            if sp.exists() or sp.is_symlink():
+                sp.unlink(missing_ok=True)
+                cleared_socks += 1
+        except OSError:
+            pass
+
+    return {
+        "dirs": restored_dirs,
+        "files": restored_files,
+        "cleared_socks": cleared_socks,
+    }
+
+
+def discover_live_display_env(uid: Optional[int] = None) -> Dict[str, str]:
+    """Discover the active host X11 / Wayland / Gamescope display env on the current boot.
+
+    Works both inside Steam's launch environment AND when triggered from headless Decky QAM
+    after a reboot.
+    """
+    eff_uid = os.getuid() if uid is None else int(uid)
+    out: Dict[str, str] = {}
+    for key in ("DISPLAY", "WAYLAND_DISPLAY", "GAMESCOPE_WAYLAND_DISPLAY", "XAUTHORITY"):
+        val = (os.environ.get(key) or "").strip()
+        if val:
+            out[key] = val
+
+    # Inspect live Steam / Gamescope / KWin processes owned by `eff_uid` when DISPLAY is missing
+    if "DISPLAY" not in out or "XAUTHORITY" not in out:
+        preferred_comms = ("steam", "steamwebhelper", "gamescope", "kwin_wayland", "Xwayland")
+        best_score = -1
+        best_env: Dict[str, str] = {}
+        try:
+            for entry in Path("/proc").iterdir():
+                if not entry.name.isdigit():
+                    continue
+                try:
+                    st = entry.stat()
+                    if st.st_uid != eff_uid:
+                        continue
+                    comm = (entry / "comm").read_text(encoding="utf-8", errors="ignore").strip()
+                    if comm not in preferred_comms:
+                        continue
+                    raw_env = (entry / "environ").read_bytes().split(b"\x00")
+                except OSError:
+                    continue
+                parsed: Dict[str, str] = {}
+                for item in raw_env:
+                    if b"=" not in item:
+                        continue
+                    k_b, v_b = item.split(b"=", 1)
+                    k = k_b.decode("utf-8", errors="ignore")
+                    if k in ("DISPLAY", "WAYLAND_DISPLAY", "GAMESCOPE_WAYLAND_DISPLAY", "XAUTHORITY"):
+                        v = v_b.decode("utf-8", errors="ignore").strip()
+                        if v:
+                            parsed[k] = v
+                if "DISPLAY" not in parsed:
+                    continue
+                # Skip our own proxy displays (:90..:199)
+                dnum_s = parsed["DISPLAY"].lstrip(":").split(".", 1)[0]
+                if dnum_s.isdigit() and 90 <= int(dnum_s) <= 199:
+                    continue
+                score = (10 if "GAMESCOPE_WAYLAND_DISPLAY" in parsed else 0) + (
+                    5 if comm in ("steam", "gamescope") else 1
+                )
+                if score > best_score:
+                    best_score = score
+                    best_env = parsed
+        except OSError:
+            pass
+        for k, v in best_env.items():
+            out.setdefault(k, v)
+
+    # Final fallback: pick lowest active non-proxy X11 socket in /tmp/.X11-unix/X*
+    if "DISPLAY" not in out:
+        xdir = Path("/tmp/.X11-unix")
+        if xdir.is_dir():
+            nums: List[int] = []
+            for p in xdir.iterdir():
+                if p.name.startswith("X") and p.name[1:].isdigit():
+                    num = int(p.name[1:])
+                    if num < 90:
+                        nums.append(num)
+            if nums:
+                # In Gaming Mode Gamescope exposes :0 (Steam) and :1 (games) when two sockets exist
+                chosen = 1 if (1 in nums and 0 in nums and (Path(f"/run/user/{eff_uid}/gamescope-0").exists())) else min(nums)
+                out["DISPLAY"] = f":{chosen}"
+    out.setdefault("DISPLAY", ":0")
+    if "WAYLAND_DISPLAY" not in out:
+        run_dir = Path(f"/run/user/{eff_uid}")
+        for cand in ("wayland-0", "gamescope-0"):
+            if (run_dir / cand).exists():
+                out["WAYLAND_DISPLAY"] = cand
+                break
+    return out
 
 
 class PrivilegedCriuRunner:
@@ -1036,7 +1320,7 @@ class CriuGameSession:
             try:
                 staged_thumb = capture_window_thumbnail(
                     win_ids,
-                    self.work_dir / "last_frame_thumb.jpg",
+                    self.session_dir / "last_frame_thumb.jpg",
                     display=self.upstream_display,
                     max_width=320,
                 )
@@ -1236,6 +1520,39 @@ class CriuGameSession:
         self.suspended_at_monotonic = time.monotonic()
         self.suspended_at_boottime = read_boottime_seconds()
         slot.suspended_at_monotonic = self.suspended_at_monotonic
+        slot.suspended_at_boottime = self.suspended_at_boottime
+
+        # 5b. Capture cold-boot recovery state (ephemeral /tmp & /dev/shm files, X11 protocol state,
+        #     and SteamIpcProxy TCP_REPAIR snapshot) BEFORE `criu dump` kills the process tree!
+        slot_dir = images_dir.parent
+        ephemeral_dir = slot_dir / "ephemeral_files"
+        ephemeral_manifest: Dict[str, Any] = {}
+        x11_state_export: Dict[str, Any] = {}
+        steam_ipc_export: Dict[str, Any] = {}
+        try:
+            ephemeral_manifest = capture_ephemeral_tree_state(
+                self.pid,
+                ephemeral_dir,
+                extra_dirs=[self.session_dir, self.layer_socks_dir, self.bundle.session_dir],
+                extra_listening_paths=list(self._frozen_layer_sockets),
+            )
+            x11_state_export = self.bundle.export_x11_state(allowed_inodes=proxied_inodes)
+            tcp_snaps_by_fd: Dict[int, Dict[str, Any]] = {}
+            steam_fds = self.steam_proxy.get_client_socket_fds()
+            if steam_fds:
+                snap_args = ["tcp-snapshot", "--pid", str(os.getpid())]
+                for _cid, fd_num in steam_fds:
+                    snap_args.extend(["--fd", str(fd_num)])
+                snap_res = self.runner.run(snap_args, timeout=15.0)
+                if snap_res.get("ok"):
+                    for item in snap_res.get("sockets") or []:
+                        if isinstance(item, dict) and "fd" in item:
+                            tcp_snaps_by_fd[int(item["fd"])] = item
+                else:
+                    self._log(f"Cold-boot TCP_REPAIR snapshot warning: {snap_res.get('error')}")
+            steam_ipc_export = self.steam_proxy.export_state(tcp_snapshots_by_fd=tcp_snaps_by_fd)
+        except Exception as exc:
+            self._log(f"Cold-boot state capture warning (same-boot resume unaffected): {exc}")
 
         # 6. Run privileged `criu dump` (exits/kills the game process upon success -> 0 RAM, 0 VRAM!)
         dump_args = [
@@ -1338,6 +1655,54 @@ class CriuGameSession:
         self.had_unproxied_sockets = bool(unproxied)
         self.suspended_slot_id = slot.slot_id
         self.suspended_at_wall = time.time()
+
+        # Persist complete cold-boot recovery manifest into `slot_dir/reboot_state.json`
+        # so this snapshot can be resumed cleanly even after a full reboot or shutdown + power-on!
+        try:
+            reboot_state = {
+                "version": 1,
+                "cold_boot_capable": True,
+                "slot_id": slot.slot_id,
+                "app_id": self.app_id,
+                "title": self.title,
+                "cwd": str(self.cwd),
+                "uid": self.uid,
+                "gid": self.gid,
+                "ns_pid": self.ns_pid,
+                "session_dir": str(self.session_dir),
+                "ipc_socket": str(self.ipc_socket),
+                "layer_socks_dir": str(self.layer_socks_dir),
+                "frozen_layer_sockets": [str(p) for p in self._frozen_layer_sockets],
+                "game_log": str(self.game_log),
+                "vk_progress_file": str(self.vk_progress_file),
+                "proxy_dir": str(self.bundle.session_dir),
+                "proxy_display_num": self.bundle.proxy_display_num,
+                "dumped_inodes": sorted(int(i) for i in self.dumped_inodes),
+                "dumped_nonblock_inodes": sorted(int(i) for i in self.dumped_nonblock_inodes),
+                "had_unproxied_sockets": self.had_unproxied_sockets,
+                "used_tcp_close_fallback": self.used_tcp_close_fallback,
+                "hidden_window_ids": list(self.hidden_window_ids),
+                "suspended_at_monotonic": self.suspended_at_monotonic,
+                "suspended_at_boottime": self.suspended_at_boottime,
+                "suspended_at_wall": self.suspended_at_wall,
+                "game_on_microsd": self.game_on_microsd,
+                "x11_state": x11_state_export,
+                "steam_ipc_state": steam_ipc_export,
+                "ephemeral_manifest": ephemeral_manifest,
+            }
+            reboot_path = images_dir.parent / "reboot_state.json"
+            tmp_rb = reboot_path.with_suffix(".json.tmp")
+            tmp_rb.write_text(json.dumps(reboot_state), encoding="utf-8")
+            os.replace(tmp_rb, reboot_path)
+            slot.cold_boot_capable = True
+            self._log(
+                f"Saved cold-boot recovery manifest (x11_ch={len(x11_state_export.get('channels') or [])}, "
+                f"x11_wins={len(x11_state_export.get('windows') or [])}, "
+                f"steam_tcp={len(steam_ipc_export.get('channels') or [])}, "
+                f"ephemeral_files={len(ephemeral_manifest.get('files') or [])})"
+            )
+        except Exception as exc:
+            self._log(f"Cold-boot manifest save warning: {exc}")
 
         if eff_codec == "none":
             slot.raw_bytes = raw_bytes
@@ -1515,6 +1880,224 @@ class CriuGameSession:
             compression_ratio=slot.compression_ratio,
             timings=timings,
         )
+
+    @classmethod
+    def from_cold_boot_slot(
+        cls,
+        slot_id: str,
+        store: SnapshotStore,
+        runner: Optional[PrivilegedCriuRunner] = None,
+        layer_build_dir: Optional[Path] = None,
+        log_fn: Optional[Callable[[str], None]] = None,
+    ) -> "CriuGameSession":
+        """Reconstruct a `CriuGameSession` from a persistent NVMe slot after a full reboot / power-off.
+
+        Restores ephemeral `/tmp` & `/dev/shm` files, starts `GameProxyBundle` at the exact saved
+        paths & X11 proxy display, reconnects & replays `X11ProtocolProxy` onto the new boot's
+        Xwayland/Gamescope server, writes `window_remap.json` for `VK_LAYER_STEAM_QUICK_RESUME`,
+        and reconstructs `SteamIpcProxy` loopback TCP sockets via kernel `TCP_REPAIR`.
+        """
+        slot = store.get_slot(slot_id)
+        if slot is None:
+            raise FileNotFoundError(f"Snapshot slot {slot_id} not found in store {store.root_dir}")
+        slot_dir = Path(slot.images_dir).parent
+        rb_path = slot_dir / "reboot_state.json"
+        if not rb_path.is_file():
+            raise FileNotFoundError(
+                f"Snapshot slot {slot_id} has no reboot_state.json (created before cold-boot support)"
+            )
+        rb = json.loads(rb_path.read_text(encoding="utf-8"))
+        if not rb.get("cold_boot_capable"):
+            raise RuntimeError(f"Snapshot slot {slot_id} is not marked cold-boot recoverable")
+
+        # 1. Discover live post-reboot Gaming Mode / Desktop display environment
+        live_env = discover_live_display_env(uid=os.getuid())
+        for k, v in live_env.items():
+            os.environ.setdefault(k, v)
+        up_display = live_env.get("DISPLAY") or ":0"
+        up_wayland = live_env.get("WAYLAND_DISPLAY") or "wayland-0"
+
+        session_dir = Path(str(rb["session_dir"]))
+        sess = cls(
+            title=str(rb.get("title") or slot.title),
+            app_id=str(rb.get("app_id") or slot.app_id),
+            cwd=Path(str(rb.get("cwd") or Path.home())),
+            session_dir=session_dir,
+            runner=runner,
+            layer_build_dir=layer_build_dir,
+            upstream_display=up_display,
+            upstream_wayland=up_wayland,
+            log_fn=log_fn,
+        )
+        sess.ns_pid = int(rb.get("ns_pid") or 2)
+        sess.ipc_socket = Path(str(rb.get("ipc_socket") or (session_dir / "layer.sock")))
+        sess.layer_socks_dir = Path(str(rb.get("layer_socks_dir") or (session_dir / "layer_socks")))
+        sess.game_log = Path(str(rb.get("game_log") or (session_dir / "game.log")))
+        sess.vk_progress_file = Path(str(rb.get("vk_progress_file") or (session_dir / "vk_progress.json")))
+        sess._frozen_layer_sockets = [Path(p) for p in (rb.get("frozen_layer_sockets") or [])]
+        sess.dumped_inodes = {int(i) for i in (rb.get("dumped_inodes") or [])}
+        sess.dumped_nonblock_inodes = {int(i) for i in (rb.get("dumped_nonblock_inodes") or [])}
+        sess.had_unproxied_sockets = bool(rb.get("had_unproxied_sockets", False))
+        sess.used_tcp_close_fallback = bool(rb.get("used_tcp_close_fallback", False))
+        sess.suspended_at_monotonic = float(rb.get("suspended_at_monotonic") or slot.suspended_at_monotonic or 0.0)
+        sess.suspended_at_boottime = float(rb.get("suspended_at_boottime") or slot.suspended_at_boottime or 0.0)
+        sess.suspended_at_wall = float(rb.get("suspended_at_wall") or slot.created_at_wall or 0.0)
+        sess.game_on_microsd = bool(rb.get("game_on_microsd", slot.game_on_microsd))
+        sess.last_slot_raw_bytes = slot.raw_bytes
+        sess.last_slot_compressed_bytes = slot.size_bytes
+        sess.last_slot_vram_evicted_bytes = slot.vram_evicted_bytes
+        if slot.thumbnail_path and Path(slot.thumbnail_path).is_file():
+            sess.last_thumbnail_path = Path(slot.thumbnail_path)
+            sess.last_thumbnail_data_url = thumbnail_to_data_url(sess.last_thumbnail_path)
+
+        sess._log(
+            f"COLD-BOOT RECOVERY starting for {sess.title} (slot={slot_id}, "
+            f"live_display={up_display}, live_xauth={live_env.get('XAUTHORITY', 'auto')})"
+        )
+
+        # 2. Restore ephemeral `/tmp` & `/dev/shm` files/dirs (game.log, wineserver lock, layer_socks/)
+        eph_manifest = rb.get("ephemeral_manifest") or {}
+        eph_dir = slot_dir / "ephemeral_files"
+        eph_stats = restore_ephemeral_tree_state(eph_manifest, eph_dir)
+        sess.session_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(sess.session_dir, 0o755)
+        sess.layer_socks_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(sess.layer_socks_dir, 0o777)
+        sess._log(
+            f"Cold-boot ephemeral restore: dirs={eph_stats['dirs']}, "
+            f"files={eph_stats['files']}, cleared_socks={eph_stats['cleared_socks']}"
+        )
+
+        # 3. Start GameProxyBundle at exact saved proxy_dir & X11 proxy display number
+        pref_disp_num = rb.get("proxy_display_num")
+        sess.bundle = GameProxyBundle(
+            session_dir=Path(str(rb.get("proxy_dir") or (session_dir / "proxies"))),
+            uid=sess.uid,
+            upstream_display=up_display,
+            upstream_wayland=up_wayland,
+            xauthority=live_env.get("XAUTHORITY"),
+        )
+        proxy_env = sess.bundle.start(
+            preferred_x11_display_num=int(pref_disp_num) if pref_disp_num is not None else None
+        )
+        sess._log(
+            f"Cold-boot GameProxyBundle started ({', '.join(sorted(sess.bundle.proxies.keys()))}) "
+            f"DISPLAY={proxy_env.get('DISPLAY', 'none')} (wanted :{pref_disp_num})"
+        )
+
+        # 4. Reconnect & replay X11 protocol state onto new boot's Xwayland/Gamescope server
+        x11_state = rb.get("x11_state") or {}
+        window_remap: Dict[int, int] = {}
+        if x11_state.get("channels"):
+            window_remap = sess.bundle.cold_reconnect_x11(x11_state)
+            sess._log(
+                f"Cold-boot X11 reconnect complete: channels={len(x11_state.get('channels') or [])}, "
+                f"windows_recreated={len(window_remap)}"
+            )
+            if window_remap:
+                remap_file = sess.session_dir / "window_remap.json"
+                remap_payload = {str(old_w): int(new_w) for old_w, new_w in window_remap.items()}
+                remap_file.write_text(json.dumps(remap_payload), encoding="utf-8")
+                os.chmod(remap_file, 0o644)
+
+        old_hidden = [int(w) for w in (rb.get("hidden_window_ids") or [])]
+        sess.hidden_window_ids = [int(window_remap.get(w, w)) for w in old_hidden]
+
+        # 5. Reconstruct SteamIpcProxy loopback TCP sockets via kernel TCP_REPAIR
+        steam_state = rb.get("steam_ipc_state") or {}
+        steam_channels = list(steam_state.get("channels") or [])
+        saved_port = int(steam_state.get("listen_port") or 0)
+        if saved_port > 0 and sess.steam_proxy.shim_path.is_file():
+            sess.steam_proxy.start(bind_port=saved_port)
+            repair_specs = [
+                ch["tcp_repair"] for ch in steam_channels if isinstance(ch.get("tcp_repair"), dict)
+            ]
+            if repair_specs and len(repair_specs) == len(steam_channels):
+                repaired = sess._restore_cold_boot_tcp_channels(repair_specs)
+                if len(repaired) == len(steam_channels):
+                    attached = sess.steam_proxy.attach_repaired_channels(steam_channels, repaired)
+                    sess._log(
+                        f"Cold-boot SteamIpcProxy TCP_REPAIR restored {attached}/{len(steam_channels)} "
+                        f"channel(s) on 127.0.0.1:{sess.steam_proxy.listen_port}"
+                    )
+                else:
+                    sess._log(
+                        f"Cold-boot SteamIpcProxy TCP_REPAIR partial ({len(repaired)}/{len(steam_channels)}); "
+                        "enabling --tcp-close fallback for restore."
+                    )
+                    sess.used_tcp_close_fallback = True
+            elif steam_channels:
+                sess._log(
+                    "Cold-boot SteamIpcProxy had channels without TCP_REPAIR snapshot; "
+                    "enabling --tcp-close fallback."
+                )
+                sess.used_tcp_close_fallback = True
+
+        sess.suspended_slot_id = slot.slot_id
+        sess.state = "SUSPENDED"
+        return sess
+
+    def _restore_cold_boot_tcp_channels(
+        self, repair_specs: List[Dict[str, Any]]
+    ) -> Dict[int, socket.socket]:
+        """Invoke `sqr_criu_helper.py tcp-restore` and receive repaired loopback TCP fds over SCM_RIGHTS."""
+        handoff_path = self.session_dir / "tcp-handoff.sock"
+        spec_path = self.session_dir / "tcp-repair-spec.json"
+        if handoff_path.exists():
+            handoff_path.unlink()
+        spec_path.write_text(json.dumps(repair_specs), encoding="utf-8")
+        os.chmod(spec_path, 0o600)
+
+        received: Dict[int, socket.socket] = {}
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(handoff_path))
+        os.chmod(handoff_path, 0o600)
+        srv.listen(1)
+        srv.settimeout(15.0)
+
+        def _recv_worker() -> None:
+            try:
+                conn, _ = srv.accept()
+                try:
+                    data, fds = _recv_with_fds(conn)
+                    meta = json.loads(data.decode("utf-8"))
+                    indices = [int(i) for i in meta.get("indices", [])]
+                    for idx, fd in zip(indices, fds):
+                        received[idx] = socket.socket(fileno=fd)
+                finally:
+                    conn.close()
+            except OSError:
+                pass
+            finally:
+                srv.close()
+                try:
+                    handoff_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+        th = threading.Thread(target=_recv_worker, name="TcpHandoffServer", daemon=True)
+        th.start()
+        try:
+            res = self.runner.run(
+                [
+                    "tcp-restore",
+                    "--spec-file",
+                    str(spec_path),
+                    "--delete-spec-file",
+                    "--handoff-sock",
+                    str(handoff_path),
+                ],
+                timeout=20.0,
+            )
+            if not res.get("ok"):
+                self._log(f"Cold-boot tcp-restore warning: {res.get('errors') or res.get('error')}")
+        finally:
+            th.join(timeout=5.0)
+            try:
+                spec_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return received
 
     def resume_from_disk(self, store: SnapshotStore, cleanup_slot: bool = True) -> ResumeOutcome:
         if self.state != "SUSPENDED" or not self.suspended_slot_id:

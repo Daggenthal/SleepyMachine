@@ -381,6 +381,45 @@ bool alias_drm_vma_to_app_va(void* real_ptr, void* app_va, size_t len) {
     return aliased == app_va;
 }
 
+void* open_private_xlib_display() {
+    void* x11_lib = dlopen("libX11.so.6", RTLD_LAZY | RTLD_NOLOAD);
+    if (!x11_lib) {
+        x11_lib = dlopen("libX11.so.6", RTLD_LAZY);
+    }
+    if (!x11_lib) {
+        return nullptr;
+    }
+    using PfnXOpenDisplay = void* (*)(const char*);
+    auto fn_open = reinterpret_cast<PfnXOpenDisplay>(dlsym(x11_lib, "XOpenDisplay"));
+    return fn_open ? fn_open(nullptr) : nullptr;
+}
+
+std::mutex g_window_remap_mutex;
+std::unordered_map<uint32_t, uint32_t> g_window_remap;
+
+std::string resolve_window_remap_path() {
+    if (const char* env_p = std::getenv("STEAM_QUICK_RESUME_WINDOW_REMAP"); env_p && env_p[0] != '\0') {
+        return std::string(env_p);
+    }
+    if (const char* sock_p = std::getenv("STEAM_QUICK_RESUME_SOCK"); sock_p && sock_p[0] != '\0') {
+        std::string s(sock_p);
+        auto slash = s.find_last_of('/');
+        if (slash != std::string::npos) {
+            return s.substr(0, slash) + "/window_remap.json";
+        }
+    }
+    if (const char* prog_p = std::getenv("STEAM_QUICK_RESUME_PROGRESS_FILE"); prog_p && prog_p[0] != '\0') {
+        std::string s(prog_p);
+        auto slash = s.find_last_of('/');
+        if (slash != std::string::npos) {
+            return s.substr(0, slash) + "/window_remap.json";
+        }
+    }
+    return {};
+}
+
+} // namespace
+
 void* open_private_xcb_connection() {
     void* xcb_lib = dlopen("libxcb.so.1", RTLD_LAZY | RTLD_NOLOAD);
     if (!xcb_lib) {
@@ -409,20 +448,54 @@ void* open_private_xcb_connection() {
     return conn;
 }
 
-void* open_private_xlib_display() {
-    void* x11_lib = dlopen("libX11.so.6", RTLD_LAZY | RTLD_NOLOAD);
-    if (!x11_lib) {
-        x11_lib = dlopen("libX11.so.6", RTLD_LAZY);
+void reload_x11_window_remap() {
+    const std::string path = resolve_window_remap_path();
+    std::unordered_map<uint32_t, uint32_t> parsed;
+    if (!path.empty()) {
+        std::FILE* fp = std::fopen(path.c_str(), "rb");
+        if (fp) {
+            char buf[65536];
+            size_t n = std::fread(buf, 1, sizeof(buf) - 1, fp);
+            std::fclose(fp);
+            buf[n] = '\0';
+            // Parse flat JSON object {"<old_u32>": <new_u32>, ...}
+            const char* p = buf;
+            while (*p) {
+                while (*p && *p != '"') ++p;
+                if (!*p) break;
+                ++p;
+                char* key_end = nullptr;
+                unsigned long old_v = std::strtoul(p, &key_end, 0);
+                if (!key_end || key_end == p) {
+                    while (*p && *p != '"') ++p;
+                    if (*p) ++p;
+                    continue;
+                }
+                p = key_end;
+                while (*p && *p != ':') ++p;
+                if (!*p) break;
+                ++p;
+                while (*p && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == '"')) ++p;
+                char* val_end = nullptr;
+                unsigned long new_v = std::strtoul(p, &val_end, 0);
+                if (val_end && val_end != p && old_v != 0 && new_v != 0) {
+                    parsed[static_cast<uint32_t>(old_v)] = static_cast<uint32_t>(new_v);
+                    p = val_end;
+                }
+            }
+        }
     }
-    if (!x11_lib) {
-        return nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_window_remap_mutex);
+        g_window_remap = std::move(parsed);
     }
-    using PfnXOpenDisplay = void* (*)(const char*);
-    auto fn_open = reinterpret_cast<PfnXOpenDisplay>(dlsym(x11_lib, "XOpenDisplay"));
-    return fn_open ? fn_open(nullptr) : nullptr;
 }
 
-} // namespace
+uint32_t remap_x11_window_id(uint32_t old_win) {
+    std::lock_guard<std::mutex> lock(g_window_remap_mutex);
+    auto it = g_window_remap.find(old_win);
+    return (it != g_window_remap.end() && it->second != 0) ? it->second : old_win;
+}
 
 void close_owned_surface_connections(void*& owned_xcb, void*& owned_xlib) {
     if (owned_xcb) {
@@ -1841,6 +1914,9 @@ sqr_ipc_status_t VramEvictionController::restore_instance(
         }
     }
 
+    // Reload any cold-boot X11 window-ID remap written by SleepyMachine before THAW
+    reload_x11_window_remap();
+
     // Recreate WSI surfaces
     for (auto& [_, srec] : inst.surfaces) {
         close_owned_surface_connections(srec.owned_xcb_connection, srec.owned_xlib_display);
@@ -1852,9 +1928,13 @@ sqr_ipc_status_t VramEvictionController::restore_instance(
             wci.surface = static_cast<struct wl_surface*>(srec.wayland_surface);
             res = inst.dispatch.CreateWaylandSurfaceKHR(new_inst, &wci, nullptr, &new_surf);
         } else if (srec.platform == SurfacePlatform::Xcb || srec.platform == SurfacePlatform::Xlib) {
-            const uint32_t win_xid = (srec.platform == SurfacePlatform::Xcb)
-                                         ? srec.xcb_window
-                                         : static_cast<uint32_t>(srec.xlib_window);
+            const uint32_t orig_win_xid = (srec.platform == SurfacePlatform::Xcb)
+                                              ? srec.xcb_window
+                                              : static_cast<uint32_t>(srec.xlib_window);
+            const uint32_t win_xid = remap_x11_window_id(orig_win_xid);
+            if (win_xid != orig_win_xid) {
+                SQR_LOG_INFO("THAW: Cold-boot remapped X11 window 0x%x -> 0x%x", orig_win_xid, win_xid);
+            }
             res = VK_ERROR_INITIALIZATION_FAILED;
             // 1. Prefer a private dedicated xcb_connection_t* so WSI never touches Wine's/app's
             //    shared Display* (prevents LockDisplay / XlibOwnsEventQueue deadlocks on THAW!).
@@ -1883,7 +1963,7 @@ sqr_ipc_status_t VramEvictionController::restore_instance(
                 VkXlibSurfaceCreateInfoKHR xlci{};
                 xlci.sType = VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR;
                 xlci.dpy = static_cast<Display*>(priv_dpy ? priv_dpy : srec.xlib_dpy);
-                xlci.window = static_cast<Window>(srec.xlib_window);
+                xlci.window = static_cast<Window>(priv_dpy ? win_xid : srec.xlib_window);
                 res = inst.dispatch.CreateXlibSurfaceKHR(new_inst, &xlci, nullptr, &new_surf);
                 if (res == VK_SUCCESS && new_surf != VK_NULL_HANDLE && priv_dpy) {
                     srec.owned_xlib_display = priv_dpy;

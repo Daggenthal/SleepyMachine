@@ -282,8 +282,11 @@ class RemoteCriuSessionClient:
     def get_status(self) -> Dict[str, Any]:
         return self._call({"cmd": "STATUS"}, timeout=2.0)
 
-    def suspend(self, codec: str = "zstd-1") -> Dict[str, Any]:
-        return self._call({"cmd": "SUSPEND", "codec": codec}, timeout=120.0)
+    def suspend(self, codec: str = "zstd-1", background_compress: Optional[bool] = None) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {"cmd": "SUSPEND", "codec": codec}
+        if background_compress is not None:
+            payload["background_compress"] = bool(background_compress)
+        return self._call(payload, timeout=120.0)
 
     def resume(self) -> Dict[str, Any]:
         return self._call({"cmd": "RESUME"}, timeout=120.0)

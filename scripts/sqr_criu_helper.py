@@ -38,7 +38,26 @@ from typing import Any, Deque, Dict, List, Optional, Set
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "daemon" / "src"))
 
-from quick_resume_daemon.wayland_proxy import receive_handoff_fds  # noqa: E402
+from quick_resume_daemon.wayland_proxy import _send_with_fds, receive_handoff_fds  # noqa: E402
+
+# Linux TCP_REPAIR ABI constants (stable UAPI since Linux 3.5)
+_TCP_INFO = getattr(socket, "TCP_INFO", 11)
+_TCP_REPAIR = getattr(socket, "TCP_REPAIR", 19)
+_TCP_REPAIR_QUEUE = getattr(socket, "TCP_REPAIR_QUEUE", 20)
+_TCP_QUEUE_SEQ = getattr(socket, "TCP_QUEUE_SEQ", 21)
+_TCP_REPAIR_OPTIONS = getattr(socket, "TCP_REPAIR_OPTIONS", 22)
+_TCP_TIMESTAMP = getattr(socket, "TCP_TIMESTAMP", 24)
+_TCP_REPAIR_WINDOW = getattr(socket, "TCP_REPAIR_WINDOW", 29)
+_TCP_NO_QUEUE = 0
+_TCP_RECV_QUEUE = 1
+_TCP_SEND_QUEUE = 2
+_TCPOPT_MSS = 2
+_TCPOPT_WINDOW = 3
+_TCPOPT_SACK_PERM = 4
+_TCPOPT_TIMESTAMP = 8
+_TCPI_OPT_TIMESTAMPS = 1
+_TCPI_OPT_SACK = 2
+_TCPI_OPT_WSCALE = 4
 
 
 def _emit(payload: Dict[str, Any], rc: int = 0) -> int:
@@ -821,11 +840,247 @@ def _cmd_ping(_args: argparse.Namespace) -> int:
     return _emit({"ok": True, "euid": 0}, 0)
 
 
+def _cmd_tcp_snapshot(args: argparse.Namespace) -> int:
+    """Capture kernel TCP_REPAIR state of established loopback sockets owned by `--pid`."""
+    import struct as _struct
+
+    if os.geteuid() != 0:
+        return _emit({"ok": False, "error": "tcp-snapshot requires root"}, 1)
+
+    pid = int(args.pid)
+    fds = [int(x) for x in (args.fd or [])]
+    if pid <= 0 or not fds:
+        return _emit({"ok": True, "sockets": []}, 0)
+
+    SYS_PIDFD_OPEN = 434
+    SYS_PIDFD_GETFD = 438
+    libc = ctypes.CDLL("libc.so.6", use_errno=True)
+    libc.syscall.restype = ctypes.c_long
+
+    pidfd = int(libc.syscall(ctypes.c_long(SYS_PIDFD_OPEN), ctypes.c_int(pid), ctypes.c_uint(0)))
+    if pidfd < 0:
+        return _emit({"ok": False, "error": f"pidfd_open({pid}) failed: errno={ctypes.get_errno()}"}, 1)
+
+    out_sockets: List[Dict[str, Any]] = []
+    errors: List[str] = []
+    try:
+        for fd_num in fds:
+            dup_fd = int(
+                libc.syscall(
+                    ctypes.c_long(SYS_PIDFD_GETFD),
+                    ctypes.c_int(pidfd),
+                    ctypes.c_int(fd_num),
+                    ctypes.c_uint(0),
+                )
+            )
+            if dup_fd < 0:
+                errors.append(f"fd {fd_num}: pidfd_getfd errno={ctypes.get_errno()}")
+                continue
+            sock_obj = socket.socket(fileno=dup_fd)
+            repair_on = False
+            try:
+                local_ip, local_port = sock_obj.getsockname()[:2]
+                peer_ip, peer_port = sock_obj.getpeername()[:2]
+                info = sock_obj.getsockopt(socket.IPPROTO_TCP, _TCP_INFO, 256)
+                _state, _ca, _ret, _prb, _back, opts, wscales = _struct.unpack_from("=BBBBBBB", info, 0)
+                snd_wscale = wscales & 0x0F
+                rcv_wscale = (wscales >> 4) & 0x0F
+                _rto, _ato, snd_mss, _rcv_mss = _struct.unpack_from("=IIII", info, 8)
+
+                sock_obj.setsockopt(socket.IPPROTO_TCP, _TCP_REPAIR, 1)
+                repair_on = True
+
+                sock_obj.setsockopt(socket.IPPROTO_TCP, _TCP_REPAIR_QUEUE, _TCP_SEND_QUEUE)
+                send_seq = int(sock_obj.getsockopt(socket.IPPROTO_TCP, _TCP_QUEUE_SEQ))
+
+                sock_obj.setsockopt(socket.IPPROTO_TCP, _TCP_REPAIR_QUEUE, _TCP_RECV_QUEUE)
+                recv_seq = int(sock_obj.getsockopt(socket.IPPROTO_TCP, _TCP_QUEUE_SEQ))
+
+                sock_obj.setsockopt(socket.IPPROTO_TCP, _TCP_REPAIR_QUEUE, _TCP_NO_QUEUE)
+
+                win_raw = sock_obj.getsockopt(socket.IPPROTO_TCP, _TCP_REPAIR_WINDOW, 20)
+                snd_wl1, snd_wnd, max_window, rcv_wnd, rcv_wup = _struct.unpack("=5I", win_raw)
+
+                ts_val = 0
+                try:
+                    ts_val = int(sock_obj.getsockopt(socket.IPPROTO_TCP, _TCP_TIMESTAMP))
+                except OSError:
+                    ts_val = 0
+
+                out_sockets.append(
+                    {
+                        "fd": fd_num,
+                        "local_ip": str(local_ip),
+                        "local_port": int(local_port),
+                        "peer_ip": str(peer_ip),
+                        "peer_port": int(peer_port),
+                        "send_seq": send_seq,
+                        "recv_seq": recv_seq,
+                        "snd_wl1": int(snd_wl1),
+                        "snd_wnd": int(snd_wnd),
+                        "max_window": int(max_window),
+                        "rcv_wnd": int(rcv_wnd),
+                        "rcv_wup": int(rcv_wup),
+                        "timestamp": ts_val,
+                        "mss_clamp": int(snd_mss) if snd_mss > 0 else 32768,
+                        "snd_wscale": int(snd_wscale),
+                        "rcv_wscale": int(rcv_wscale),
+                        "opts": int(opts),
+                    }
+                )
+            except OSError as exc:
+                errors.append(f"fd {fd_num}: {exc}")
+            finally:
+                if repair_on:
+                    try:
+                        sock_obj.setsockopt(socket.IPPROTO_TCP, _TCP_REPAIR, 0)
+                    except OSError:
+                        pass
+                try:
+                    sock_obj.close()
+                except OSError:
+                    pass
+    finally:
+        try:
+            os.close(pidfd)
+        except OSError:
+            pass
+
+    return _emit({"ok": True, "sockets": out_sockets, "errors": errors}, 0)
+
+
+def _cmd_tcp_restore(args: argparse.Namespace) -> int:
+    """Reconstruct ESTABLISHED loopback TCP sockets via TCP_REPAIR and hand fds over SCM_RIGHTS."""
+    import struct as _struct
+
+    if os.geteuid() != 0:
+        return _emit({"ok": False, "error": "tcp-restore requires root"}, 1)
+
+    spec_path = Path(args.spec_file)
+    handoff_path = Path(args.handoff_sock)
+    specs: List[Dict[str, Any]] = json.loads(spec_path.read_text(encoding="utf-8"))
+    if args.delete_spec_file:
+        try:
+            spec_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    repaired_socks: List[socket.socket] = []
+    restored_indices: List[int] = []
+    errors: List[str] = []
+
+    try:
+        for idx, sp in enumerate(specs):
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                s.setsockopt(socket.IPPROTO_TCP, _TCP_REPAIR, 1)
+
+                s.setsockopt(socket.IPPROTO_TCP, _TCP_REPAIR_QUEUE, _TCP_SEND_QUEUE)
+                s.setsockopt(socket.IPPROTO_TCP, _TCP_QUEUE_SEQ, int(sp["send_seq"]) & 0xFFFFFFFF)
+
+                s.setsockopt(socket.IPPROTO_TCP, _TCP_REPAIR_QUEUE, _TCP_RECV_QUEUE)
+                s.setsockopt(socket.IPPROTO_TCP, _TCP_QUEUE_SEQ, int(sp["recv_seq"]) & 0xFFFFFFFF)
+
+                s.setsockopt(socket.IPPROTO_TCP, _TCP_REPAIR_QUEUE, _TCP_NO_QUEUE)
+
+                s.bind((str(sp["local_ip"]), int(sp["local_port"])))
+                s.connect((str(sp["peer_ip"]), int(sp["peer_port"])))
+
+                opts_flags = int(sp.get("opts", 0))
+                opt_pairs: List[bytes] = []
+                mss = int(sp.get("mss_clamp", 32768))
+                if mss > 0:
+                    opt_pairs.append(_struct.pack("=II", _TCPOPT_MSS, mss))
+                if opts_flags & _TCPI_OPT_SACK:
+                    opt_pairs.append(_struct.pack("=II", _TCPOPT_SACK_PERM, 0))
+                if opts_flags & _TCPI_OPT_WSCALE:
+                    ws_val = (int(sp.get("snd_wscale", 0)) & 0xFFFF) | ((int(sp.get("rcv_wscale", 0)) & 0xFFFF) << 16)
+                    opt_pairs.append(_struct.pack("=II", _TCPOPT_WINDOW, ws_val))
+                if opts_flags & _TCPI_OPT_TIMESTAMPS:
+                    opt_pairs.append(_struct.pack("=II", _TCPOPT_TIMESTAMP, 0))
+                if opt_pairs:
+                    try:
+                        s.setsockopt(socket.IPPROTO_TCP, _TCP_REPAIR_OPTIONS, b"".join(opt_pairs))
+                    except OSError:
+                        pass
+
+                win_packed = _struct.pack(
+                    "=5I",
+                    int(sp.get("snd_wl1", 0)) & 0xFFFFFFFF,
+                    int(sp.get("snd_wnd", 65535)) & 0xFFFFFFFF,
+                    int(sp.get("max_window", 65535)) & 0xFFFFFFFF,
+                    int(sp.get("rcv_wnd", 65535)) & 0xFFFFFFFF,
+                    int(sp.get("rcv_wup", 0)) & 0xFFFFFFFF,
+                )
+                try:
+                    s.setsockopt(socket.IPPROTO_TCP, _TCP_REPAIR_WINDOW, win_packed)
+                except OSError:
+                    pass
+
+                ts_val = int(sp.get("timestamp", 0))
+                if ts_val:
+                    try:
+                        s.setsockopt(socket.IPPROTO_TCP, _TCP_TIMESTAMP, ts_val & 0xFFFFFFFF)
+                    except OSError:
+                        pass
+
+                s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                s.setsockopt(socket.IPPROTO_TCP, _TCP_REPAIR, 0)
+                s.setblocking(False)
+                repaired_socks.append(s)
+                restored_indices.append(idx)
+            except OSError as exc:
+                errors.append(f"idx {idx}: {exc}")
+                try:
+                    s.close()
+                except OSError:
+                    pass
+
+        cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        cli.settimeout(10.0)
+        cli.connect(str(handoff_path))
+        try:
+            payload = json.dumps({"indices": restored_indices}).encode("utf-8")
+            _send_with_fds(cli, payload, [s.fileno() for s in repaired_socks])
+            try:
+                cli.recv(16)
+            except OSError:
+                pass
+        finally:
+            cli.close()
+    finally:
+        for s in repaired_socks:
+            try:
+                s.close()
+            except OSError:
+                pass
+
+    return _emit(
+        {
+            "ok": len(repaired_socks) == len(specs),
+            "restored": len(repaired_socks),
+            "total": len(specs),
+            "errors": errors,
+        },
+        0 if len(repaired_socks) == len(specs) else 1,
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="SteamOS Quick Resume privileged CRIU helper")
     sub = parser.add_subparsers(dest="action", required=True)
 
     sub.add_parser("ping", help="Verify passwordless root authorization for the CRIU helper")
+
+    p_tcp_snap = sub.add_parser("tcp-snapshot", help="Capture TCP_REPAIR state of loopback sockets")
+    p_tcp_snap.add_argument("--pid", type=int, required=True)
+    p_tcp_snap.add_argument("--fd", type=int, action="append", default=[])
+
+    p_tcp_rest = sub.add_parser("tcp-restore", help="Reconstruct loopback TCP sockets via TCP_REPAIR")
+    p_tcp_rest.add_argument("--spec-file", required=True)
+    p_tcp_rest.add_argument("--delete-spec-file", action="store_true")
+    p_tcp_rest.add_argument("--handoff-sock", required=True)
 
     p_launch = sub.add_parser("launch", help="Launch a game inside isolated PID + mount ns")
     p_launch.add_argument("--uid", type=int, required=True)
@@ -866,6 +1121,10 @@ def main() -> int:
     args = parser.parse_args()
     if args.action == "ping":
         return _cmd_ping(args)
+    if args.action == "tcp-snapshot":
+        return _cmd_tcp_snapshot(args)
+    if args.action == "tcp-restore":
+        return _cmd_tcp_restore(args)
     if args.action == "launch":
         return _cmd_launch(args)
     if args.action == "dump":

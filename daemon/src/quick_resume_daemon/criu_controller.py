@@ -59,22 +59,27 @@ def compute_restore_clock_offset(
     suspended_at_boottime: Optional[float] = None,
     resumed_at_boottime: Optional[float] = None,
 ) -> TimeNamespaceOffset:
-    """Return negative clock shifts for CLOCK_MONOTONIC and CLOCK_BOOTTIME.
+    """Return signed clock shifts for CLOCK_MONOTONIC and CLOCK_BOOTTIME.
 
-    Note: across host system sleep (S3/s2idle), CLOCK_MONOTONIC pauses while CLOCK_BOOTTIME
-    continues advancing. Computing both independently keeps timers seamless even after
-    long Steam Machine sleep sessions.
+    - Same-boot suspend/resume (including S3/s2idle sleep): `now >= suspended_at`,
+      so offsets are negative to prevent clocks from fast-forwarding.
+    - Cold-boot / post-reboot resume: the new kernel's clocks reset near 0
+      (`now < suspended_at`), so offsets are POSITIVE (`suspended_at - now`) to
+      ensure monotonic/boottime clocks resume seamlessly without going backwards!
     """
     now_mono = time.monotonic() if resumed_at_monotonic is None else resumed_at_monotonic
-    elapsed_mono = max(0, int(round(now_mono - suspended_at_monotonic)))
+    mono_offset = int(round(suspended_at_monotonic - now_mono))
     if suspended_at_boottime is not None and suspended_at_boottime > 0.0:
         now_boot = read_boottime_seconds() if resumed_at_boottime is None else resumed_at_boottime
-        elapsed_boot = max(elapsed_mono, int(round(now_boot - suspended_at_boottime)))
+        boot_offset = int(round(suspended_at_boottime - now_boot))
+        # On same-boot sleep, CLOCK_BOOTTIME advances at least as much as CLOCK_MONOTONIC
+        if mono_offset <= 0 and boot_offset > mono_offset:
+            boot_offset = mono_offset
     else:
-        elapsed_boot = elapsed_mono
+        boot_offset = mono_offset
     return TimeNamespaceOffset(
-        monotonic_offset_sec=-elapsed_mono,
-        boottime_offset_sec=-elapsed_boot,
+        monotonic_offset_sec=mono_offset,
+        boottime_offset_sec=boot_offset,
     )
 
 
