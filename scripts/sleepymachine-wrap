@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SleepyMachine Steam Launch Wrapper — paste in Steam Launch Options:
-#   /home/deck/Documents/VMTest/scripts/sleepymachine-wrap %command%
+#   /home/deck/Documents/SleepyMachine/scripts/sleepymachine-wrap %command%
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

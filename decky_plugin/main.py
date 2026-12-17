@@ -6,13 +6,16 @@ import asyncio
 import json
 import os
 import platform
+import pwd
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 _PLUGIN_DIR = Path(__file__).resolve().parent
 _CANDIDATE_DAEMON_SRCS = [
@@ -27,6 +30,7 @@ for _cand in _CANDIDATE_DAEMON_SRCS:
         sys.path.insert(0, str(_cand))
 
 from quick_resume_daemon.anticheat_guard import AntiCheatGuard
+from quick_resume_daemon.criu_session import PrivilegedCriuRunner
 from quick_resume_daemon.health_guard import (
     check_resume_memory_headroom,
     check_same_app_conflict,
@@ -122,6 +126,166 @@ def _iter_layer_sockets() -> List[Path]:
     return sockets
 
 
+_VALID_USERNAME_RE = re.compile(r"^[a-zA-Z0-9._-]+$")
+_DEFAULT_SUDOERS_PATH = Path("/etc/sudoers.d/z-sqr-test")
+
+
+def _resolve_target_user(user_home: Path) -> Optional[Tuple[str, int]]:
+    """Resolve the desktop/Gaming Mode username and UID owning `user_home`."""
+    try:
+        st = user_home.stat()
+        pw = pwd.getpwuid(st.st_uid)
+        if pw.pw_name and _VALID_USERNAME_RE.match(pw.pw_name):
+            return pw.pw_name, st.st_uid
+    except (OSError, KeyError):
+        pass
+    env_user = os.environ.get("DECKY_USER") or os.environ.get("SUDO_USER") or ""
+    if env_user and _VALID_USERNAME_RE.match(env_user):
+        try:
+            pw = pwd.getpwnam(env_user)
+            return pw.pw_name, pw.pw_uid
+        except KeyError:
+            pass
+    return None
+
+
+def resolve_criu_helper_path(wrapper_path: str, plugin_dir: Path = _PLUGIN_DIR) -> Optional[Path]:
+    """Locate `sqr_criu_helper.sh` matching the active `sleepymachine-wrap` installation."""
+    candidates: List[Path] = []
+    if wrapper_path and "/" in wrapper_path:
+        candidates.append(Path(wrapper_path).resolve().parent / "sqr_criu_helper.sh")
+    candidates.append(plugin_dir.parent / "scripts" / "sqr_criu_helper.sh")
+    for cand in candidates:
+        if cand.is_file():
+            try:
+                return cand.resolve()
+            except OSError:
+                return cand
+    return None
+
+
+def ensure_criu_helper_sudoers(
+    helper_path: Optional[Path],
+    user_home: Path,
+    sudoers_path: Path = _DEFAULT_SUDOERS_PATH,
+    validate_visudo: bool = True,
+    require_root: bool = True,
+) -> Dict[str, Any]:
+    """Ensure `/etc/sudoers.d/z-sqr-test` authorizes the active `sqr_criu_helper.sh` path.
+
+    Runs automatically when Decky Loader starts this plugin as root (`flags: ["root"]`),
+    preventing `sudo: a password is required` failures after fresh ZIP installs or moving
+    the SleepyMachine directory (e.g. `VMTest` -> `SleepyMachine`).
+    """
+    if require_root and os.geteuid() != 0:
+        return {"ok": False, "updated": False, "error": "Root privileges required to update sudoers"}
+    if helper_path is None or not Path(helper_path).is_file():
+        return {"ok": False, "updated": False, "error": f"CRIU helper not found: {helper_path}"}
+
+    helper = Path(helper_path).resolve()
+    target = _resolve_target_user(user_home)
+    if target is None:
+        return {"ok": False, "updated": False, "error": f"Could not resolve user for {user_home}"}
+    target_user, target_uid = target
+
+    # Safety check: refuse to authorize a world-writable or foreign-owned script
+    try:
+        st_helper = helper.stat()
+    except OSError as exc:
+        return {"ok": False, "updated": False, "error": str(exc)}
+    if st_helper.st_mode & 0o002:
+        return {"ok": False, "updated": False, "error": f"Refusing to authorize world-writable helper: {helper}"}
+    if st_helper.st_uid not in (0, target_uid):
+        return {"ok": False, "updated": False, "error": f"Refusing to authorize helper owned by uid {st_helper.st_uid}"}
+
+    rules: List[str] = []
+    cycle_script = helper.parent.parent / "tests" / "run_criu_cycle.sh"
+    if cycle_script.is_file():
+        try:
+            st_cyc = cycle_script.stat()
+            if not (st_cyc.st_mode & 0o002) and st_cyc.st_uid in (0, target_uid):
+                rules.append(f"{target_user} ALL=(root) NOPASSWD: {cycle_script.resolve()}")
+        except OSError:
+            pass
+    rules.append(f"{target_user} ALL=(root) NOPASSWD: {helper}")
+    desired_content = "\n".join(rules) + "\n"
+
+    try:
+        if sudoers_path.is_file():
+            existing = sudoers_path.read_text(encoding="utf-8", errors="replace")
+            cur_mode = sudoers_path.stat().st_mode & 0o777
+            if existing == desired_content and cur_mode == 0o440:
+                return {"ok": True, "updated": False, "path": str(sudoers_path), "helper_path": str(helper)}
+    except OSError:
+        pass
+
+    tmp_path: Optional[Path] = None
+    try:
+        sudoers_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".z-sqr-test-", dir=str(sudoers_path.parent))
+        tmp_path = Path(tmp_name)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(desired_content)
+        os.chmod(tmp_path, 0o440)
+        if os.geteuid() == 0:
+            os.chown(tmp_path, 0, 0)
+
+        if validate_visudo:
+            visudo_bin = shutil.which("visudo") or ("/usr/sbin/visudo" if Path("/usr/sbin/visudo").is_file() else None)
+            if visudo_bin:
+                chk = subprocess.run([visudo_bin, "-cf", str(tmp_path)], capture_output=True, text=True, timeout=5.0)
+                if chk.returncode != 0:
+                    tmp_path.unlink(missing_ok=True)
+                    return {
+                        "ok": False,
+                        "updated": False,
+                        "error": f"visudo validation failed: {(chk.stderr or chk.stdout).strip()}",
+                    }
+
+        os.replace(tmp_path, sudoers_path)
+        tmp_path = None
+        if sudoers_path == _DEFAULT_SUDOERS_PATH:
+            try:
+                Path("/etc/sudoers.d/sqr-test").unlink(missing_ok=True)
+            except OSError:
+                pass
+        return {"ok": True, "updated": True, "path": str(sudoers_path), "helper_path": str(helper)}
+    except (OSError, subprocess.SubprocessError) as exc:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return {"ok": False, "updated": False, "error": str(exc)}
+
+
+def check_criu_helper_auth(helper_path: Optional[Path], user_home: Path) -> Tuple[bool, str]:
+    """Verify the target Gaming Mode user can invoke `sqr_criu_helper.sh ping` passwordlessly."""
+    if helper_path is None or not Path(helper_path).is_file():
+        return False, f"CRIU helper script not found ({helper_path})"
+    helper = Path(helper_path).resolve()
+    if os.geteuid() != 0:
+        return PrivilegedCriuRunner(helper).check_availability()
+
+    target = _resolve_target_user(user_home)
+    if target is None:
+        return False, f"Could not resolve user for {user_home}"
+    target_user, _ = target
+    try:
+        res = subprocess.run(
+            ["sudo", "-u", target_user, "--", "sudo", "-n", str(helper), "ping"],
+            capture_output=True,
+            text=True,
+            timeout=4.0,
+        )
+        if res.returncode == 0 and '"ok": true' in res.stdout.lower():
+            return True, ""
+        err = res.stderr.strip() or res.stdout.strip() or f"helper ping exited {res.returncode}"
+        return False, err
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, str(exc)
+
+
 class Plugin:
     """Decky Loader backend entrypoint."""
 
@@ -144,14 +308,19 @@ class Plugin:
             ledger_path=self._store.root_dir.parent / "managed_launch_options.json",
             user_home=user_home,
         )
+        self._wrapper_path = resolve_wrapper_path(
+            plugin_dir=_PLUGIN_DIR,
+            user_home=user_home,
+        )
+        self._criu_helper_path = resolve_criu_helper_path(
+            wrapper_path=self._wrapper_path,
+            plugin_dir=_PLUGIN_DIR,
+        )
         self._library_scanner = SteamLibraryScanner(
             guard=self._guard,
             launch_manager=self._launch_manager,
             user_home=user_home,
-        )
-        self._wrapper_path = resolve_wrapper_path(
-            plugin_dir=_PLUGIN_DIR,
-            user_home=user_home,
+            wrapper_path=self._wrapper_path,
         )
         self._log_dir = get_persistent_log_dir(create=True)
         self._backend_log = self._log_dir / "decky-backend.log"
@@ -160,6 +329,17 @@ class Plugin:
             rotate_persistent_logs(self._log_dir)
         except Exception:
             pass
+        if os.geteuid() == 0 and self._criu_helper_path is not None:
+            sync_res = ensure_criu_helper_sudoers(
+                helper_path=self._criu_helper_path,
+                user_home=self._user_home,
+            )
+            if sync_res.get("updated"):
+                self._dlog(
+                    f"Auto-authorized CRIU helper sudoers rule at {sync_res.get('path')} -> {sync_res.get('helper_path')}"
+                )
+            elif not sync_res.get("ok"):
+                self._dlog(f"CRIU helper sudoers sync warning: {sync_res.get('error')}")
         self._dlog("SleepyMachine Decky backend initialized")
 
     def _dlog(self, msg: str) -> None:
@@ -310,9 +490,11 @@ class Plugin:
 
     def _get_dashboard_sync(self) -> Dict[str, Any]:
         managed_records = self._launch_manager.list_records()
-        enabled_managed = sum(1 for r in managed_records.values() if r.enabled)
+        enabled_app_ids = sorted(aid for aid, r in managed_records.items() if r.enabled)
+        enabled_managed = len(enabled_app_ids)
         remote_sessions = discover_remote_sessions()
         running_cls = find_running_steam_games(remote_sessions=remote_sessions)
+        criu_ok, criu_err = check_criu_helper_auth(self._criu_helper_path, self._user_home)
         return {
             "memory": self._build_memory_dict(),
             "storage": self._build_storage_dict(),
@@ -325,10 +507,27 @@ class Plugin:
             "managed_games_summary": {
                 "enabled_count": enabled_managed,
                 "tracked_count": len(managed_records),
+                "enabled_app_ids": enabled_app_ids,
                 "wrapper_path": self._wrapper_path,
                 "wrapper_exists": Path(self._wrapper_path).is_file(),
+                "criu_helper_path": str(self._criu_helper_path) if self._criu_helper_path else "",
+                "criu_helper_authorized": criu_ok,
+                "criu_helper_error": criu_err,
             },
         }
+
+    async def repair_criu_helper_auth(self) -> Dict[str, Any]:
+        """Re-sync `/etc/sudoers.d/z-sqr-test` for the active `sqr_criu_helper.sh` path."""
+        res = await asyncio.to_thread(
+            ensure_criu_helper_sudoers,
+            self._criu_helper_path,
+            self._user_home,
+        )
+        ok, err = await asyncio.to_thread(check_criu_helper_auth, self._criu_helper_path, self._user_home)
+        res["criu_helper_authorized"] = ok
+        res["criu_helper_error"] = err
+        self._dlog(f"CRIU helper auth repair: ok={ok} updated={res.get('updated')} err={err or res.get('error', '')}")
+        return res
 
     async def get_dashboard(self) -> Dict[str, Any]:
         """Single-shot state load for the Decky QAM panel (offloaded so polls never stall)."""

@@ -51,6 +51,7 @@ import {
   getDashboard,
   getDiagnostics,
   installPowerHooks,
+  repairCriuHelperAuth,
   resumeRemoteSession,
   resumeSlot,
   runDiskBenchmark,
@@ -682,6 +683,9 @@ const QuickResumeContent: FC = () => {
   const runningSessions = remoteSessions.filter((s) => s.state === "RUNNING" || s.state === "SUSPENDING");
   const suspendedSessions = remoteSessions.filter((s) => s.state === "SUSPENDED" || s.state === "RESUMING");
   const unmanagedRunning = dashboard.unmanaged_running_games ?? [];
+  const enabledAppIdSet = new Set(dashboard.managed_games_summary?.enabled_app_ids ?? []);
+  const criuHelperAuthorized = dashboard.managed_games_summary?.criu_helper_authorized !== false;
+  const criuHelperError = dashboard.managed_games_summary?.criu_helper_error ?? "";
   const autoSwitchEnabled = config.auto_suspend_on_switch !== false;
   const autoLruEnabled = config.auto_lru_eviction !== false;
   const powerAutoSuspendEnabled = config.auto_suspend_on_power_event !== false;
@@ -901,6 +905,60 @@ const QuickResumeContent: FC = () => {
         </PanelSection>
       )}
 
+      {!criuHelperAuthorized && (
+        <PanelSection title="CRIU Helper Authorization">
+          <PanelSectionRow>
+            <div
+              style={{
+                width: "100%",
+                padding: "8px 10px",
+                borderRadius: "6px",
+                background: "rgba(239, 68, 68, 0.16)",
+                border: "1px solid rgba(239, 68, 68, 0.55)",
+                fontSize: "11px",
+                color: "#fecaca",
+              }}
+            >
+              <div style={{ fontWeight: 700, display: "flex", alignItems: "center", gap: "6px" }}>
+                <FaExclamationTriangle color="#f87171" /> CRIU Helper Needs Passwordless Authorization
+              </div>
+              <div style={{ marginTop: "4px", color: "#fde68a" }}>
+                Games will launch without Quick Resume until authorized
+                {criuHelperError ? `: ${criuHelperError}` : "."}
+              </div>
+            </div>
+          </PanelSectionRow>
+          <PanelSectionRow>
+            <ButtonItem
+              layout="below"
+              disabled={busyAction !== null}
+              onClick={async () => {
+                setBusyAction("repair_criu_auth");
+                try {
+                  const res = await repairCriuHelperAuth();
+                  toaster.toast({
+                    title: res.criu_helper_authorized ? "CRIU Helper Authorized" : "Authorization Failed",
+                    body: res.criu_helper_authorized
+                      ? "Updated sudoers rule for SleepyMachine CRIU helper. Relaunch your game to use Quick Resume."
+                      : res.criu_helper_error || res.error || "Run sudo ./scripts/enable_dev_sudoers.sh",
+                  });
+                  await refresh(false);
+                } catch (err) {
+                  toaster.toast({ title: "Authorization Error", body: String(err) });
+                } finally {
+                  setBusyAction(null);
+                }
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                <FaWrench />{" "}
+                {busyAction === "repair_criu_auth" ? "Authorizing…" : "Fix CRIU Helper Authorization"}
+              </div>
+            </ButtonItem>
+          </PanelSectionRow>
+        </PanelSection>
+      )}
+
       {/* 1. Running Games Section (at the top so Suspend is immediately reachable) */}
       <PanelSection title="Running Games">
         {runningSessions.length === 0 &&
@@ -914,47 +972,81 @@ const QuickResumeContent: FC = () => {
           </PanelSectionRow>
         ) : (
           <>
-            {unmanagedRunning.map((ug) => (
-              <div key={`unmanaged-${ug.app_id}`} style={{ width: "100%", marginBottom: "8px" }}>
-                <PanelSectionRow>
-                  <div
-                    style={{
-                      width: "100%",
-                      padding: "7px 9px",
-                      borderRadius: "6px",
-                      background: "rgba(245, 158, 11, 0.12)",
-                      border: "1px solid rgba(251, 191, 36, 0.40)",
-                      fontSize: "11px",
-                    }}
-                  >
+            {unmanagedRunning.map((ug) => {
+              const isConfiguredEnabled = enabledAppIdSet.has(String(ug.app_id));
+              return (
+                <div key={`unmanaged-${ug.app_id}`} style={{ width: "100%", marginBottom: "8px" }}>
+                  <PanelSectionRow>
                     <div
                       style={{
-                        display: "flex",
-                        justifyContent: "space-between",
-                        alignItems: "center",
-                        fontWeight: 700,
-                        color: "#fde68a",
+                        width: "100%",
+                        padding: "7px 9px",
+                        borderRadius: "6px",
+                        background: "rgba(245, 158, 11, 0.12)",
+                        border: "1px solid rgba(251, 191, 36, 0.40)",
+                        fontSize: "11px",
                       }}
                     >
-                      <span>{ug.title}</span>
-                      <span style={{ fontSize: "10px" }}>NOT ENABLED</span>
+                      <div
+                        style={{
+                          display: "flex",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                          fontWeight: 700,
+                          color: "#fde68a",
+                        }}
+                      >
+                        <span>{ug.title}</span>
+                        <span style={{ fontSize: "10px" }}>
+                          {isConfiguredEnabled ? "LAUNCH FALLBACK" : "NOT ENABLED"}
+                        </span>
+                      </div>
+                      <div style={{ color: "#e5e7eb", marginTop: "3px" }}>
+                        {isConfiguredEnabled ? (
+                          !criuHelperAuthorized ? (
+                            <>
+                              Enabled in Supported Games, but fell back to normal Steam launch
+                              because the CRIU helper is not authorized. Tap{" "}
+                              <strong>Fix CRIU Helper Authorization</strong> above &amp; relaunch.
+                            </>
+                          ) : (
+                            <>
+                              Enabled in Supported Games, but running outside SleepyMachine on this
+                              launch (e.g. first-time Proton prefix setup or launch fallback). Exit
+                              &amp; relaunch for Quick Resume, or inspect <strong>View Logs</strong>.
+                            </>
+                          )
+                        ) : (
+                          <>
+                            Launched without SleepyMachine. Enable it in{" "}
+                            <strong>Supported Games</strong> &amp; relaunch to sleep it alongside
+                            other games (or close it before resuming a sleeping game).
+                          </>
+                        )}
+                      </div>
                     </div>
-                    <div style={{ color: "#e5e7eb", marginTop: "3px" }}>
-                      Launched without SleepyMachine. Enable it in{" "}
-                      <strong>Supported Games</strong> &amp; relaunch to sleep it alongside other
-                      games (or close it before resuming a sleeping game).
-                    </div>
-                  </div>
-                </PanelSectionRow>
-                <PanelSectionRow>
-                  <ButtonItem layout="below" onClick={() => setView("games")}>
-                    <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-                      <FaGamepad /> Enable Quick Resume for {ug.title}
-                    </div>
-                  </ButtonItem>
-                </PanelSectionRow>
-              </div>
-            ))}
+                  </PanelSectionRow>
+                  <PanelSectionRow>
+                    <ButtonItem
+                      layout="below"
+                      onClick={() => setView(isConfiguredEnabled ? "logs" : "games")}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                        {isConfiguredEnabled ? (
+                          <>
+                            <FaFileAlt /> Inspect Launch Logs for {ug.title}
+                          </>
+                        ) : (
+                          <>
+                            <FaGamepad /> Enable Quick Resume for {ug.title}
+                          </>
+                        )}
+                      </div>
+                    </ButtonItem>
+                  </PanelSectionRow>
+                </div>
+              );
+            })}
             {runningSessions.map((sess) => {
               const isSuspendingNow =
                 sess.state === "SUSPENDING" ||

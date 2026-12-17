@@ -1,13 +1,35 @@
 # SleepyMachine — Session Progress & Pickup Guide
 
-**Last Updated:** 2026-12-17 09:35 CST  
+**Last Updated:** 2026-12-17 10:33 CST  
 **Repository:** `https://github.com/Daggenthal/SleepyMachine`  
 **Workspace:** `/home/deck/Documents/SleepyMachine`  
 **Target Hardware:** Valve Steam Machine (RADV NAVI33, 8 GiB VRAM + 16 GiB RAM, Micron 2500 512 GB NVMe, Linux 7.2.15-valve1, 4K `3840×2160` 240 Hz Wayland/KWin + Xwayland `:0`). Secondary target: Steam Deck (16 GiB unified APU + optional non-Express MicroSD).
 
 ---
 
-## Latest Update (2026-12-17 09:35 CST) — Completed Phase 1 Stability & Graphics Fixes + All 6 Phase 2 Console-Feel UX Features
+## Latest Update (2026-12-17 10:33 CST) — Fixed CRIU Helper `sudo` Authorization Sync & Silent Game Launch Failures
+
+### Root Causes Diagnosed & Fixed:
+1. **CRIU Helper Asking for `sudo` / False-Positive `is_available()` & Misleading "NOT ENABLED" UI (`scripts/enable_dev_sudoers.sh`, `scripts/sqr_criu_helper.py`, `daemon/src/quick_resume_daemon/criu_session.py`, `decky_plugin/main.py`, `decky_plugin/src/index.tsx`):**
+   - **Root cause:** Renaming the repo from `VMTest` to `SleepyMachine` left `/etc/sudoers.d/z-sqr-test` (and hardcoded `enable_dev_sudoers.sh`) pointing at `/home/deck/Documents/VMTest/...`. Meanwhile `PrivilegedCriuRunner.is_available()` ran `sudo -n -l <helper>`, which returns exit code `0` on SteamOS whenever `deck` has `(ALL) ALL` plus any unrelated `NOPASSWD` rule (like `steamos-prepare-oobe-test`), causing `sleepymachine-wrap` to attempt CRIU launch, fail with `sudo: a password is required`, and fall back unmanaged.
+   - **Fixes:**
+     - Made `scripts/enable_dev_sudoers.sh` resolve `REPO_ROOT` and `SUDO_USER` dynamically.
+     - Added read-only `ping` subcommand to `scripts/sqr_criu_helper.py` and switched `PrivilegedCriuRunner.is_available()` / `check_availability()` to execute `sudo -n <helper> ping`.
+     - Added automatic `ensure_criu_helper_sudoers()` (validated via `visudo -cf`, `0440 root:root`, refusing world-writable helpers) on `decky_plugin/main.py` root startup plus a 1-click **Fix CRIU Helper Authorization** banner and accurate **LAUNCH FALLBACK** vs **NOT ENABLED** UI in `decky_plugin/src/index.tsx`.
+2. **Intermittent Silent Game Launch Failures (`scripts/sleepymachine_wrap.py`, `daemon/src/quick_resume_daemon/criu_session.py`, `daemon/src/quick_resume_daemon/steam_library.py`, `decky_plugin/src/GameManagerView.tsx`):**
+   - **Proton First-Run / Prefix Upgrade / Installscript Pass-Through:** `_needs_direct_proton_setup()` now detects missing `pfx/system.reg`, `compatdata/version` mismatches vs Proton's `CURRENT_PREFIX_VERSION`, `runinprefix`, and `iscriptevaluator.exe`/redistributable helpers, passing them cleanly through Steam's runtime on that setup launch so the next launch automatically uses full CRIU Quick Resume.
+   - **Atomic `ready_file` Handoff & `wineserver` Lock Race Fix:** Switched `ready_file` writes to atomic `os.replace`, moved `session.terminate()` (killing the full process tree via `_kill_process_tree`) *before* signaling `ready_file` failure so fallback `_exec_untouched(cmd)` never collides with a dying `wineserver`.
+   - **Eliminated Silent `return 0` Timeouts & Dead-Process Spins:** `CriuGameSession.launch()` now detects early process exit instead of spinning for the full timeout, `wait_ipc_timeout` raised to `60s` (`80s` wrapper wait, `8s` sentinel wait only when `SteamIpcProxy` is running), dead running sessions are not attached, and timeout falls back cleanly with persistent `wrap-<appid>.log` diagnostics.
+   - **Outdated Wrapper Path Detection & 1-Click Repair:** Added `extract_wrapper_path()` / `is_wrapper_path_stale()` in `steam_library.py` and a 1-click **Repair Outdated Wrapper Path(s)** action in `GameManagerView.tsx`.
+
+### Build & Verification:
+- Added 6 new tests in `tests/test_criu_auth_and_launch_safety.py` — **63/63 Python unit tests pass** (62 passed, 1 sandbox-skipped `unshare`).
+- Verified `npm --prefix decky_plugin run typecheck` & Rollup `build` (**0 errors**) and repackaged `dist/SleepyMachine-decky.zip`.
+- **Next Live Test Step:** Reinstall `dist/SleepyMachine-decky.zip` via Decky Developer ZIP installer (auto-updates `/etc/sudoers.d/z-sqr-test` with zero `sudo` needed), then verify `DS:A` / `TurretGirls` / `Torchlight III` launch cleanly under SleepyMachine and test Phase 1 & Phase 2 features.
+
+---
+
+## Earlier Update (2026-12-17 09:35 CST) — Completed Phase 1 Stability & Graphics Fixes + All 6 Phase 2 Console-Feel UX Features
 
 ### Phase 1 — Stability & Graphics Fixes Shipped:
 1. **Eliminated `vkWaitForPresentKHR` / `vkWaitForPresent2KHR -> VK_ERROR_DEVICE_LOST (-4)` Log Spam (`vk_layer/src/dispatch_hooks.cpp`, `vk_layer/include/layer_state.hpp`):**

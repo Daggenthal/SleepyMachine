@@ -88,21 +88,39 @@ class PrivilegedCriuRunner:
     def __init__(self, helper_path: Optional[Path] = None) -> None:
         self.helper_path = Path(helper_path or default_helper_path()).resolve()
 
-    def is_available(self) -> bool:
+    def check_availability(self) -> tuple[bool, str]:
         if not self.helper_path.is_file():
-            return False
+            return False, f"CRIU helper not found: {self.helper_path}"
         if os.geteuid() == 0:
-            return True
+            return True, ""
         try:
+            # Actually execute `sudo -n <helper> ping` instead of `sudo -n -l <helper>`:
+            # on SteamOS, `sudo -n -l <path>` exits 0 whenever the user has `(ALL) ALL`
+            # plus ANY unrelated NOPASSWD rule (e.g. steamos-prepare-oobe-test), producing
+            # a false positive even when running <helper> still demands a password!
             res = subprocess.run(
-                ["sudo", "-n", "-l", str(self.helper_path)],
+                ["sudo", "-n", str(self.helper_path), "ping"],
                 capture_output=True,
                 text=True,
                 timeout=3.0,
             )
-            return res.returncode == 0
-        except (OSError, subprocess.SubprocessError):
-            return False
+            if res.returncode == 0:
+                for line in reversed([ln.strip() for ln in res.stdout.splitlines() if ln.strip()]):
+                    if line.startswith("{") and line.endswith("}"):
+                        try:
+                            data = json.loads(line)
+                            if isinstance(data, dict) and data.get("ok"):
+                                return True, ""
+                        except json.JSONDecodeError:
+                            pass
+            err = res.stderr.strip() or res.stdout.strip() or f"sudo -n ping exited {res.returncode}"
+            return False, err
+        except (OSError, subprocess.SubprocessError) as exc:
+            return False, str(exc)
+
+    def is_available(self) -> bool:
+        ok, _ = self.check_availability()
+        return ok
 
     def run(self, args: Sequence[str], timeout: float = 120.0) -> Dict[str, Any]:
         cmd: List[str] = []
@@ -940,6 +958,8 @@ class CriuGameSession:
         )
 
         deadline = time.monotonic() + wait_ipc_timeout
+        launch_started = time.monotonic()
+        exited_early = False
         while time.monotonic() < deadline:
             live = self.discover_live_layer_sockets()
             if live:
@@ -950,12 +970,20 @@ class CriuGameSession:
                     f"Connected to {self.title} layer IPC (host PID {self.pid}, ns PID {st_obj.pid}, sock={primary_sock.name})"
                 )
                 return self.pid
+            # Detect early game exit/crash instead of spinning for the full timeout
+            if time.monotonic() - launch_started > 0.5 and self.pid > 0 and not is_pid_alive(self.pid):
+                exited_early = True
+                break
             time.sleep(0.1)
 
         log_tail = ""
         if self.game_log.is_file():
             log_tail = self.game_log.read_text(encoding="utf-8", errors="replace")[-1500:]
         self.terminate()
+        if exited_early:
+            raise RuntimeError(
+                f"{self.title} (PID {self.pid}) exited before initializing Vulkan layer socket {self.ipc_socket}.\n{log_tail}"
+            )
         raise RuntimeError(f"Timed out waiting for Vulkan layer socket {self.ipc_socket}.\n{log_tail}")
 
     def suspend_to_disk(
@@ -1916,15 +1944,7 @@ class CriuGameSession:
         except OSError:
             pass
         if self.pid > 0 and is_pid_alive(self.pid):
-            try:
-                os.kill(self.pid, signal.SIGTERM)
-                deadline = time.monotonic() + 2.0
-                while is_pid_alive(self.pid) and time.monotonic() < deadline:
-                    time.sleep(0.05)
-                if is_pid_alive(self.pid):
-                    os.kill(self.pid, signal.SIGKILL)
-            except OSError:
-                pass
+            self._kill_process_tree(self.pid)
         self.steam_proxy.stop()
         self.bundle.stop_all()
         if self.session_dir.exists():

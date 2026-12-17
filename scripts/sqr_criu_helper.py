@@ -815,9 +815,17 @@ def _cmd_diag(args: argparse.Namespace) -> int:
     return _emit(out, 0)
 
 
+def _cmd_ping(_args: argparse.Namespace) -> int:
+    if os.geteuid() != 0:
+        return _emit({"ok": False, "euid": os.geteuid(), "error": "helper requires root"}, 1)
+    return _emit({"ok": True, "euid": 0}, 0)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="SteamOS Quick Resume privileged CRIU helper")
     sub = parser.add_subparsers(dest="action", required=True)
+
+    sub.add_parser("ping", help="Verify passwordless root authorization for the CRIU helper")
 
     p_launch = sub.add_parser("launch", help="Launch a game inside isolated PID + mount ns")
     p_launch.add_argument("--uid", type=int, required=True)
@@ -856,6 +864,8 @@ def main() -> int:
     p_diag.add_argument("--bt", action="store_true")
 
     args = parser.parse_args()
+    if args.action == "ping":
+        return _cmd_ping(args)
     if args.action == "launch":
         return _cmd_launch(args)
     if args.action == "dump":

@@ -359,8 +359,12 @@ export interface RunningHookedGame {
 export interface ManagedGamesSummary {
   enabled_count: number;
   tracked_count: number;
+  enabled_app_ids?: string[];
   wrapper_path: string;
   wrapper_exists: boolean;
+  criu_helper_path?: string;
+  criu_helper_authorized?: boolean;
+  criu_helper_error?: string;
 }
 
 export interface ManagedLaunchRecord {
@@ -392,6 +396,7 @@ export interface InstalledSteamGame {
   game_media_type: string;
   enabled: boolean;
   has_wrapper_in_steam: boolean;
+  stale_wrapper_path?: boolean;
   current_launch_options: string;
   saved_before_launch_options: string | null;
   saved_after_launch_options: string | null;

@@ -159,3 +159,16 @@ export const rollbackLaunchRecord = callable<
 export const getLaunchOptionsLedger = callable<[], LaunchOptionsLedgerResponse>(
   "get_launch_options_ledger"
 );
+
+export const repairCriuHelperAuth = callable<
+  [],
+  {
+    ok: boolean;
+    updated?: boolean;
+    path?: string;
+    helper_path?: string;
+    criu_helper_authorized?: boolean;
+    criu_helper_error?: string;
+    error?: string;
+  }
+>("repair_criu_helper_auth");

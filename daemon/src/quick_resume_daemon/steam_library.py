@@ -363,6 +363,7 @@ def resolve_wrapper_path(
         [
             home / ".local" / "bin" / "sleepymachine-wrap",
             Path("/usr/local/bin/sleepymachine-wrap"),
+            home / "Documents" / "SleepyMachine" / "scripts" / "sleepymachine-wrap",
             home / "Documents" / "VMTest" / "scripts" / "sleepymachine-wrap",
         ]
     )
@@ -401,6 +402,41 @@ def _format_wrapper_token(wrapper_path: str) -> str:
 def has_sleepymachine_wrapper(launch_options: str) -> bool:
     """Return True if the Steam Launch Options string already invokes sleepymachine-wrap."""
     return bool(_WRAPPER_INVOCATION_RE.search(launch_options or ""))
+
+
+def extract_wrapper_path(launch_options: str) -> Optional[str]:
+    """Extract the `sleepymachine-wrap` path from a Steam Launch Options string, if present."""
+    m = _WRAPPER_INVOCATION_RE.search(launch_options or "")
+    if not m:
+        return None
+    token = m.group(0).strip()
+    # Strip optional leading `python3 ` prefix
+    token = re.sub(r"^python3?(?:\.\d+)?\s+", "", token).strip()
+    if len(token) >= 2 and token[0] == token[-1] and token[0] in ("'", '"'):
+        token = token[1:-1]
+    return token or None
+
+
+def is_wrapper_path_stale(launch_options: str, active_wrapper_path: Optional[str] = None) -> bool:
+    """Return True if `launch_options` invokes a missing or moved `sleepymachine-wrap` path."""
+    embedded = extract_wrapper_path(launch_options)
+    if not embedded:
+        return False
+    # Bare binary name resolved via PATH
+    if "/" not in embedded:
+        return shutil.which(embedded) is None
+    embedded_path = Path(embedded)
+    if not embedded_path.is_file():
+        return True
+    if active_wrapper_path and "/" in active_wrapper_path:
+        active_path = Path(active_wrapper_path)
+        if active_path.is_file():
+            try:
+                if embedded_path.resolve() != active_path.resolve():
+                    return True
+            except OSError:
+                return embedded != active_wrapper_path
+    return False
 
 
 def _collapse_spaces(text: str) -> str:
@@ -672,6 +708,7 @@ class InstalledSteamGame:
     game_media_type: str = "unknown"
     enabled: bool = False
     has_wrapper_in_steam: bool = False
+    stale_wrapper_path: bool = False
     current_launch_options: str = ""
     saved_before_launch_options: Optional[str] = None
     saved_after_launch_options: Optional[str] = None
@@ -699,10 +736,12 @@ class SteamLibraryScanner:
         guard: AntiCheatGuard,
         launch_manager: LaunchOptionsManager,
         user_home: Optional[Path] = None,
+        wrapper_path: Optional[str] = None,
     ) -> None:
         self._guard = guard
         self._launch_manager = launch_manager
         self._user_home = resolve_user_home(user_home)
+        self._wrapper_path = wrapper_path
         # Cache anti-cheat verdicts keyed by (app_id, install_dir, mtime)
         self._verdict_cache: Dict[Tuple[str, str, float], GuardrailVerdict] = {}
         # Cache storage media info keyed by library_path
@@ -836,6 +875,11 @@ class SteamLibraryScanner:
                     cur_opts = ""
 
                 wrapped_in_steam = has_sleepymachine_wrapper(cur_opts)
+                stale_wrapper = (
+                    is_wrapper_path_stale(cur_opts, self._wrapper_path)
+                    if wrapped_in_steam
+                    else False
+                )
                 # Consider enabled if Steam actively has our wrapper OR ledger says enabled
                 # (when localconfig hasn't been flushed by Steam yet).
                 if live_launch_options is not None and app_id in live_launch_options:
@@ -871,6 +915,7 @@ class SteamLibraryScanner:
                         game_media_type=lib_media_type,
                         enabled=enabled,
                         has_wrapper_in_steam=wrapped_in_steam,
+                        stale_wrapper_path=stale_wrapper,
                         current_launch_options=cur_opts,
                         saved_before_launch_options=saved_before,
                         saved_after_launch_options=saved_after,

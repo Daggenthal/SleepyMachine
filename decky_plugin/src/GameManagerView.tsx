@@ -272,6 +272,46 @@ export const GameManagerView: FC<GameManagerViewProps> = ({ onBack }) => {
     }
   };
 
+  const staleGames = useMemo(
+    () => (data?.games ?? []).filter((g) => g.stale_wrapper_path && g.supported),
+    [data?.games]
+  );
+
+  const handleRepairStalePaths = async () => {
+    if (!data || busyAppId !== null || staleGames.length === 0) return;
+    setBusyAppId("__repair__");
+    let repairedCount = 0;
+    let failedCount = 0;
+    try {
+      for (const game of staleGames) {
+        const liveOpts = await getSteamAppLaunchOptions(game.app_id);
+        const currentOpts = liveOpts !== null ? liveOpts : game.current_launch_options;
+        const res = await prepareEnableGame(game.app_id, currentOpts, game.title);
+        if (!res.ok || res.after_launch_options === undefined) {
+          failedCount += 1;
+          continue;
+        }
+        const apply = setSteamAppLaunchOptions(game.app_id, res.after_launch_options);
+        if (!apply.ok) {
+          await rollbackLaunchRecord(game.app_id, res.previous_record ?? null);
+          failedCount += 1;
+        } else {
+          repairedCount += 1;
+        }
+      }
+      toaster.toast({
+        title: "Wrapper Paths Updated",
+        body:
+          failedCount === 0
+            ? `Updated SleepyMachine launch path on ${repairedCount} game(s).`
+            : `Updated ${repairedCount} game(s); ${failedCount} failed.`,
+      });
+      await loadGames(false, true);
+    } finally {
+      setBusyAppId(null);
+    }
+  };
+
   const counts = data?.counts ?? { total: 0, supported: 0, enabled: 0, unsupported: 0 };
 
   const filterOptions = useMemo(
@@ -377,6 +417,46 @@ export const GameManagerView: FC<GameManagerViewProps> = ({ onBack }) => {
               </div>
             </div>
           </PanelSectionRow>
+        )}
+
+        {staleGames.length > 0 && (
+          <>
+            <PanelSectionRow>
+              <div
+                style={{
+                  width: "100%",
+                  padding: "7px 9px",
+                  borderRadius: "6px",
+                  background: "rgba(245, 158, 11, 0.16)",
+                  border: "1px solid rgba(251, 191, 36, 0.55)",
+                  fontSize: "11px",
+                  color: "#fde68a",
+                }}
+              >
+                <div style={{ fontWeight: 700, display: "flex", alignItems: "center", gap: "5px" }}>
+                  <FaExclamationTriangle /> {staleGames.length} Game(s) Have Outdated Wrapper Paths
+                </div>
+                <div style={{ marginTop: "2px", color: "#e5e7eb" }}>
+                  Steam Launch Options point to a moved/missing wrapper script (which causes silent
+                  launch failures). Tap below to update them automatically.
+                </div>
+              </div>
+            </PanelSectionRow>
+            <PanelSectionRow>
+              <ButtonItem
+                layout="below"
+                disabled={busyAppId !== null}
+                onClick={() => void handleRepairStalePaths()}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                  <FaSync />{" "}
+                  {busyAppId === "__repair__"
+                    ? "Updating Paths…"
+                    : `Repair ${staleGames.length} Outdated Wrapper Path(s)`}
+                </div>
+              </ButtonItem>
+            </PanelSectionRow>
+          </>
         )}
 
         {!steamApiReady && (
@@ -532,6 +612,15 @@ export const GameManagerView: FC<GameManagerViewProps> = ({ onBack }) => {
                         }
                         color={game.game_on_microsd ? "#fde68a" : "#cbd5e1"}
                       />
+
+                      {game.stale_wrapper_path && (
+                        <Pill
+                          text="Outdated Path"
+                          bg="rgba(245, 158, 11, 0.22)"
+                          border="rgba(251, 191, 36, 0.65)"
+                          color="#fde68a"
+                        />
+                      )}
 
                       {game.has_custom_options && (
                         <Pill

@@ -2,7 +2,7 @@
 """SleepyMachine Steam Launch Wrapper (`sleepymachine-wrap %command%`).
 
 Put this in ANY Steam game's Launch Options (Native Linux OR Proton!):
-    /home/deck/Documents/VMTest/scripts/sleepymachine-wrap %command%
+    /home/deck/Documents/SleepyMachine/scripts/sleepymachine-wrap %command%
 
 What it does:
   1. Preserves Steam's full launch environment: Steam Overlay (`gameoverlayrenderer.so`),
@@ -23,12 +23,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Mapping, Optional
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DAEMON_SRC = REPO_ROOT / "daemon" / "src"
@@ -36,7 +37,7 @@ LAYER_BUILD = REPO_ROOT / "vk_layer" / "build"
 sys.path.insert(0, str(DAEMON_SRC))
 
 from quick_resume_daemon.anticheat_guard import AntiCheatGuard  # noqa: E402
-from quick_resume_daemon.criu_session import CriuGameSession, PrivilegedCriuRunner  # noqa: E402
+from quick_resume_daemon.criu_session import CriuGameSession, PrivilegedCriuRunner, is_pid_alive  # noqa: E402
 from quick_resume_daemon.health_guard import (  # noqa: E402
     check_same_app_conflict,
     check_thermal_and_fan_health,
@@ -54,6 +55,103 @@ from quick_resume_daemon.snapshot_store import SnapshotStore  # noqa: E402
 
 # Native OpenGL games that benefit from automatic Mesa Zink routing when launched via Steam
 _AUTO_ZINK_APPIDS = {"413150"}  # Stardew Valley
+
+_PROTON_PREFIX_VER_RE = re.compile(r'CURRENT_PREFIX_VERSION\s*=\s*["\']([^"\']+)["\']')
+_NON_GAME_PROTON_VERBS = {"runinprefix", "getcompatpath", "getnativepath"}
+_INSTALLER_EXE_RE = re.compile(
+    r"(?:^|[\\/])(?:iscriptevaluator|vc_?redist[^\\/]*|dxsetup|ue\d*prereqsetup[^\\/]*|dotnetfx[^\\/]*)\.exe$",
+    re.IGNORECASE,
+)
+
+
+def _write_json_atomic(path: Path, payload: Dict[str, object]) -> None:
+    """Atomically write JSON via temp sibling + os.replace so pollers never read a partial file."""
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(payload), encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+
+
+def _append_wrap_log(app_id: str, msg: str) -> None:
+    try:
+        plog = get_persistent_log_dir() / f"wrap-{app_id}.log"
+        with plog.open("a", encoding="utf-8") as lf:
+            lf.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}\n")
+    except OSError:
+        pass
+
+
+def _read_proton_expected_prefix_version(proton_script: Path) -> Optional[str]:
+    try:
+        with proton_script.open("r", encoding="utf-8", errors="ignore") as f:
+            head = f.read(8192)
+    except OSError:
+        return None
+    m = _PROTON_PREFIX_VER_RE.search(head)
+    return m.group(1).strip() if m else None
+
+
+def _needs_direct_proton_setup(cmd: List[str], env: Mapping[str, str]) -> Optional[str]:
+    """Return a reason string if this Proton invocation should run directly via Steam's runtime.
+
+    Unwrapping `pressure-vessel`/`SteamLinuxRuntime_sniper` works cleanly once a game's
+    Proton prefix is initialized, but first-time prefix creation, Proton version upgrades,
+    and Steam installscript/redistributable helpers (`iscriptevaluator.exe`, `runinprefix`)
+    can fail or time out without the Steam Linux Runtime container. Passing those setup runs
+    through untouched lets Steam initialize the prefix cleanly so the next launch (and every
+    subsequent launch) works with full CRIU Quick Resume automatically!
+    """
+    if env.get("SQR_FORCE_UNWRAP") == "1":
+        return None
+
+    proton_idx = -1
+    proton_path: Optional[Path] = None
+    for idx, arg in enumerate(cmd):
+        p = Path(arg)
+        if p.name == "proton" and p.is_file():
+            proton_idx = idx
+            proton_path = p
+            break
+
+    if proton_path is None:
+        return None
+
+    verb = cmd[proton_idx + 1] if proton_idx + 1 < len(cmd) else ""
+    if verb in _NON_GAME_PROTON_VERBS:
+        return f"Proton helper verb '{verb}' (passing through to Steam runtime)"
+
+    for arg in cmd[proton_idx + 2 :]:
+        if _INSTALLER_EXE_RE.search(arg):
+            return f"Steam first-time setup/redist helper '{Path(arg).name}' (passing through to Steam runtime)"
+
+    compat_data = (env.get("STEAM_COMPAT_DATA_PATH") or "").strip()
+    if compat_data:
+        compat_dir = Path(compat_data)
+        pfx_reg = compat_dir / "pfx" / "system.reg"
+        if not pfx_reg.is_file():
+            return (
+                f"Proton prefix not initialized yet ({pfx_reg} missing) — letting Steam create "
+                "the prefix cleanly on this first launch"
+            )
+        expected_ver = _read_proton_expected_prefix_version(proton_path)
+        ver_file = compat_dir / "version"
+        if expected_ver:
+            current_ver = ""
+            if ver_file.is_file():
+                try:
+                    current_ver = ver_file.read_text(encoding="utf-8", errors="ignore").strip()
+                except OSError:
+                    current_ver = ""
+            if current_ver != expected_ver:
+                return (
+                    f"Proton prefix version upgrade needed ({current_ver or 'none'} -> {expected_ver}) — "
+                    "letting Steam upgrade the prefix cleanly on this launch"
+                )
+
+    return None
 
 
 def _unwrap_for_criu(cmd: List[str]) -> tuple[List[str], bool]:
@@ -202,27 +300,30 @@ def _serve_session(spec_path: Path) -> int:
         elif launch_cmd != cmd:
             _log(f"Stripped Steam launcher wrapper(s) for CRIU: {launch_cmd[0]}")
 
-        session.launch(cmd=launch_cmd, use_zink=use_zink, wait_ipc_timeout=35.0)
+        session.launch(cmd=launch_cmd, use_zink=use_zink, wait_ipc_timeout=60.0)
         if store.config.live_logging:
             session.set_live_logging(True)
 
-        # Wait up to 15s for SteamIpcProxy to register the sentinel PID with Steam
-        # (Proton games take several seconds to boot wineserver + steam.exe + Game.exe)
-        deadline = time.monotonic() + 15.0
-        while session.steam_proxy.sentinel_pid == 0 and time.monotonic() < deadline:
-            time.sleep(0.1)
+        # Wait briefly for SteamIpcProxy to register the sentinel PID with Steam
+        # (skip if SteamIpcProxy isn't running or the game exited early).
+        if session.steam_proxy._running:
+            deadline = time.monotonic() + 8.0
+            while (
+                session.steam_proxy.sentinel_pid == 0
+                and time.monotonic() < deadline
+                and is_pid_alive(session.pid)
+            ):
+                time.sleep(0.1)
 
         server = CriuSessionServer(session=session, store=store, sock_dir=SESSION_SOCK_DIR)
-        ready_file.write_text(
-            json.dumps(
-                {
-                    "ok": True,
-                    "pid": session.pid,
-                    "sentinel_pid": session.steam_proxy.sentinel_pid,
-                    "sock_path": str(server.sock_path),
-                }
-            ),
-            encoding="utf-8",
+        _write_json_atomic(
+            ready_file,
+            {
+                "ok": True,
+                "pid": session.pid,
+                "sentinel_pid": session.steam_proxy.sentinel_pid,
+                "sock_path": str(server.sock_path),
+            },
         )
         server.serve_forever()
         return 0
@@ -234,11 +335,13 @@ def _serve_session(spec_path: Path) -> int:
             _log(f"ERROR: {exc}\n{tb}")
         except OSError:
             pass
+        # Terminate the failed CRIU session tree BEFORE signaling ready_file=False so
+        # `main()`'s fallback `_exec_untouched(cmd)` never races with a dying wineserver lock!
+        session.terminate()
         try:
-            ready_file.write_text(json.dumps({"ok": False, "error": str(exc)}), encoding="utf-8")
+            _write_json_atomic(ready_file, {"ok": False, "error": str(exc)})
         except OSError:
             pass
-        session.terminate()
         return 1
 
 
@@ -266,9 +369,22 @@ def main() -> int:
     if not verdict.allowed:
         return _exec_untouched(cmd)
 
-    # 2. If Full CRIU helper isn't authorized yet, fall back to GPU-only layer injection
+    # 1b. Pass through Proton first-run prefix creation, Proton version upgrades, and
+    #     Steam installscript/redistributable helpers cleanly via Steam Linux Runtime.
+    direct_setup_reason = _needs_direct_proton_setup(cmd, os.environ)
+    if direct_setup_reason:
+        _append_wrap_log(app_id, f"Direct launch pass-through for {title}: {direct_setup_reason}")
+        return _exec_untouched(cmd)
+
+    # 2. If Full CRIU helper isn't authorized yet, log clearly and fall back to GPU-only layer injection
     runner = PrivilegedCriuRunner()
-    if not runner.is_available():
+    criu_ok, criu_err = runner.check_availability()
+    if not criu_ok:
+        _append_wrap_log(
+            app_id,
+            f"CRIU helper unavailable ({criu_err}); falling back to direct launch without Full CRIU. "
+            "Reinstall SleepyMachine in Decky or run `sudo ./scripts/enable_dev_sudoers.sh`.",
+        )
         os.environ["VK_ADD_IMPLICIT_LAYER_PATH"] = str(LAYER_BUILD)
         os.environ["STEAM_QUICK_RESUME"] = "1"
         if os.environ.get("SQR_USE_ZINK") == "1" or app_id in _AUTO_ZINK_APPIDS:
@@ -284,9 +400,14 @@ def main() -> int:
     if app_id != "0":
         existing_sessions = discover_remote_sessions(SESSION_SOCK_DIR)
         conflict = check_same_app_conflict(app_id=app_id, remote_sessions=existing_sessions)
-        if conflict.running_sessions:
+        live_running = [
+            s
+            for s in conflict.running_sessions
+            if s.get("state") == "RUNNING" and is_pid_alive(int(s.get("pid") or 0))
+        ]
+        if live_running:
             # Already running under SleepyMachine — attach supervisor to the existing session
-            sess_sock_path = Path(str(conflict.running_sessions[0]["sock_path"]))
+            sess_sock_path = Path(str(live_running[0]["sock_path"]))
         elif conflict.suspended_sessions and not conflict.has_running_conflict:
             susp_sock = Path(str(conflict.suspended_sessions[0]["sock_path"]))
             plog = get_persistent_log_dir() / f"wrap-{app_id}.log"
@@ -413,13 +534,16 @@ def main() -> int:
             )
 
         # Wait until the session host has launched the game & opened its session control socket
-        deadline = time.monotonic() + 55.0
+        # (must comfortably exceed wait_ipc_timeout + sentinel wait + terminate cleanup)
+        deadline = time.monotonic() + 80.0
         while time.monotonic() < deadline:
             if ready_file.is_file():
                 try:
                     info = json.loads(ready_file.read_text(encoding="utf-8"))
                 except (OSError, json.JSONDecodeError):
-                    info = {}
+                    # Atomic os.replace makes partial reads impossible, but retry briefly just in case
+                    time.sleep(0.05)
+                    continue
                 try:
                     ready_file.unlink(missing_ok=True)
                 except OSError:
@@ -427,7 +551,12 @@ def main() -> int:
                 if info.get("ok") and info.get("sock_path"):
                     sess_sock_path = Path(info["sock_path"])
                     break
-                # If CRIU session failed for any reason, transparently fall back to running directly!
+                # If CRIU session failed for any reason, log it and transparently fall back to running directly!
+                _append_wrap_log(
+                    app_id,
+                    f"CRIU session launch failed for {title} ({info.get('error', 'unknown error')}); "
+                    "falling back to direct Steam launch.",
+                )
                 return _exec_untouched(cmd)
             time.sleep(0.1)
 
@@ -437,7 +566,18 @@ def main() -> int:
             pass
 
     if sess_sock_path is None:
-        return 0
+        # Check if a live session appeared right at the deadline before falling back
+        if app_id != "0":
+            for s in discover_remote_sessions(SESSION_SOCK_DIR):
+                if str(s.get("app_id", "")) == str(app_id) and s.get("state") == "RUNNING":
+                    sess_sock_path = Path(str(s["sock_path"]))
+                    break
+        if sess_sock_path is None:
+            _append_wrap_log(
+                app_id,
+                f"Timed out waiting for SleepyMachine session host for {title}; falling back to direct Steam launch.",
+            )
+            return _exec_untouched(cmd)
 
     # Stay alive while the game is RUNNING so `steam-runtime-supervisor` does NOT kill our
     # sentinel or game! Exit 0 cleanly the instant the game transitions to SUSPENDED (so Steam

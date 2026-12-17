@@ -48,7 +48,7 @@ Compiles inside a reproducible Podman container (`Ubuntu 24.04` + GCC 13 + Vulka
 ### 2. Launch Directly From Steam (Preserves Steam Overlay, Steam Recording & Proton!)
 Paste this into **any** Native Linux or Proton game's Steam Properties → **Launch Options** (add `SQR_USE_ZINK=1 ` in front for native OpenGL titles like Stardew Valley):
 ```bash
-/home/deck/Documents/VMTest/scripts/sleepymachine-wrap %command%
+/home/deck/Documents/SleepyMachine/scripts/sleepymachine-wrap %command%
 ```
 Then launch the game from Steam normally — SleepyMachine's Desktop Tester & Decky QAM auto-detect it as **`[STEAM CRIU ★]`**!
 
