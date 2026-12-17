@@ -449,7 +449,11 @@ class WaylandSocketProxy:
     def _loop(self) -> None:
         while self._running:
             sel = selectors.DefaultSelector()
-            sel.register(self._wakeup_r, selectors.EVENT_READ, ("wake", 0))
+            try:
+                sel.register(self._wakeup_r, selectors.EVENT_READ, ("wake", 0))
+            except (OSError, ValueError):
+                sel.close()
+                break
 
             with self._lock:
                 listen_sock = self._listen_sock

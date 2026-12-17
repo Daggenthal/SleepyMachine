@@ -51,6 +51,7 @@ from quick_resume_daemon.power_guard import (
     get_power_hook_status,
     install_power_hooks,
     read_battery_status,
+    resolve_python3_executable,
     suspend_all_running_sessions,
 )
 from quick_resume_daemon.session_server import RemoteCriuSessionClient, discover_remote_sessions
@@ -340,23 +341,34 @@ class Plugin:
                 )
             elif not sync_res.get("ok"):
                 self._dlog(f"CRIU helper sudoers sync warning: {sync_res.get('error')}")
-        if self._store.config.auto_suspend_on_power_event:
-            try:
-                cur_hooks = get_power_hook_status(user_home=self._user_home)
-                if not cur_hooks.get("installed") or not cur_hooks.get("shutdown_hook_enabled"):
-                    hook_candidates = [
-                        _PLUGIN_DIR.parent / "scripts" / "sleepymachine-power-hook.py",
-                        Path(self._wrapper_path).resolve().parent / "sleepymachine-power-hook.py",
-                    ]
-                    hook_script = next((p for p in hook_candidates if p.is_file()), None)
-                    if hook_script is not None:
-                        hres = install_power_hooks(hook_script, enable=True, user_home=self._user_home)
-                        self._dlog(
-                            f"Auto-synced power auto-suspend hooks: installed={hres.get('installed')} "
-                            f"shutdown_enabled={hres.get('shutdown_hook_enabled')}"
-                        )
-            except Exception as exc:
-                self._dlog(f"Power hook auto-sync warning: {exc}")
+        try:
+            cur_hooks = get_power_hook_status(user_home=self._user_home)
+            want_power_hooks = bool(self._store.config.auto_suspend_on_power_event)
+            needs_repair = cur_hooks.get("installed") and not cur_hooks.get("units_valid")
+            needs_enable = want_power_hooks and (
+                not cur_hooks.get("installed")
+                or not cur_hooks.get("shutdown_hook_enabled")
+                or not cur_hooks.get("units_valid")
+            )
+            if needs_repair or needs_enable:
+                hook_candidates = [
+                    _PLUGIN_DIR.parent / "scripts" / "sleepymachine-power-hook.py",
+                    Path(self._wrapper_path).resolve().parent / "sleepymachine-power-hook.py",
+                ]
+                hook_script = next((p for p in hook_candidates if p.is_file()), None)
+                if hook_script is not None:
+                    hres = install_power_hooks(
+                        hook_script,
+                        enable=want_power_hooks,
+                        user_home=self._user_home,
+                    )
+                    self._dlog(
+                        f"Auto-synced power auto-suspend hooks (repair={needs_repair}): "
+                        f"installed={hres.get('installed')} units_valid={hres.get('units_valid')} "
+                        f"shutdown_enabled={hres.get('shutdown_hook_enabled')}"
+                    )
+        except Exception as exc:
+            self._dlog(f"Power hook auto-sync warning: {exc}")
         self._dlog("SleepyMachine Decky backend initialized")
 
     def _dlog(self, msg: str) -> None:
@@ -909,27 +921,71 @@ class Plugin:
                 env[k] = v
 
             ready_file = Path(tempfile.mktemp(prefix="sleepymachine-cold-ready-", dir="/tmp"))
+            py_exe = resolve_python3_executable()
             cold_cmd = [
-                sys.executable,
+                py_exe,
                 str(wrap_py),
                 "--cold-resume-slot",
                 slot_id,
                 "--ready-file",
                 str(ready_file),
             ]
-            popen_kwargs: Dict[str, Any] = {
+            unit_name = f"sleepymachine-cold-{slot.app_id}-{int(time.time())}"
+            sd_cmd: List[str] = [
+                "systemd-run",
+                "--user",
+                "--quiet",
+                "--collect",
+                f"--unit={unit_name}",
+                "--description=SleepyMachine Cold-Boot Resume Session",
+            ]
+            for ek in (
+                "HOME",
+                "XDG_RUNTIME_DIR",
+                "DBUS_SESSION_BUS_ADDRESS",
+                "STEAM_QUICK_RESUME_STORE",
+                "DISPLAY",
+                "WAYLAND_DISPLAY",
+                "GAMESCOPE_WAYLAND_DISPLAY",
+                "XAUTHORITY",
+            ):
+                ev = env.get(ek)
+                if ev:
+                    sd_cmd.append(f"--setenv={ek}={ev}")
+            sd_cmd.append("--")
+            sd_cmd.extend(cold_cmd)
+
+            run_kwargs: Dict[str, Any] = {
                 "stdin": subprocess.DEVNULL,
                 "stdout": subprocess.DEVNULL,
                 "stderr": subprocess.DEVNULL,
-                "start_new_session": True,
-                "close_fds": True,
+                "timeout": 5.0,
                 "env": env,
             }
             if uid is not None and gid is not None:
-                popen_kwargs["user"] = uid
-                popen_kwargs["group"] = gid
+                run_kwargs["user"] = uid
+                run_kwargs["group"] = gid
 
-            subprocess.Popen(cold_cmd, **popen_kwargs)
+            launched_sd = False
+            try:
+                res_sd = subprocess.run(sd_cmd, **run_kwargs)
+                launched_sd = res_sd.returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                launched_sd = False
+
+            if not launched_sd:
+                popen_kwargs: Dict[str, Any] = {
+                    "stdin": subprocess.DEVNULL,
+                    "stdout": subprocess.DEVNULL,
+                    "stderr": subprocess.DEVNULL,
+                    "start_new_session": True,
+                    "close_fds": True,
+                    "env": env,
+                }
+                if uid is not None and gid is not None:
+                    popen_kwargs["user"] = uid
+                    popen_kwargs["group"] = gid
+                subprocess.Popen(cold_cmd, **popen_kwargs)
 
             deadline = time.monotonic() + 110.0
             while time.monotonic() < deadline:

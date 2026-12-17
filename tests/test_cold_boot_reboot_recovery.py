@@ -19,11 +19,21 @@ sys.path.insert(0, str(REPO_ROOT / "daemon" / "src"))
 from quick_resume_daemon.criu_controller import compute_restore_clock_offset  # noqa: E402
 from quick_resume_daemon.criu_session import (  # noqa: E402
     capture_ephemeral_tree_state,
+    discover_live_display_env,
+    refresh_ephemeral_tree_files,
     restore_ephemeral_tree_state,
 )
 from quick_resume_daemon.health_guard import (  # noqa: E402
     cleanup_orphaned_snapshots,
     find_orphaned_snapshots,
+)
+from quick_resume_daemon.power_guard import (  # noqa: E402
+    BATTERY_WATCH_SERVICE,
+    BATTERY_WATCH_TIMER,
+    PRE_SHUTDOWN_UNIT,
+    get_power_hook_status,
+    install_power_hooks,
+    resolve_python3_executable,
 )
 from quick_resume_daemon.snapshot_store import SnapshotStore  # noqa: E402
 from quick_resume_daemon.steam_ipc_proxy import SteamIpcProxy  # noqa: E402
@@ -411,6 +421,128 @@ class TestColdBootRebootRecovery(unittest.TestCase):
     def test_criu_session_no_work_dir_typo(self) -> None:
         src = (REPO_ROOT / "daemon" / "src" / "quick_resume_daemon" / "criu_session.py").read_text(encoding="utf-8")
         self.assertNotIn("self.work_dir", src)
+
+    def test_power_hook_never_uses_frozen_plugin_loader_and_repairs_broken_units(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            unit_dir = fake_home / ".config" / "systemd" / "user"
+            unit_dir.mkdir(parents=True, exist_ok=True)
+            hook_script = REPO_ROOT / "scripts" / "sleepymachine-power-hook.py"
+
+            # Simulate broken v1 units written by Decky's PyInstaller PluginLoader
+            (unit_dir / PRE_SHUTDOWN_UNIT).write_text(
+                "[Service]\nExecStop=/home/deck/homebrew/services/PluginLoader /tmp/hook.py --action suspend-all\n",
+                encoding="utf-8",
+            )
+            (unit_dir / BATTERY_WATCH_SERVICE).write_text(
+                "[Service]\nExecStart=/home/deck/homebrew/services/PluginLoader /tmp/hook.py --action check-battery\n",
+                encoding="utf-8",
+            )
+            (unit_dir / BATTERY_WATCH_TIMER).write_text("[Timer]\nOnUnitActiveSec=30s\n", encoding="utf-8")
+
+            st_bad = get_power_hook_status(user_home=fake_home)
+            self.assertTrue(st_bad["installed"])
+            self.assertFalse(st_bad["units_valid"])
+
+            # Even when sys.frozen=True and sys.executable=PluginLoader, resolve_python3_executable MUST return python3!
+            with mock.patch.object(sys, "executable", "/home/deck/homebrew/services/PluginLoader"), \
+                 mock.patch.object(sys, "frozen", True, create=True), \
+                 mock.patch("quick_resume_daemon.power_guard._run_systemctl_user") as m_sc:
+                m_sc.return_value = mock.Mock(returncode=0, stdout="enabled\n", stderr="")
+                py_exe = resolve_python3_executable()
+                self.assertNotIn("PluginLoader", py_exe)
+                self.assertIn("python", Path(py_exe).name.lower())
+
+                res = install_power_hooks(hook_script, enable=True, user_home=fake_home)
+                self.assertTrue(res["units_valid"])
+
+            pre_txt = (unit_dir / PRE_SHUTDOWN_UNIT).read_text(encoding="utf-8")
+            bat_txt = (unit_dir / BATTERY_WATCH_SERVICE).read_text(encoding="utf-8")
+            self.assertNotIn("PluginLoader", pre_txt)
+            self.assertNotIn("PluginLoader", bat_txt)
+            self.assertIn("Conflicts=shutdown.target exit.target", pre_txt)
+            self.assertIn("TimeoutStopSec=45", pre_txt)
+            self.assertIn("TimeoutStartSec=20", bat_txt)
+
+    def test_post_dump_ephemeral_refresh_updates_modified_fsync_shm(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="sqr-ephref-", dir="/tmp") as tmp_s:
+            tmp = Path(tmp_s)
+            shm_file = tmp / "wine-fsync-sim.bin"
+            shm_file.write_bytes(b"\x00" * 16)
+            bdir = tmp / "backup"
+            with shm_file.open("r+b") as fh:
+                manifest = capture_ephemeral_tree_state(
+                    root_pid=os.getpid(),
+                    backup_dir=bdir,
+                    extra_dirs=[tmp],
+                )
+                # Mutate file between pre-dump capture and CRIU freeze (simulating wineserver fsync allocation!)
+                fh.seek(0)
+                fh.write(b"\x01\x00\x00\x00" * 8)
+                fh.flush()
+
+            ref = refresh_ephemeral_tree_files(manifest, bdir)
+            self.assertGreaterEqual(ref["refreshed"], 1)
+
+            # Simulate reboot wiping /tmp & /dev/shm
+            shm_file.unlink()
+            restore_ephemeral_tree_state(manifest, bdir)
+            self.assertEqual(shm_file.read_bytes(), b"\x01\x00\x00\x00" * 8)
+
+    def test_tcp_restore_packs_high_bit_uint32_seq_without_typeerror(self) -> None:
+        """Regression test: TCP seq >= 0x80000000 MUST be packed as 4-byte u32 bytes, never raw Python int."""
+        src = (REPO_ROOT / "scripts" / "sqr_criu_helper.py").read_text(encoding="utf-8")
+        self.assertIn('_struct.pack("=I", int(sp["send_seq"]) & 0xFFFFFFFF)', src)
+        self.assertIn('_struct.pack("=I", int(sp["recv_seq"]) & 0xFFFFFFFF)', src)
+        self.assertIn('_struct.pack("=I", ts_val & 0xFFFFFFFF)', src)
+        # Verify high-bit u32 packing directly
+        packed = struct.pack("=I", 0xDEADBEEF & 0xFFFFFFFF)
+        self.assertEqual(len(packed), 4)
+        self.assertEqual(struct.unpack("=I", packed)[0], 0xDEADBEEF)
+
+    def test_cold_boot_display_discovery_prefers_gamescope_x1_over_systemd_x0(self) -> None:
+        from unittest import mock
+
+        with mock.patch.dict(os.environ, {"DISPLAY": ":0"}, clear=False):
+            os.environ.pop("GAMESCOPE_WAYLAND_DISPLAY", None)
+            orig_exists = Path.exists
+            orig_is_dir = Path.is_dir
+            orig_iterdir = Path.iterdir
+
+            def _fake_exists(p: Path) -> bool:
+                if str(p).endswith("/gamescope-0"):
+                    return True
+                return orig_exists(p)
+
+            def _fake_is_dir(p: Path) -> bool:
+                if str(p) == "/tmp/.X11-unix":
+                    return True
+                return orig_is_dir(p)
+
+            def _fake_iterdir(p: Path):
+                if str(p) == "/tmp/.X11-unix":
+                    return iter([Path("/tmp/.X11-unix/X0"), Path("/tmp/.X11-unix/X1")])
+                if str(p) == "/proc":
+                    return iter([])
+                return orig_iterdir(p)
+
+            with mock.patch.object(Path, "exists", _fake_exists), \
+                 mock.patch.object(Path, "is_dir", _fake_is_dir), \
+                 mock.patch.object(Path, "iterdir", _fake_iterdir):
+                env = discover_live_display_env(uid=1000, prefer_gaming_mode=True)
+                self.assertEqual(env["DISPLAY"], ":1")
+                self.assertEqual(env["GAMESCOPE_WAYLAND_DISPLAY"], "gamescope-0")
+
+    def test_decky_main_and_wrap_never_spawn_frozen_executable_or_strip_display_env(self) -> None:
+        main_src = (REPO_ROOT / "decky_plugin" / "main.py").read_text(encoding="utf-8")
+        self.assertIn("resolve_python3_executable", main_src)
+        self.assertNotIn("sys.executable", main_src)
+
+        wrap_src = (REPO_ROOT / "scripts" / "sleepymachine_wrap.py").read_text(encoding="utf-8")
+        self.assertIn("--setenv={ek}={ev}", wrap_src)
+        self.assertIn("GAMESCOPE_WAYLAND_DISPLAY", wrap_src)
 
 
 if __name__ == "__main__":

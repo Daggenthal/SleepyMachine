@@ -1484,62 +1484,69 @@ class X11ProtocolProxy(UnixStreamProxy):
                     self._special_xid_c2s[old_id] = new_id
                     self._special_xid_s2c[new_id] = old_id
 
-            # Replay QueryExtension for all extensions used by this channel
-            for ext_name, (old_maj, old_ev, old_err) in proto.extensions.items():
-                nb = ext_name.encode("latin1", errors="ignore")
-                pad = b"\x00" * (_pad4(len(nb)) - len(nb))
-                req_words = (8 + len(nb) + len(pad)) // 4
-                req = struct.pack(f"{bo}BBHHH", 98, 0, req_words, len(nb), 0) + nb + pad
-                _send_all_blocking(up, req)
-                proto.server_seq += 1
-                rep = self._read_reply_for_seq(up, bo, proto.server_seq)
-                if rep and rep[0] == 1 and rep[8]:
-                    new_maj, new_ev, new_err = rep[9], rep[10], rep[11]
-                    proto.ext_major_c2s[old_maj] = new_maj
-                    proto.ext_major_s2c[new_maj] = old_maj
-                    if new_ev and old_ev and new_ev != old_ev:
-                        for off in range(16):
-                            proto.ext_event_s2c[new_ev + off] = old_ev + off
-                    if new_err and old_err and new_err != old_err:
-                        for off in range(16):
-                            proto.ext_error_s2c[new_err + off] = old_err + off
-
-            # Replay BIG-REQUESTS enable if previously enabled
-            if proto.big_requests_enabled and "BIG-REQUESTS" in proto.extensions:
-                old_maj = proto.extensions["BIG-REQUESTS"][0]
-                new_maj = proto.ext_major_c2s.get(old_maj, old_maj)
-                _send_all_blocking(up, struct.pack(f"{bo}BBH", new_maj, 0, 1))
-                proto.server_seq += 1
-                self._read_reply_for_seq(up, bo, proto.server_seq)
-
-            # Replay extension QueryVersion handshakes
-            for ext_name, raw_req in proto.ext_version_reqs:
-                if ext_name not in proto.extensions:
-                    continue
-                old_maj = proto.extensions[ext_name][0]
-                new_maj = proto.ext_major_c2s.get(old_maj, old_maj)
-                patched = bytearray(raw_req)
-                patched[0] = new_maj & 0xFF
-                _send_all_blocking(up, bytes(patched))
-                proto.server_seq += 1
-                self._read_reply_for_seq(up, bo, proto.server_seq)
-
-            # Replay all InternAtom calls ONCE on the first connected channel
-            if not atoms_replayed and self._atoms_by_id:
-                for old_atom_id, aname in sorted(self._atoms_by_id.items()):
-                    nb = aname.encode("latin1", errors="ignore")
+            # Replay QueryExtension, BIG-REQUESTS, extension QueryVersion, and InternAtom safely
+            try:
+                for ext_name, (old_maj, old_ev, old_err) in proto.extensions.items():
+                    nb = ext_name.encode("latin1", errors="ignore")
                     pad = b"\x00" * (_pad4(len(nb)) - len(nb))
                     req_words = (8 + len(nb) + len(pad)) // 4
-                    req = struct.pack(f"{bo}BBHHH", 16, 0, req_words, len(nb), 0) + nb + pad
+                    req = struct.pack(f"{bo}BBHHH", 98, 0, req_words, len(nb), 0) + nb + pad
                     _send_all_blocking(up, req)
                     proto.server_seq += 1
                     rep = self._read_reply_for_seq(up, bo, proto.server_seq)
-                    if rep and rep[0] == 1:
-                        new_atom = struct.unpack_from(f"{bo}I", rep, 8)[0]
-                        if new_atom:
-                            self._atom_c2s[old_atom_id] = new_atom
-                            self._atom_s2c[new_atom] = old_atom_id
-                atoms_replayed = True
+                    if rep and rep[0] == 1 and rep[8]:
+                        new_maj, new_ev, new_err = rep[9], rep[10], rep[11]
+                        proto.ext_major_c2s[old_maj] = new_maj
+                        proto.ext_major_s2c[new_maj] = old_maj
+                        if new_ev and old_ev and new_ev != old_ev:
+                            for off in range(16):
+                                proto.ext_event_s2c[new_ev + off] = old_ev + off
+                        if new_err and old_err and new_err != old_err:
+                            for off in range(16):
+                                proto.ext_error_s2c[new_err + off] = old_err + off
+
+                # Replay BIG-REQUESTS enable if previously enabled
+                if proto.big_requests_enabled and "BIG-REQUESTS" in proto.extensions:
+                    old_maj = proto.extensions["BIG-REQUESTS"][0]
+                    new_maj = proto.ext_major_c2s.get(old_maj, old_maj)
+                    _send_all_blocking(up, struct.pack(f"{bo}BBH", new_maj, 0, 1))
+                    proto.server_seq += 1
+                    self._read_reply_for_seq(up, bo, proto.server_seq)
+
+                # Replay extension QueryVersion handshakes
+                for ext_name, raw_req in proto.ext_version_reqs:
+                    if ext_name not in proto.extensions:
+                        continue
+                    old_maj = proto.extensions[ext_name][0]
+                    new_maj = proto.ext_major_c2s.get(old_maj, old_maj)
+                    patched = bytearray(raw_req)
+                    patched[0] = new_maj & 0xFF
+                    _send_all_blocking(up, bytes(patched))
+                    proto.server_seq += 1
+                    self._read_reply_for_seq(up, bo, proto.server_seq)
+
+                # Replay all InternAtom calls ONCE on the first connected channel
+                if not atoms_replayed and self._atoms_by_id:
+                    for old_atom_id, aname in sorted(self._atoms_by_id.items()):
+                        nb = aname.encode("latin1", errors="ignore")
+                        pad = b"\x00" * (_pad4(len(nb)) - len(nb))
+                        req_words = (8 + len(nb) + len(pad)) // 4
+                        req = struct.pack(f"{bo}BBHHH", 16, 0, req_words, len(nb), 0) + nb + pad
+                        _send_all_blocking(up, req)
+                        proto.server_seq += 1
+                        rep = self._read_reply_for_seq(up, bo, proto.server_seq)
+                        if rep and rep[0] == 1:
+                            new_atom = struct.unpack_from(f"{bo}I", rep, 8)[0]
+                            if new_atom:
+                                self._atom_c2s[old_atom_id] = new_atom
+                                self._atom_s2c[new_atom] = old_atom_id
+                    atoms_replayed = True
+            except Exception:
+                try:
+                    up.close()
+                except OSError:
+                    pass
+                continue
 
             ch = _ProxyChannel(
                 channel_id=old_cid,

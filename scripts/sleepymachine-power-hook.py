@@ -47,6 +47,7 @@ def main() -> int:
         default="suspend-all",
     )
     parser.add_argument("--force", action="store_true", help="Ignore config toggle")
+    parser.add_argument("--timeout", type=float, default=35.0, help="Per-session suspend timeout seconds")
     args = parser.parse_args()
 
     user_home = Path(os.environ.get("DECKY_USER_HOME") or str(Path.home()))
@@ -71,7 +72,10 @@ def main() -> int:
             "auto-suspending running SleepyMachine games!"
         )
 
-    res = suspend_all_running_sessions(codec=cfg.compression or "zstd-fast")
+    res = suspend_all_running_sessions(
+        codec=cfg.compression or "zstd-fast",
+        timeout=max(5.0, float(args.timeout)),
+    )
     if res.suspended_games or res.failed_games:
         _log(res.message)
     return 0 if res.ok else 1

@@ -21,7 +21,7 @@
 
 import { routerHook, toaster } from "@decky/api";
 import { Router, afterPatch, findInReactTree } from "@decky/ui";
-import { FC, ReactElement, useEffect, useState } from "react";
+import { ReactElement } from "react";
 
 import { getDashboard, quickSuspendActive } from "./api";
 import { RemoteSessionInfo, SnapshotSlot, formatBytes, formatSuspendedTimestamp } from "./types";
@@ -175,8 +175,12 @@ export const suspendedStore = new SuspendedSessionStore();
 export function getSteamUIDocuments(): Document[] {
   const docs: Document[] = [];
   const addDoc = (d: Document | null | undefined) => {
-    if (d && d.body && !docs.includes(d)) {
-      docs.push(d);
+    try {
+      if (d && d.body && !d.defaultView?.closed && !docs.includes(d)) {
+        docs.push(d);
+      }
+    } catch {
+      // Ignore detached / cross-origin window access errors
     }
   };
 
@@ -579,114 +583,51 @@ function syncLibraryTileBadgesInDoc(doc: Document, sessions: Map<string, RemoteS
   });
 }
 
+let isSyncingDom = false;
+let hasInjectedUi = false;
+
 function syncAllSteamUI(sessions: Map<string, RemoteSessionInfo>): void {
-  const docs = getSteamUIDocuments();
-  for (const doc of docs) {
-    syncLibraryTileBadgesInDoc(doc, sessions);
-    const activeAppId = detectActiveDetailAppId(doc);
-    const sess = activeAppId ? sessions.get(activeAppId) : undefined;
-    const label =
-      sess?.state === "SUSPENDED"
-        ? "🌙 Resume"
-        : sess?.state === "SUSPENDING"
-          ? `⏳ Suspending (${sess.op_progress?.progress_pct || 5}%)…`
-          : sess?.state === "RESUMING"
-            ? `⚡ Resuming (${sess.op_progress?.progress_pct || 5}%)…`
-            : null;
-    syncPlayButtonLabelInDoc(doc, label);
-    syncDomDetailBannerInDoc(doc, sess);
+  if (isSyncingDom) return;
+  if (sessions.size === 0 && !hasInjectedUi) {
+    return;
+  }
+  isSyncingDom = true;
+  try {
+    const docs = getSteamUIDocuments();
+    let anyInjected = false;
+    for (const doc of docs) {
+      try {
+        syncLibraryTileBadgesInDoc(doc, sessions);
+        const activeAppId = detectActiveDetailAppId(doc);
+        const sess = activeAppId ? sessions.get(activeAppId) : undefined;
+        const label =
+          sess?.state === "SUSPENDED"
+            ? "🌙 Resume"
+            : sess?.state === "SUSPENDING"
+              ? `⏳ Suspending (${sess.op_progress?.progress_pct || 5}%)…`
+              : sess?.state === "RESUMING"
+                ? `⚡ Resuming (${sess.op_progress?.progress_pct || 5}%)…`
+                : null;
+        syncPlayButtonLabelInDoc(doc, label);
+        syncDomDetailBannerInDoc(doc, sess);
+        if (
+          sessions.size > 0 ||
+          doc.querySelector("[data-sqr-orig-play], [data-sqr-dom-banner], [data-sqr-tile-badge]")
+        ) {
+          anyInjected = true;
+        }
+      } catch {
+        // Never allow a single detached Steam popup Document to break SharedJSContext
+      }
+    }
+    hasInjectedUi = anyInjected;
+  } finally {
+    isSyncingDom = false;
   }
 }
 
-const SuspendedGamePageOverlay: FC<{ appId: string }> = ({ appId }) => {
-  const [session, setSession] = useState<RemoteSessionInfo | undefined>(() =>
-    suspendedStore.get(appId)
-  );
-
-  useEffect(() => {
-    routerReportedAppId = appId;
-    routerReportedAtMs = Date.now();
-    const unsub = suspendedStore.subscribe((map) => {
-      setSession(map.get(appId));
-      syncAllSteamUI(map);
-    });
-    void suspendedStore.refresh();
-    return () => {
-      unsub();
-      if (routerReportedAppId === appId) {
-        routerReportedAppId = null;
-      }
-      syncAllSteamUI(suspendedStore.getAll());
-    };
-  }, [appId]);
-
-  if (!session) {
-    return null;
-  }
-
-  const isSuspending = session.state === "SUSPENDING";
-  const isResuming = session.state === "RESUMING";
-  const prog = session.op_progress;
-  const bgProg = session.bg_compress_progress;
-  const whenStr = formatSuspendedTimestamp(session.suspended_at_wall);
-  const sizeStr = session.slot_compressed_bytes > 0 ? formatBytes(session.slot_compressed_bytes) : "";
-  const speedVal = prog?.speed_mb_per_sec || prog?.compression_mb_per_sec || 0;
-
-  return (
-    <div
-      data-sqr-app-banner={appId}
-      style={{
-        position: "absolute",
-        top: "14px",
-        right: "18px",
-        zIndex: 60,
-        pointerEvents: "none",
-        display: "flex",
-        alignItems: "center",
-        gap: "8px",
-        padding: "6px 12px",
-        borderRadius: "999px",
-        background: isSuspending
-          ? "rgba(217, 119, 6, 0.90)"
-          : isResuming
-            ? "rgba(2, 132, 199, 0.90)"
-            : "rgba(17, 29, 45, 0.88)",
-        border: isSuspending
-          ? "1px solid rgba(251, 191, 36, 0.8)"
-          : isResuming
-            ? "1px solid rgba(56, 189, 248, 0.85)"
-            : "1px solid rgba(103, 193, 245, 0.65)",
-        color: "#f0f6fc",
-        fontSize: "12px",
-        fontWeight: 600,
-        boxShadow: "0 4px 14px rgba(0, 0, 0, 0.45)",
-        backdropFilter: "blur(6px)",
-      }}
-    >
-      <span>{isSuspending ? "⏳" : isResuming ? "⚡" : "🌙"}</span>
-      {(isSuspending || isResuming) && prog?.active ? (
-        <span>
-          {isSuspending ? "Suspending to disk" : "Resuming from disk"} {prog.progress_pct}% •{" "}
-          {prog.stage_label}
-          {speedVal >= 1 ? ` • ${speedVal.toFixed(0)} MB/s` : ""}
-          {prog.eta_sec > 0.4 ? ` • ~${Math.ceil(prog.eta_sec)}s left` : ""}
-        </span>
-      ) : (
-        <span>
-          Suspended on disk • {whenStr}
-          {session.bg_compressing
-            ? ` • Compressing ${bgProg ? `${bgProg.progress_pct}%` : "…"}`
-            : sizeStr
-              ? ` • ${sizeStr}`
-              : ""}
-        </span>
-      )}
-    </div>
-  );
-};
-
 let activeRoutePatch: any = null;
-let observers: MutationObserver[] = [];
+let observers: Array<{ doc: Document; obs: MutationObserver }> = [];
 let observedDocs = new Set<Document>();
 let storeUnsub: (() => void) | null = null;
 let syncDebounce: number | null = null;
@@ -765,12 +706,36 @@ function pollGamepadQuickSuspendChord(): void {
 
 function ensureObserversAttached(scheduleSync: () => void): void {
   if (typeof MutationObserver === "undefined") return;
+  // Prune observers attached to closed/detached Steam UI popup windows
+  observers = observers.filter(({ doc, obs }) => {
+    try {
+      if (!doc.body || doc.defaultView?.closed) {
+        obs.disconnect();
+        observedDocs.delete(doc);
+        return false;
+      }
+      return true;
+    } catch {
+      try {
+        obs.disconnect();
+      } catch {
+        // Ignore
+      }
+      observedDocs.delete(doc);
+      return false;
+    }
+  });
+
   for (const doc of getSteamUIDocuments()) {
     if (!doc.body || observedDocs.has(doc)) continue;
     try {
-      const obs = new MutationObserver(scheduleSync);
+      const obs = new MutationObserver(() => {
+        if (!isSyncingDom && (suspendedStore.getAll().size > 0 || hasInjectedUi)) {
+          scheduleSync();
+        }
+      });
       obs.observe(doc.body, { childList: true, subtree: true });
-      observers.push(obs);
+      observers.push({ doc, obs });
       observedDocs.add(doc);
     } catch {
       // Ignore documents that cannot be observed
@@ -781,7 +746,8 @@ function ensureObserversAttached(scheduleSync: () => void): void {
 export function installSteamPatches(): void {
   suspendedStore.start();
 
-  // 1. Patch `/library/app/:appid` Game Details route defensively (deep AppID search)
+  // 1. Observe `/library/app/:appid` Game Details route (READ-ONLY: never mutate arbitrary
+  //    Steam React child arrays, which can break SteamOS GamepadUI focus/render trees!)
   try {
     activeRoutePatch = routerHook.addPatch(
       "/library/app/:appid",
@@ -791,7 +757,7 @@ export function installSteamPatches(): void {
             props?.children,
             (x: any) => typeof x?.props?.renderFunc === "function"
           );
-          if (routeNode?.props?.renderFunc) {
+          if (routeNode?.props?.renderFunc && !(routeNode.props.renderFunc as any).__sqrPatched) {
             afterPatch(routeNode.props, "renderFunc", (_args: any[], ret: any) => {
               try {
                 const overviewNode = findInReactTree(
@@ -808,28 +774,20 @@ export function installSteamPatches(): void {
                     routeArgAppId ??
                     ""
                 );
-                if (!appId || appId === "undefined") return ret;
-                routerReportedAppId = appId;
-                routerReportedAtMs = Date.now();
-                const container = findInReactTree(
-                  ret,
-                  (x: any) => Array.isArray(x?.props?.children) && x?.props?.children.length > 0
-                );
-                if (container?.props?.children) {
-                  const already = container.props.children.some(
-                    (c: any) => c?.key === `sqr-overlay-${appId}`
-                  );
-                  if (!already) {
-                    container.props.children.push(
-                      <SuspendedGamePageOverlay key={`sqr-overlay-${appId}`} appId={appId} />
-                    );
-                  }
+                if (appId && appId !== "undefined") {
+                  routerReportedAppId = appId;
+                  routerReportedAtMs = Date.now();
                 }
               } catch {
                 // Defensive: never break Steam's Game Details render
               }
               return ret;
             });
+            try {
+              (routeNode.props.renderFunc as any).__sqrPatched = true;
+            } catch {
+              // Ignore non-extensible function objects
+            }
           }
         } catch {
           // Ignore Steam UI structure changes gracefully
@@ -848,7 +806,7 @@ export function installSteamPatches(): void {
       syncDebounce = null;
       ensureObserversAttached(scheduleSync);
       syncAllSteamUI(suspendedStore.getAll());
-    }, 180);
+    }, 300);
   };
 
   storeUnsub = suspendedStore.subscribe((map) => {
@@ -860,8 +818,8 @@ export function installSteamPatches(): void {
   periodicSyncTimer = window.setInterval(() => {
     ensureObserversAttached(scheduleSync);
     syncAllSteamUI(suspendedStore.getAll());
-  }, 650);
-  chordPollTimer = window.setInterval(pollGamepadQuickSuspendChord, 120);
+  }, 1500);
+  chordPollTimer = window.setInterval(pollGamepadQuickSuspendChord, 150);
 }
 
 export function uninstallSteamPatches(): void {
@@ -873,7 +831,7 @@ export function uninstallSteamPatches(): void {
     }
     activeRoutePatch = null;
   }
-  for (const obs of observers) {
+  for (const { obs } of observers) {
     try {
       obs.disconnect();
     } catch {
@@ -900,9 +858,19 @@ export function uninstallSteamPatches(): void {
   }
   chordHeldSinceMs = 0;
   suspendedStore.stop();
-  for (const doc of getSteamUIDocuments()) {
-    syncPlayButtonLabelInDoc(doc, null);
-    syncDomDetailBannerInDoc(doc, undefined);
-    doc.querySelectorAll("[data-sqr-tile-badge]").forEach((el) => el.remove());
+  isSyncingDom = true;
+  try {
+    for (const doc of getSteamUIDocuments()) {
+      try {
+        syncPlayButtonLabelInDoc(doc, null);
+        syncDomDetailBannerInDoc(doc, undefined);
+        doc.querySelectorAll("[data-sqr-tile-badge]").forEach((el) => el.remove());
+      } catch {
+        // Ignore cleanup errors on detached docs
+      }
+    }
+  } finally {
+    isSyncingDom = false;
+    hasInjectedUi = false;
   }
 }

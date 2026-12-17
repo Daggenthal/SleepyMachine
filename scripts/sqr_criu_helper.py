@@ -891,10 +891,10 @@ def _cmd_tcp_snapshot(args: argparse.Namespace) -> int:
                 repair_on = True
 
                 sock_obj.setsockopt(socket.IPPROTO_TCP, _TCP_REPAIR_QUEUE, _TCP_SEND_QUEUE)
-                send_seq = int(sock_obj.getsockopt(socket.IPPROTO_TCP, _TCP_QUEUE_SEQ))
+                send_seq = int(_struct.unpack("=I", sock_obj.getsockopt(socket.IPPROTO_TCP, _TCP_QUEUE_SEQ, 4))[0])
 
                 sock_obj.setsockopt(socket.IPPROTO_TCP, _TCP_REPAIR_QUEUE, _TCP_RECV_QUEUE)
-                recv_seq = int(sock_obj.getsockopt(socket.IPPROTO_TCP, _TCP_QUEUE_SEQ))
+                recv_seq = int(_struct.unpack("=I", sock_obj.getsockopt(socket.IPPROTO_TCP, _TCP_QUEUE_SEQ, 4))[0])
 
                 sock_obj.setsockopt(socket.IPPROTO_TCP, _TCP_REPAIR_QUEUE, _TCP_NO_QUEUE)
 
@@ -903,7 +903,7 @@ def _cmd_tcp_snapshot(args: argparse.Namespace) -> int:
 
                 ts_val = 0
                 try:
-                    ts_val = int(sock_obj.getsockopt(socket.IPPROTO_TCP, _TCP_TIMESTAMP))
+                    ts_val = int(_struct.unpack("=I", sock_obj.getsockopt(socket.IPPROTO_TCP, _TCP_TIMESTAMP, 4))[0])
                 except OSError:
                     ts_val = 0
 
@@ -977,10 +977,18 @@ def _cmd_tcp_restore(args: argparse.Namespace) -> int:
                 s.setsockopt(socket.IPPROTO_TCP, _TCP_REPAIR, 1)
 
                 s.setsockopt(socket.IPPROTO_TCP, _TCP_REPAIR_QUEUE, _TCP_SEND_QUEUE)
-                s.setsockopt(socket.IPPROTO_TCP, _TCP_QUEUE_SEQ, int(sp["send_seq"]) & 0xFFFFFFFF)
+                s.setsockopt(
+                    socket.IPPROTO_TCP,
+                    _TCP_QUEUE_SEQ,
+                    _struct.pack("=I", int(sp["send_seq"]) & 0xFFFFFFFF),
+                )
 
                 s.setsockopt(socket.IPPROTO_TCP, _TCP_REPAIR_QUEUE, _TCP_RECV_QUEUE)
-                s.setsockopt(socket.IPPROTO_TCP, _TCP_QUEUE_SEQ, int(sp["recv_seq"]) & 0xFFFFFFFF)
+                s.setsockopt(
+                    socket.IPPROTO_TCP,
+                    _TCP_QUEUE_SEQ,
+                    _struct.pack("=I", int(sp["recv_seq"]) & 0xFFFFFFFF),
+                )
 
                 s.setsockopt(socket.IPPROTO_TCP, _TCP_REPAIR_QUEUE, _TCP_NO_QUEUE)
 
@@ -1021,7 +1029,11 @@ def _cmd_tcp_restore(args: argparse.Namespace) -> int:
                 ts_val = int(sp.get("timestamp", 0))
                 if ts_val:
                     try:
-                        s.setsockopt(socket.IPPROTO_TCP, _TCP_TIMESTAMP, ts_val & 0xFFFFFFFF)
+                        s.setsockopt(
+                            socket.IPPROTO_TCP,
+                            _TCP_TIMESTAMP,
+                            _struct.pack("=I", ts_val & 0xFFFFFFFF),
+                        )
                     except OSError:
                         pass
 

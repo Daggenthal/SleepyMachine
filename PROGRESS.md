@@ -1,13 +1,45 @@
 # SleepyMachine — Session Progress & Pickup Guide
 
-**Last Updated:** 2026-12-17 11:05 CST  
+**Last Updated:** 2026-12-17 11:35 CST  
 **Repository:** `https://github.com/Daggenthal/SleepyMachine`  
 **Workspace:** `/home/deck/Documents/SleepyMachine`  
 **Target Hardware:** Valve Steam Machine (RADV NAVI33, 8 GiB VRAM + 16 GiB RAM, Micron 2500 512 GB NVMe, Linux 7.2.15-valve1, 4K `3840×2160` 240 Hz Wayland/KWin + Xwayland `:0`). Secondary target: Steam Deck (16 GiB unified APU + optional non-Express MicroSD).
 
 ---
 
-## Latest Update (2026-12-17 11:05 CST) — Implemented Full Survive-Reboot / Cold-Boot Quick Resume + Fixed Thumbnail & Power-Hook Bugs
+## Latest Update (2026-12-17 11:35 CST) — Critical Fixes: Decky/SteamOS UI Crashes, Reboot Hang, and Cold-Boot Black Screen / `wineserver` Crash
+
+### Root Causes Diagnosed (from `SleepyMachine-Report-20261217-111121.txt`, `111224.txt`, & `111653.txt`):
+1. **Decky & SteamOS UI Repeated Crashes / Hard Reloads + Reboot Hang (`power_guard.py`, `decky_plugin/main.py`):**
+   - `install_power_hooks()` used `sys.executable` when invoked from Decky Loader (a PyInstaller binary), writing `/home/deck/homebrew/services/PluginLoader` instead of `/usr/bin/python3` into `sleepymachine-battery-watch.service` (fired every 30s!) and `sleepymachine-pre-shutdown.service` (`ExecStop`, `TimeoutStopSec=95`).
+   - Every 30-60s, `sleepymachine-battery-watch.timer` spawned a rogue second `PluginLoader` daemon that fought over Steam's CEF debugger (`127.0.0.1:8080`) / `SharedJSContext`, crashing and hard-reloading both Decky and SteamOS UI. On reboot, `ExecStop` launched `PluginLoader` (which never exits), hanging reboot for 95+ seconds.
+   - `decky_plugin/main.py:cold_resume_slot()` also passed `sys.executable` instead of `/usr/bin/python3`.
+2. **Secondary SteamOS UI Stability Hazards (`decky_plugin/src/steamPatches.tsx`):**
+   - `routerHook.addPatch("/library/app/:appid")` could stack `afterPatch` on re-renders and mutated arbitrary React child arrays (`container.props.children.push(...)`), while an unguarded `MutationObserver` on `doc.body` ran continuous reflow loops even when no games were suspended.
+3. **Cold-Boot Resume Black Screen & `wineserver` Abort (`criu_session.py`, `sleepymachine_wrap.py`, `sqr_criu_helper.py`):**
+   - **`wineserver` fsync crash:** `capture_ephemeral_tree_state()` copied `/dev/shm/wine-*-fsync` *before* `criu dump` while `wineserver` was still actively allocating/freeing fsync shm slots. On cold-boot restore, stale shm bytes caused `wineserver: fsync err: shm refcount is 0` -> `Assertion '!(shm_idx_free_map[idx] & mask)' failed`, killing `wineserver` immediately after `criu restore` (game dropped `drm_fds` `3 -> 0` and stalled at 0 FPS).
+   - **Wrong Xwayland display (`:0` instead of `:1`):** `sleepymachine_wrap.py` launched `--cold-resume-slot` via `systemd-run --user` without `--setenv`, so `systemd --user` supplied `DISPLAY=:0` (Steam UI) without `GAMESCOPE_WAYLAND_DISPLAY`, recreating all 21 game windows on Steam's Xwayland instead of Gamescope's game display `:1`.
+   - **`TCP_REPAIR` `TypeError`:** `sqr_criu_helper.py:_cmd_tcp_restore()` passed unsigned 32-bit `send_seq`/`recv_seq`/`timestamp` as raw Python `int` to `setsockopt`, failing with `TypeError: a bytes-like object is required, not 'int'` whenever bit 31 was set (`>= 0x80000000`) and forcing `--tcp-close` fallback.
+
+### Fixes Implemented:
+1. **Standalone `python3` Resolution & Auto-Repair of Broken Systemd Units (`power_guard.py`, `sleepymachine-power-hook.py`, `decky_plugin/main.py`):**
+   - Added `resolve_python3_executable()` (checks `not sys.frozen` and `python`/`python3*` basename; falls back to `/usr/bin/python3`).
+   - Added schema marker (`# sleepymachine-power-hook-v2`) & `_unit_exec_is_valid()` check; Decky startup automatically repairs broken v1 units, stops any stuck `sleepymachine-battery-watch.service`, sets `Conflicts=shutdown.target exit.target`, `TimeoutStopSec=45`, `--timeout 35`, and `TimeoutStartSec=20`.
+   - Switched `decky_plugin/main.py:cold_resume_slot()` to `resolve_python3_executable()` + `systemd-run --user` with `--setenv` forwarding.
+2. **Post-Dump Ephemeral File Sync (`criu_session.py`):**
+   - Added `refresh_ephemeral_tree_files()` called *after* `criu dump` succeeds and `proc_gone` is verified (once CRIU atomically seized & `SIGKILL`ed the process tree), syncing `/dev/shm/wine-*-fsync`, `game.log`, and `wineserver` lock bit-for-bit with the CRIU memory dump; raised limits to 128 MiB/file (256 MiB total).
+3. **Gaming Mode Display Preservation on Cold Boot (`sleepymachine_wrap.py`, `criu_session.py`):**
+   - Forwarded `DISPLAY`, `WAYLAND_DISPLAY`, `GAMESCOPE_WAYLAND_DISPLAY`, `XAUTHORITY`, `STEAM_QUICK_RESUME_STORE`, `XDG_RUNTIME_DIR` via `--setenv` to `systemd-run --user`.
+   - Updated `discover_live_display_env()` to detect active Gaming Mode (`gamescope-0` + `/tmp/.X11-unix/X1`) instead of blindly trusting `systemd --user`'s default `DISPLAY=:0`, and persisted `upstream_display`/`upstream_gamescope_wayland` in `reboot_state.json`.
+4. **Fixed `TCP_REPAIR` High-Bit `uint32` Packing (`sqr_criu_helper.py`):**
+   - Packed `_TCP_QUEUE_SEQ` & `_TCP_TIMESTAMP` with `struct.pack("=I", ...)` and unpacked `getsockopt(..., 4)` as `=I`.
+5. **Hardened `steamPatches.tsx` & `wayland_proxy.py` / `x11_protocol.py`:**
+   - Removed arbitrary React `container.props.children.push(...)` mutation; made route patch read-only + idempotent; added `isSyncingDom` re-entrancy guard & O(1) idle fast-path; pruned closed popup observers.
+   - Wrapped per-channel X11 extension replay in `x11_protocol.py` and handled wakeup-fd close cleanly in `wayland_proxy.py`.
+
+---
+
+## Earlier Update (2026-12-17 11:05 CST) — Implemented Full Survive-Reboot / Cold-Boot Quick Resume + Fixed Thumbnail & Power-Hook Bugs
 
 ### Root Causes Diagnosed (from `SleepyMachine-Report-20261217-104039.txt` & `104306.txt`):
 1. **Why Reboot & Shutdown + Power-On Said Save-States Couldn't Be Recovered:**

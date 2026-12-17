@@ -87,8 +87,8 @@ def is_pid_alive(pid: int) -> bool:
 
 
 _EPHEMERAL_PREFIXES = ("/tmp/", "/dev/shm/", "/run/user/")
-_MAX_EPHEMERAL_FILE_BYTES = 32 * 1024 * 1024
-_MAX_EPHEMERAL_TOTAL_BYTES = 64 * 1024 * 1024
+_MAX_EPHEMERAL_FILE_BYTES = 128 * 1024 * 1024
+_MAX_EPHEMERAL_TOTAL_BYTES = 256 * 1024 * 1024
 
 
 def capture_ephemeral_tree_state(
@@ -232,6 +232,43 @@ def capture_ephemeral_tree_state(
     }
 
 
+def refresh_ephemeral_tree_files(manifest: Dict[str, Any], backup_dir: Path) -> Dict[str, int]:
+    """Re-copy discovered ephemeral files AFTER `criu dump` kills the process tree.
+
+    CRITICAL for Proton/Wine `fsync` (`/dev/shm/wine-<dev>-<ino>-fsync`) and `game.log`:
+    Before `criu dump`, `wineserver` is still running and actively mutating `/dev/shm/wine-*-fsync`.
+    Once `criu dump` atomically seizes & SIGKILLs the tree, the files on `/dev/shm` and `/tmp`
+    are frozen at the exact microsecond of the CRIU memory snapshot, preventing stale fsync
+    refcounts (`wineserver: fsync err: shm refcount is 0`) on cold-boot restore!
+    """
+    refreshed = 0
+    total_bytes = 0
+    for fspec in manifest.get("files") or []:
+        fpath = Path(str(fspec["path"]))
+        dst = backup_dir / str(fspec["rel_backup"])
+        try:
+            st = fpath.stat()
+            if stat.S_ISREG(st.st_mode) and st.st_size <= _MAX_EPHEMERAL_FILE_BYTES:
+                tmp_dst = dst.with_suffix(".bin.tmp")
+                shutil.copyfile(fpath, tmp_dst)
+                os.replace(tmp_dst, dst)
+                fspec["size"] = int(st.st_size)
+                fspec["mode"] = int(stat.S_IMODE(st.st_mode))
+                total_bytes += int(st.st_size)
+                refreshed += 1
+                continue
+        except OSError:
+            pass
+        # Fall back to pre-dump copy if file disappeared
+        try:
+            if dst.is_file():
+                total_bytes += dst.stat().st_size
+        except OSError:
+            pass
+    manifest["total_bytes"] = total_bytes
+    return {"refreshed": refreshed, "total_bytes": total_bytes}
+
+
 def restore_ephemeral_tree_state(manifest: Dict[str, Any], backup_dir: Path) -> Dict[str, int]:
     """Recreate backed-up `/tmp` & `/dev/shm` directories/files and clear stale listening sockets."""
     restored_dirs = 0
@@ -283,11 +320,14 @@ def restore_ephemeral_tree_state(manifest: Dict[str, Any], backup_dir: Path) -> 
     }
 
 
-def discover_live_display_env(uid: Optional[int] = None) -> Dict[str, str]:
+def discover_live_display_env(
+    uid: Optional[int] = None,
+    prefer_gaming_mode: bool = False,
+) -> Dict[str, str]:
     """Discover the active host X11 / Wayland / Gamescope display env on the current boot.
 
     Works both inside Steam's launch environment AND when triggered from headless Decky QAM
-    after a reboot.
+    or `systemd --user` after a reboot.
     """
     eff_uid = os.getuid() if uid is None else int(uid)
     out: Dict[str, str] = {}
@@ -296,8 +336,19 @@ def discover_live_display_env(uid: Optional[int] = None) -> Dict[str, str]:
         if val:
             out[key] = val
 
-    # Inspect live Steam / Gamescope / KWin processes owned by `eff_uid` when DISPLAY is missing
-    if "DISPLAY" not in out or "XAUTHORITY" not in out:
+    run_dir = Path(f"/run/user/{eff_uid}")
+    has_gamescope_sock = (run_dir / "gamescope-0").exists()
+    # If launched under `systemd --user` or Decky, os.environ often has DISPLAY=:0 WITHOUT
+    # GAMESCOPE_WAYLAND_DISPLAY even when SteamOS Gaming Mode is active (where :0 is Steam UI
+    # and :1 is the Gamescope game Xwayland display!).
+    env_looks_like_systemd_default = (
+        has_gamescope_sock
+        and not out.get("GAMESCOPE_WAYLAND_DISPLAY")
+        and out.get("DISPLAY", ":0").split(".", 1)[0] == ":0"
+    )
+
+    # Inspect live Steam / Gamescope / KWin processes owned by `eff_uid` when display env is incomplete
+    if "DISPLAY" not in out or "XAUTHORITY" not in out or env_looks_like_systemd_default:
         preferred_comms = ("steam", "steamwebhelper", "gamescope", "kwin_wayland", "Xwayland")
         best_score = -1
         best_env: Dict[str, str] = {}
@@ -340,25 +391,40 @@ def discover_live_display_env(uid: Optional[int] = None) -> Dict[str, str]:
         except OSError:
             pass
         for k, v in best_env.items():
-            out.setdefault(k, v)
+            if env_looks_like_systemd_default and k in ("DISPLAY", "GAMESCOPE_WAYLAND_DISPLAY"):
+                out[k] = v
+            else:
+                out.setdefault(k, v)
 
-    # Final fallback: pick lowest active non-proxy X11 socket in /tmp/.X11-unix/X*
-    if "DISPLAY" not in out:
-        xdir = Path("/tmp/.X11-unix")
-        if xdir.is_dir():
-            nums: List[int] = []
+    # In SteamOS Gaming Mode, Gamescope exposes `gamescope-0` plus :0 (Steam UI) and :1 (games).
+    xdir = Path("/tmp/.X11-unix")
+    x_nums: List[int] = []
+    if xdir.is_dir():
+        try:
             for p in xdir.iterdir():
                 if p.name.startswith("X") and p.name[1:].isdigit():
                     num = int(p.name[1:])
                     if num < 90:
-                        nums.append(num)
-            if nums:
-                # In Gaming Mode Gamescope exposes :0 (Steam) and :1 (games) when two sockets exist
-                chosen = 1 if (1 in nums and 0 in nums and (Path(f"/run/user/{eff_uid}/gamescope-0").exists())) else min(nums)
-                out["DISPLAY"] = f":{chosen}"
+                        x_nums.append(num)
+        except OSError:
+            pass
+
+    if has_gamescope_sock:
+        out.setdefault("GAMESCOPE_WAYLAND_DISPLAY", "gamescope-0")
+        # When both X0 (Steam) and X1 (Gamescope game Xwayland) exist, never place a resumed
+        # game onto Steam's :0 UI server unless the caller explicitly came with GAMESCOPE_WAYLAND_DISPLAY + :0!
+        if 1 in x_nums and 0 in x_nums and (
+            "DISPLAY" not in out or env_looks_like_systemd_default or (prefer_gaming_mode and out.get("DISPLAY") == ":0")
+        ):
+            out["DISPLAY"] = ":1"
+
+    # Final fallback: pick lowest active non-proxy X11 socket in /tmp/.X11-unix/X*
+    if "DISPLAY" not in out:
+        if x_nums:
+            chosen = 1 if (1 in x_nums and 0 in x_nums and has_gamescope_sock) else min(x_nums)
+            out["DISPLAY"] = f":{chosen}"
     out.setdefault("DISPLAY", ":0")
     if "WAYLAND_DISPLAY" not in out:
-        run_dir = Path(f"/run/user/{eff_uid}")
         for cand in ("wayland-0", "gamescope-0"):
             if (run_dir / cand).exists():
                 out["WAYLAND_DISPLAY"] = cand
@@ -1627,6 +1693,20 @@ class CriuGameSession:
             time.sleep(0.02)
         proc_gone = not is_pid_alive(self.pid)
 
+        # CRITICAL: Re-copy ephemeral files (/dev/shm/wine-*-fsync, game.log, wineserver lock)
+        # AFTER `criu dump` atomically froze & SIGKILLed the tree so backed-up shared memory is
+        # 100% bit-for-bit synchronized with `wineserver`'s dumped heap!
+        if ephemeral_manifest.get("files"):
+            try:
+                ref_stats = refresh_ephemeral_tree_files(ephemeral_manifest, ephemeral_dir)
+                self._log(
+                    f"Post-dump ephemeral sync: refreshed={ref_stats['refreshed']}/{len(ephemeral_manifest['files'])} "
+                    f"({ref_stats['total_bytes'] / 1048576:.2f} MiB) "
+                    f"[{', '.join(Path(str(f['path'])).name for f in ephemeral_manifest['files'])}]"
+                )
+            except Exception as exc:
+                self._log(f"Post-dump ephemeral sync warning: {exc}")
+
         # 7. Preserve dump.log if verbose logging or debug dir enabled, then compress to NVMe
         dbg_dir_env = os.environ.get("SQR_CRIU_DEBUG_DIR")
         if dbg_dir_env:
@@ -1677,6 +1757,9 @@ class CriuGameSession:
                 "vk_progress_file": str(self.vk_progress_file),
                 "proxy_dir": str(self.bundle.session_dir),
                 "proxy_display_num": self.bundle.proxy_display_num,
+                "upstream_display": self.upstream_display,
+                "upstream_wayland": self.upstream_wayland,
+                "upstream_gamescope_wayland": os.environ.get("GAMESCOPE_WAYLAND_DISPLAY", ""),
                 "dumped_inodes": sorted(int(i) for i in self.dumped_inodes),
                 "dumped_nonblock_inodes": sorted(int(i) for i in self.dumped_nonblock_inodes),
                 "had_unproxied_sockets": self.had_unproxied_sockets,
@@ -1911,9 +1994,10 @@ class CriuGameSession:
             raise RuntimeError(f"Snapshot slot {slot_id} is not marked cold-boot recoverable")
 
         # 1. Discover live post-reboot Gaming Mode / Desktop display environment
-        live_env = discover_live_display_env(uid=os.getuid())
+        prefer_gs = bool(rb.get("upstream_gamescope_wayland")) or str(rb.get("upstream_display") or "") == ":1"
+        live_env = discover_live_display_env(uid=os.getuid(), prefer_gaming_mode=prefer_gs)
         for k, v in live_env.items():
-            os.environ.setdefault(k, v)
+            os.environ[k] = v
         up_display = live_env.get("DISPLAY") or ":0"
         up_wayland = live_env.get("WAYLAND_DISPLAY") or "wayland-0"
 

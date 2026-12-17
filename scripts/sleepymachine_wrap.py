@@ -625,19 +625,32 @@ def main() -> int:
                     str(cold_ready),
                 ]
                 unit_name = f"sleepymachine-cold-{app_id}-{os.getpid()}"
+                sd_cold_cmd: list[str] = [
+                    "systemd-run",
+                    "--user",
+                    "--quiet",
+                    "--collect",
+                    f"--unit={unit_name}",
+                    "--description=SleepyMachine Cold-Boot Resume Session",
+                ]
+                for ek in (
+                    "DISPLAY",
+                    "WAYLAND_DISPLAY",
+                    "GAMESCOPE_WAYLAND_DISPLAY",
+                    "XAUTHORITY",
+                    "STEAM_QUICK_RESUME_STORE",
+                    "XDG_RUNTIME_DIR",
+                ):
+                    ev = os.environ.get(ek)
+                    if ev:
+                        sd_cold_cmd.append(f"--setenv={ek}={ev}")
+                sd_cold_cmd.append("--")
+                sd_cold_cmd.extend(cold_cmd)
+
                 launched_sd = False
                 try:
                     res_sd = subprocess.run(
-                        [
-                            "systemd-run",
-                            "--user",
-                            "--quiet",
-                            "--collect",
-                            f"--unit={unit_name}",
-                            "--description=SleepyMachine Cold-Boot Resume Session",
-                            "--",
-                            *cold_cmd,
-                        ],
+                        sd_cold_cmd,
                         stdin=subprocess.DEVNULL,
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
