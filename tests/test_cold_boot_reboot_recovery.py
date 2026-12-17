@@ -36,6 +36,26 @@ from quick_resume_daemon.power_guard import (  # noqa: E402
     install_power_hooks,
     resolve_python3_executable,
 )
+from quick_resume_daemon.pulse_protocol import (  # noqa: E402
+    PulseProtocolProxy,
+    _PA_CMD_AUTH,
+    _PA_CMD_CORK_PLAYBACK_STREAM,
+    _PA_CMD_CREATE_PLAYBACK_STREAM,
+    _PA_CMD_GET_PLAYBACK_LATENCY,
+    _PA_CMD_REPLY,
+    _PA_CMD_REQUEST,
+    _PA_CMD_SET_CLIENT_NAME,
+    _PA_CMD_SET_SINK_INPUT_MUTE,
+    _PA_CMD_SET_SINK_INPUT_VOLUME,
+    _PA_CMD_SUBSCRIBE,
+    _PA_PSTREAM_CTRL_CHANNEL,
+    _pack_pstream_frame,
+    _parse_latency_reply_indices,
+    _read_one_pstream_frame_blocking,
+    _tag_arb,
+    _tag_bool,
+    _tag_u32,
+)
 from quick_resume_daemon.snapshot_store import SnapshotStore  # noqa: E402
 from quick_resume_daemon.steam_ipc_proxy import SteamIpcProxy  # noqa: E402
 from quick_resume_daemon.x11_protocol import X11ProtocolProxy  # noqa: E402
@@ -607,6 +627,218 @@ class TestColdBootRebootRecovery(unittest.TestCase):
                         os.chmod(broken_dir, old_mode)
                     except OSError:
                         pass
+
+    def test_clock_offset_never_moves_monotonic_backwards_on_fractional_diff(self) -> None:
+        # Cold-boot fractional case: 1253.2 - 40.8 = 1212.4 -> ceil must give +1213 (so 40.8+1213 = 1253.8 >= 1253.2!)
+        off_cold = compute_restore_clock_offset(
+            suspended_at_monotonic=1253.2,
+            resumed_at_monotonic=40.8,
+            suspended_at_boottime=1253.2,
+            resumed_at_boottime=40.8,
+        )
+        self.assertEqual(off_cold.monotonic_offset_sec, 1213)
+        self.assertGreaterEqual(40.8 + off_cold.monotonic_offset_sec, 1253.2)
+
+        # Same-boot fractional case: 1000.2 - 1010.8 = -10.6 -> ceil gives -10 (so 1010.8-10 = 1000.8 >= 1000.2!)
+        off_same = compute_restore_clock_offset(
+            suspended_at_monotonic=1000.2,
+            resumed_at_monotonic=1010.8,
+            suspended_at_boottime=1000.2,
+            resumed_at_boottime=1010.8,
+        )
+        self.assertEqual(off_same.monotonic_offset_sec, -10)
+        self.assertGreaterEqual(1010.8 + off_same.monotonic_offset_sec, 1000.2)
+
+    def test_tcp_repair_uses_off_no_wp_to_prevent_premature_loopback_rst(self) -> None:
+        helper_src = (REPO_ROOT / "scripts" / "sqr_criu_helper.py").read_text(encoding="utf-8")
+        self.assertIn("_TCP_REPAIR_OFF_NO_WP = -1", helper_src)
+        self.assertIn("s.setsockopt(socket.IPPROTO_TCP, _TCP_REPAIR, _TCP_REPAIR_OFF_NO_WP)", helper_src)
+
+    def test_pulse_protocol_proxy_export_cold_reconnect_and_monotonic_latency(self) -> None:
+        class _MockPulseServer:
+            def __init__(self, sock_path: Path, client_idx: int, stream_chan: int, stream_idx: int) -> None:
+                self.sock_path = sock_path
+                self.client_idx = client_idx
+                self.stream_chan = stream_chan
+                self.stream_idx = stream_idx
+                self.received_cmds: list[tuple[int, int, bytes]] = []
+                self.received_pcm: list[tuple[int, int]] = []
+                self.write_bytes: int = 0
+                self._stop = threading.Event()
+                self._srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                if sock_path.exists():
+                    sock_path.unlink()
+                self._srv.bind(str(sock_path))
+                self._srv.listen(4)
+                self._srv.settimeout(0.2)
+                self._th = threading.Thread(target=self._serve, daemon=True)
+                self._th.start()
+
+            def stop(self) -> None:
+                self._stop.set()
+                self._th.join(timeout=2.0)
+                try:
+                    self._srv.close()
+                except OSError:
+                    pass
+                try:
+                    self.sock_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+            def _serve(self) -> None:
+                while not self._stop.is_set():
+                    try:
+                        conn, _ = self._srv.accept()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
+
+            def _handle(self, conn: socket.socket) -> None:
+                conn.settimeout(2.0)
+                try:
+                    while not self._stop.is_set():
+                        ch, _ohi, _olo, _fl, body = _read_one_pstream_frame_blocking(conn, timeout=2.0)
+                        if ch != _PA_PSTREAM_CTRL_CHANNEL:
+                            self.received_pcm.append((ch, len(body)))
+                            self.write_bytes += len(body)
+                            # Send PA_COMMAND_REQUEST on server's channel id
+                            req_p = (
+                                _tag_u32(_PA_CMD_REQUEST)
+                                + _tag_u32(0xFFFFFFFF)
+                                + _tag_u32(ch)
+                                + _tag_u32(4096)
+                            )
+                            conn.sendall(_pack_pstream_frame(_PA_PSTREAM_CTRL_CHANNEL, req_p))
+                            continue
+                        cmd = struct.unpack_from(">I", body, 1)[0]
+                        tag = struct.unpack_from(">I", body, 6)[0]
+                        self.received_cmds.append((cmd, tag, body))
+                        if cmd == _PA_CMD_AUTH:
+                            rep = _tag_u32(_PA_CMD_REPLY) + _tag_u32(tag) + _tag_u32(35)
+                        elif cmd == _PA_CMD_SET_CLIENT_NAME:
+                            rep = _tag_u32(_PA_CMD_REPLY) + _tag_u32(tag) + _tag_u32(self.client_idx)
+                        elif cmd == _PA_CMD_CREATE_PLAYBACK_STREAM:
+                            rep = (
+                                _tag_u32(_PA_CMD_REPLY)
+                                + _tag_u32(tag)
+                                + _tag_u32(self.stream_chan)
+                                + _tag_u32(self.stream_idx)
+                                + _tag_u32(16384)
+                            )
+                        elif cmd == _PA_CMD_GET_PLAYBACK_LATENCY:
+                            rep = (
+                                _tag_u32(_PA_CMD_REPLY)
+                                + _tag_u32(tag)
+                                + b"U" + struct.pack(">Q", 10000)
+                                + b"U" + struct.pack(">Q", 0)
+                                + b"1"
+                                + b"T" + struct.pack(">II", 1, 2)
+                                + b"T" + struct.pack(">II", 1, 3)
+                                + b"r" + struct.pack(">q", self.write_bytes)
+                                + b"r" + struct.pack(">q", max(0, self.write_bytes - 4800))
+                            )
+                        else:
+                            rep = _tag_u32(_PA_CMD_REPLY) + _tag_u32(tag)
+                        conn.sendall(_pack_pstream_frame(_PA_PSTREAM_CTRL_CHANNEL, rep))
+                except (ConnectionError, OSError):
+                    pass
+                finally:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            srv1 = _MockPulseServer(root / "pa_boot1", client_idx=100, stream_chan=0, stream_idx=200)
+            srv2 = _MockPulseServer(root / "pa_boot2", client_idx=400, stream_chan=3, stream_idx=505)
+            prx1 = PulseProtocolProxy(root / "pa_boot1", root / "p1.sock", name="PA1")
+            prx2 = PulseProtocolProxy(root / "pa_boot2", root / "p2.sock", name="PA2")
+            try:
+                prx1.start()
+                cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                cli.settimeout(3.0)
+                cli.connect(str(root / "p1.sock"))
+
+                def _rpc(sock: socket.socket, cmd: int, tag: int, args: bytes) -> bytes:
+                    sock.sendall(_pack_pstream_frame(_PA_PSTREAM_CTRL_CHANNEL, _tag_u32(cmd) + _tag_u32(tag) + args))
+                    for _ in range(16):
+                        ch, _ohi, _olo, _fl, body = _read_one_pstream_frame_blocking(sock, timeout=3.0)
+                        if ch == _PA_PSTREAM_CTRL_CHANNEL and struct.unpack_from(">I", body, 1)[0] == _PA_CMD_REPLY:
+                            if struct.unpack_from(">I", body, 6)[0] == tag:
+                                return body
+                    raise AssertionError(f"missing reply for cmd={cmd} tag={tag}")
+
+                # Boot 1: AUTH (with SHM/MEMFD bits set), SET_CLIENT_NAME, SUBSCRIBE, CREATE_PLAYBACK_STREAM
+                _rpc(cli, _PA_CMD_AUTH, 1, _tag_u32(0xC0000023) + _tag_arb(b"\x00" * 256))
+                _rpc(cli, _PA_CMD_SET_CLIENT_NAME, 2, b"Ptapp\x00" + _tag_u32(5) + _tag_arb(b"game\x00") + b"N")
+                _rpc(cli, _PA_CMD_SUBSCRIBE, 3, _tag_u32(0x00FF))
+                # Pass stale sink_index=42 to verify cold boot sanitizes it to PA_INVALID_INDEX!
+                create_args = (
+                    b"a" + struct.pack(">BBI", 3, 2, 48000)
+                    + b"m" + bytes([2, 1, 2])
+                    + _tag_u32(42)
+                    + b"N"
+                )
+                crep = _rpc(cli, _PA_CMD_CREATE_PLAYBACK_STREAM, 4, create_args)
+                self.assertEqual(struct.unpack_from(">I", crep, 11)[0], 0)
+                self.assertEqual(struct.unpack_from(">I", crep, 16)[0], 200)
+
+                # Cork=False, set volume & mute, write 19200 bytes PCM, query latency
+                _rpc(cli, _PA_CMD_CORK_PLAYBACK_STREAM, 5, _tag_u32(0) + _tag_bool(False))
+                _rpc(cli, _PA_CMD_SET_SINK_INPUT_VOLUME, 6, _tag_u32(200) + b"v" + struct.pack(">BII", 2, 0x8000, 0x8000))
+                _rpc(cli, _PA_CMD_SET_SINK_INPUT_MUTE, 7, _tag_u32(200) + _tag_bool(False))
+                cli.sendall(_pack_pstream_frame(0, b"\x00" * 19200))
+                lat1 = _rpc(cli, _PA_CMD_GET_PLAYBACK_LATENCY, 8, _tag_u32(0) + b"T" + struct.pack(">II", 1, 2))
+                _, w1, _, r1 = _parse_latency_reply_indices(lat1)  # type: ignore[misc]
+                self.assertEqual(w1, 19200)
+                self.assertEqual(r1, 14400)
+
+                prx1.pause_for_checkpoint()
+                inodes = prx1.get_active_client_peer_inodes()
+                self.assertEqual(len(inodes), 1)
+                state = prx1.export_state(allowed_inodes=set(inodes))
+                cli.close()
+                prx1.stop()
+
+                # Boot 2: Cold-boot reconnect onto srv2 (different chan=3, sidx=505, client_idx=400)!
+                prx2.start()
+                rec = prx2.cold_reconnect_from_state(state)
+                self.assertEqual(rec, {"channels": 1, "streams": 1})
+
+                # Verify Boot 2 server received sanitized AUTH (no SHM bits), sanitized sink_index=0xFFFFFFFF,
+                # and replayed CORK/VOLUME/MUTE using new ids (chan=3, sidx=505)!
+                b2_cmds = {cmd: body for cmd, _t, body in srv2.received_cmds}
+                self.assertEqual(struct.unpack_from(">I", b2_cmds[_PA_CMD_AUTH], 11)[0], 35)
+                self.assertIn(_PA_CMD_CREATE_PLAYBACK_STREAM, b2_cmds)
+                # sink_index at offset 10 + 7(sample_spec) + 4(channel_map) + 1('L') = 22
+                self.assertEqual(struct.unpack_from(">I", b2_cmds[_PA_CMD_CREATE_PLAYBACK_STREAM], 22)[0], 0xFFFFFFFF)
+                self.assertEqual(struct.unpack_from(">I", b2_cmds[_PA_CMD_CORK_PLAYBACK_STREAM], 11)[0], 3)
+                self.assertEqual(struct.unpack_from(">I", b2_cmds[_PA_CMD_SET_SINK_INPUT_VOLUME], 11)[0], 505)
+                self.assertEqual(struct.unpack_from(">I", b2_cmds[_PA_CMD_SET_SINK_INPUT_MUTE], 11)[0], 505)
+
+                pairs = prx2.prepare_restore_inherit_fds(allowed_inodes=set(inodes))
+                rcli = pairs[inodes[0]]
+                rcli.settimeout(3.0)
+                prx2.resume_after_restore()
+
+                # Client writes 9600 PCM bytes to OLD channel 0 -> srv2 MUST receive them on NEW channel 3!
+                rcli.sendall(_pack_pstream_frame(0, b"\x01" * 9600))
+                lat2 = _rpc(rcli, _PA_CMD_GET_PLAYBACK_LATENCY, 9, _tag_u32(0) + b"T" + struct.pack(">II", 2, 3))
+                _, w2, _, r2 = _parse_latency_reply_indices(lat2)  # type: ignore[misc]
+                self.assertEqual(srv2.received_pcm, [(3, 9600)])
+                # Monotonic latency indices MUST continue cleanly from Boot 1 (19200 + 9600 = 28800)!
+                self.assertEqual(w2, 28800)
+                self.assertGreaterEqual(r2, r1)
+                rcli.close()
+            finally:
+                prx1.stop()
+                prx2.stop()
+                srv1.stop()
+                srv2.stop()
 
 
 if __name__ == "__main__":

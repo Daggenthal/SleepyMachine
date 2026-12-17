@@ -432,6 +432,29 @@ class X11ProtocolProxy(UnixStreamProxy):
         with self._lock:
             return dict(self._window_remap)
 
+    def get_mapped_top_level_windows(self) -> List[int]:
+        """Return new-boot window IDs of all mapped visible top-level windows (sorted largest first)."""
+        with self._lock:
+            root_ids = {p.old_root_window for p in self._protos.values() if p.old_root_window}
+            cands: List[Tuple[int, int]] = []
+            for wid, wst in self._windows.items():
+                if not wst.mapped or wst.wclass == 2:  # skip unmapped & InputOnly
+                    continue
+                if wst.width <= 1 and wst.height <= 1:
+                    continue
+                if root_ids and wst.parent not in root_ids:
+                    continue
+                new_wid = self._window_remap.get(wid, wid)
+                cands.append((wst.width * wst.height, new_wid))
+            cands.sort(reverse=True)
+            seen: Set[int] = set()
+            out: List[int] = []
+            for _area, nw in cands:
+                if nw > 0 and nw not in seen:
+                    seen.add(nw)
+                    out.append(nw)
+            return out
+
     # ------------------------------------------------------------------
     # Override UnixStreamProxy I/O hooks
     # ------------------------------------------------------------------
@@ -1591,6 +1614,7 @@ class X11ProtocolProxy(UnixStreamProxy):
         raw_windows.sort(key=lambda w: int(w.get("created_order", 0)))
         win_by_id = {int(w["wid"]): w for w in raw_windows}
         replayed_wids: Set[int] = set()
+        deferred_win_attrs: List[Tuple[int, int, Dict[int, int]]] = []  # (cid, new_wid, attrs)
 
         def _replay_window(wspec: Dict[str, Any]) -> None:
             wid = int(wspec["wid"])
@@ -1648,6 +1672,8 @@ class X11ProtocolProxy(UnixStreamProxy):
             _send_all_blocking(ch.upstream_sock, req)
             proto.server_seq += 1
             self._window_remap[wid] = new_wid
+            if deferred_attrs:
+                deferred_win_attrs.append((cid, new_wid, deferred_attrs))
 
             # Restore local window state object (in client-space) for future suspends/reboots
             wst = _X11WindowState(
@@ -1823,6 +1849,28 @@ class X11ProtocolProxy(UnixStreamProxy):
                 self._patch_u32(buf, bo, 8, self.map_xid_c2s)
                 self._patch_u32(buf, bo, 12, self.map_xid_c2s)
                 _send_all_blocking(ch.upstream_sock, bytes(buf))
+                proto.server_seq += 1
+
+        # 2f. Apply deferred window attributes (background/border pixmap & cursor) now that pixmaps/cursors exist
+        for cid, new_wid, dattrs in deferred_win_attrs:
+            pair = by_cid.get(cid)
+            if pair is None:
+                continue
+            ch, proto = pair
+            if ch.upstream_sock is None:
+                continue
+            bo = "<" if proto.byte_order == "l" else ">"
+            mapped_attrs: Dict[int, int] = {}
+            for bit, val in dattrs.items():
+                if bit == 14 and val > 1 and val not in self._cursors:
+                    continue
+                if bit in (0, 2) and val > 1 and val not in self._pixmaps:
+                    continue
+                mapped_attrs[bit] = self.map_xid_c2s(val)
+            if mapped_attrs:
+                vmask, vbytes = _pack_value_list(bo, mapped_attrs)
+                creq = struct.pack(f"{bo}BBHII", 2, 0, 3 + (len(vbytes) // 4), new_wid, vmask) + vbytes
+                _send_all_blocking(ch.upstream_sock, creq)
                 proto.server_seq += 1
 
         # Phase 3: Sync every channel with GetInputFocus (op 43), drain replay noise, compute seq_delta!

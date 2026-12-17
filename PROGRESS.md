@@ -1,13 +1,47 @@
 # SleepyMachine — Session Progress & Pickup Guide
 
-**Last Updated:** 2026-12-17 11:58 CST  
+**Last Updated:** 2026-12-17 12:40 CST  
 **Repository:** `https://github.com/Daggenthal/SleepyMachine`  
 **Workspace:** `/home/deck/Documents/SleepyMachine`  
 **Target Hardware:** Valve Steam Machine (RADV NAVI33, 8 GiB VRAM + 16 GiB RAM, Micron 2500 512 GB NVMe, Linux 7.2.15-valve1, 4K `3840×2160` 240 Hz Wayland/KWin + Xwayland `:0`). Secondary target: Steam Deck (16 GiB unified APU + optional non-Express MicroSD).
 
 ---
 
-## Latest Update (2026-12-17 11:58 CST) — Fix `/tmp/.wine-1000` `0700` Permissions Bug + Cold-Boot QPC/TSC Clock Stall
+## Latest Update (2026-12-17 12:40 CST) — Fix Cold-Boot `TCP_REPAIR` Loopback `RST`, Add Stateful PulseAudio Reconnect Proxy, & Eliminate Post-Dump Protocol Races
+
+### Root Causes Diagnosed & Empirically Verified (from `SleepyMachine-Report-20261217-120628.txt`):
+1. **`SteamIpcProxy` `TCP_REPAIR` Premature Window Probe -> Instant Loopback `RST` (`ECONNRESET`):**
+   - `_cmd_tcp_restore()` in `scripts/sqr_criu_helper.py` called `setsockopt(IPPROTO_TCP, TCP_REPAIR, 0)` (`TCP_REPAIR_OFF`) *before* `criu restore` brought up the game's client-side TCP socket (`127.0.0.1:<peer_port>`). On Linux `7.2.15-valve1`, `tcp_setsockopt` immediately fires `tcp_send_window_probe(sk)` on `TCP_REPAIR_OFF`; the loopback peer port didn't exist yet, so the kernel replied with `TCP RST`, killing `SteamIpcProxy`'s restored socket (`state=7 TCP_CLOSE, SO_ERROR=104 ECONNRESET`) before `criu restore` even started.
+   - Empirically reproduced live on SteamOS kernel `7.2.15-valve1` and verified fixed with `TCP_REPAIR_OFF_NO_WP (-1)`.
+2. **Dead PulseAudio Connection on Cold Boot (`PA_CONTEXT_FAILED` / `audio_client_ma` Blocked Forever):**
+   - Cold-boot resume gave `PulseProxy`'s Unix socket (`ino 206006`/`226404`) a synthesized closed-peer EOF socket (`wayland_proxy.py`), pushing `winepulse.drv`'s `audio_client_ma` thread into `PA_CONTEXT_FAILED` (`poll(nfds=1, timeout=-1)`, `pulse=(+0/+0B)` vs same-boot `pulse=(+1490158/+10437B)`), killing all audio permanently and risking WASAPI/FMOD deadlocks (`NtWaitForAlertByThreadId`).
+3. **Pre-Dump Protocol State Races (`x11_state`, `pulse_state`, `tcp-snapshot`):**
+   - X11 state, PulseAudio state, and `SteamIpcProxy` TCP sequence numbers were captured *before* `criu dump` while non-Vulkan Wine threads (X11/audio/Steamworks) were still running, risking `client_seq`, stream-index, or TCP `send_seq`/`recv_seq` drift vs the frozen CRIU image.
+4. **Gaming Mode Cold-Boot Display/Focus & Fractional Monotonic Offset Hazards:**
+   - `GameProxyBundle` skipped `gamescope_wayland` when `WAYLAND_DISPLAY == gamescope-0`; X11 cold-boot restore didn't apply deferred cursor/pixmap attributes, didn't preserve `_NET_WM_STATE` (e.g. `_NET_WM_STATE_FULLSCREEN`) across reboots by atom name, and didn't issue an explicit `XSetInputFocus` (`FocusIn`) to mapped game windows; `compute_restore_clock_offset()` used `round()` instead of `math.ceil()`, allowing fractional diffs to step `CLOCK_MONOTONIC` backwards by up to 0.5s.
+
+### Fixes Implemented & Verified:
+1. **`TCP_REPAIR_OFF_NO_WP` (`scripts/sqr_criu_helper.py`):**
+   - Switched `_cmd_tcp_restore()` and `_cmd_tcp_snapshot()` exit path from `0` (`TCP_REPAIR_OFF`) to `-1` (`TCP_REPAIR_OFF_NO_WP`), preventing premature window probes on loopback sockets before `criu restore` finishes. Also recorded TCP socket `state` in `_cmd_tcp_snapshot()`.
+   - Live-verified on SteamOS `7.2.15-valve1`: both server & client sockets remain `TCP_ESTABLISHED (SO_ERROR=0)` across a 100ms staggered restore and `+1,000,000 ms` timestamp shift, passing bidirectional traffic cleanly.
+2. **Full Stateful Reconnecting `PulseProtocolProxy` (`daemon/src/quick_resume_daemon/pulse_protocol.py`, `wayland_proxy.py`):**
+   - Zero-modification passthrough on same-boot; non-invasively tracks `AUTH`, `SET_CLIENT_NAME`, `SUBSCRIBE`, playback/record stream creation/deletion, cork, sink-input volume/mute, and `GET_PLAYBACK_LATENCY` (`write_index`/`read_index`, verified against SteamOS `libpipewire-module-protocol-pulse.so` including `PA_TAG_S64 = 'r'`).
+   - On cold boot, reconnects to the new boot's `pipewire-pulse` using the fresh `~/.config/pulse/cookie`, strips SHM/MEMFD flags, sanitizes stale sink/source indices (`0xFFFFFFFF`), replays streams + cork/volume/mute, translates channel/stream IDs bidirectionally on PCM frames (including `PA_SEEK_ABSOLUTE`) and control packets, maintains strictly monotonic latency indices, and emits a `PA_COMMAND_REQUEST` kick so `winepulse.drv` resumes streaming immediately.
+   - Wired into `GameProxyBundle` with `pulse-client.conf` (`enable-shm = no`, `enable-memfd = no`) exported via `PULSE_CLIENTCONFIG`. Live-verified against real SteamOS `pipewire-pulse` + `libpulse-simple.so.0` (`w1=19200 -> cold reconnect -> +9600B -> w2=28800`).
+3. **Post-Dump Atomic Protocol State Synchronization (`criu_session.py`):**
+   - `x11_state`, `pulse_state`, and `SteamIpcProxy` `tcp-snapshot` (for `state == 1` sockets) are now refreshed *after* `criu dump` atomically freezes & kills the process tree, guaranteeing exact synchronization with the CRIU image.
+   - Explicitly ensured `SQR_REMAP_MONOTONIC_RAW=1` in `CriuGameSession.launch()` when `libsqr_steam_shim.so` is preloaded.
+4. **Gaming Mode Display, X11 Focus/Fullscreen, Clock Ceiling, & Upgraded Stall Diagnostics (`wayland_proxy.py`, `x11_protocol.py`, `x11_window.py`, `criu_controller.py`, `criu_session.py`, `sqr_criu_helper.py`):**
+   - Preserved `gamescope_wayland` via explicit `upstream_gamescope_wayland`; applied deferred X11 window attributes; persisted `_NET_WM_STATE` by atom name; added `XSetInputFocus` (`force_input_focus`) across all mapped top-level windows on cold boot.
+   - Switched `compute_restore_clock_offset()` to `math.ceil()` so `CLOCK_MONOTONIC` never moves backwards.
+   - Added `steam=(+c/+uB)` counters to `[LIVE]` telemetry, raised stall diagnostic limit to 24,000 chars, and enabled one-shot `--bt` gdb thread capture on first post-thaw stall.
+5. **Verification:**
+   - Added 3 regression tests in `tests/test_cold_boot_reboot_recovery.py`; full test suite passed (**78 tests, OK**, 1 sandbox-only skip).
+   - Rebuilt `dist/SleepyMachine-decky.zip` via `scripts/install_decky_plugin.sh --zip`.
+
+---
+
+## Earlier Update (2026-12-17 11:58 CST) — Fix `/tmp/.wine-1000` `0700` Permissions Bug + Cold-Boot QPC/TSC Clock Stall
 
 ### Root Causes Diagnosed (from `SleepyMachine-Report-20261217-114837.txt`):
 - Verified from previous fix: **zero Decky crashes, zero SteamOS UI crashes, zero reboot hangs** (`power_hooks.units_valid=true`), controller quick-suspend chord & thumbnails working, same-boot resume working (~2.0s), and cold-boot `wineserver` fsync crash completely eliminated (`drm_fds=3`, `rss=1083.9 MiB`, `procs=15`).

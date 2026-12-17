@@ -293,6 +293,12 @@ class _LibX11:
         lib.XMapRaised.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
         lib.XMapRaised.restype = ctypes.c_int
 
+        lib.XSetInputFocus.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+        lib.XSetInputFocus.restype = ctypes.c_int
+
+        lib.XGetAtomName.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        lib.XGetAtomName.restype = ctypes.c_void_p
+
         lib.XSendEvent.argtypes = [
             ctypes.c_void_p,
             ctypes.c_ulong,
@@ -767,10 +773,46 @@ def thumbnail_to_data_url(thumb_path: Optional[Path], max_bytes: int = 160 * 102
         return ""
 
 
+def get_window_wm_state_names(
+    window_ids: Sequence[int],
+    display: str = ":0",
+    xauthority: Optional[str] = None,
+) -> Dict[int, List[str]]:
+    """Return `{win_id: ['_NET_WM_STATE_FULLSCREEN', ...]}` by atom name (safe across reboots)."""
+    deduped = _dedupe_win_ids(window_ids)
+    if not deduped:
+        return {}
+    x11, dpy, old_xauth = _open_display(display, xauthority)
+    if x11 is None or not dpy:
+        return {}
+    out: Dict[int, List[str]] = {}
+    try:
+        atom_wm_state = x11.lib.XInternAtom(dpy, b"_NET_WM_STATE", 0)
+        for win_id in deduped:
+            atoms = _read_atom_list_property(x11, dpy, win_id, atom_wm_state)
+            names: List[str] = []
+            for a in atoms:
+                ptr = x11.lib.XGetAtomName(dpy, int(a))
+                if ptr:
+                    try:
+                        s = ctypes.c_char_p(ptr).value
+                        if s:
+                            names.append(s.decode("latin1", errors="ignore"))
+                    finally:
+                        x11.lib.XFree(ptr)
+            if names:
+                out[win_id] = names
+        return out
+    finally:
+        _close_display(x11, dpy, xauthority, old_xauth)
+
+
 def show_windows(
     window_ids: Sequence[int],
     display: str = ":0",
     xauthority: Optional[str] = None,
+    wm_state_names: Optional[Dict[int, Sequence[str]]] = None,
+    force_input_focus: bool = False,
 ) -> int:
     """Re-map and raise live X11 windows (preserving _NET_WM_STATE_FULLSCREEN) and request EWMH focus."""
     deduped = _dedupe_win_ids(window_ids)
@@ -791,6 +833,12 @@ def show_windows(
                 _SAVED_WM_STATES.pop(win_id, None)
                 continue
             saved_atoms = _SAVED_WM_STATES.pop(win_id, [])
+            if not saved_atoms and wm_state_names and win_id in wm_state_names:
+                saved_atoms = [
+                    int(x11.lib.XInternAtom(dpy, str(nm).encode("latin1"), 0))
+                    for nm in wm_state_names[win_id]
+                    if nm
+                ]
             if saved_atoms:
                 arr = (ctypes.c_ulong * len(saved_atoms))(*saved_atoms)
                 x11.lib.XChangeProperty(
@@ -840,6 +888,11 @@ def show_windows(
                 _SUBSTRUCTURE_REDIRECT_MASK | _SUBSTRUCTURE_NOTIFY_MASK,
                 ctypes.byref(ev),
             )
+            if force_input_focus:
+                # On cold-boot resume onto a fresh Xwayland/Gamescope server, explicitly deliver
+                # XSetInputFocus (RevertToParent=2, CurrentTime=0) so Wine/Unity receives FocusIn
+                # even when the window was already mapped prior to THAW!
+                x11.lib.XSetInputFocus(dpy, win_id, 2, 0)
             count += 1
         x11.lib.XSync(dpy, 0)
         return count

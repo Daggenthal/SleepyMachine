@@ -1048,11 +1048,17 @@ class GameProxyBundle:
         upstream_display: str = ":0",
         upstream_wayland: Optional[str] = None,
         xauthority: Optional[str] = None,
+        upstream_gamescope_wayland: Optional[str] = None,
     ) -> None:
         self.session_dir = Path(session_dir)
         self.uid = uid
         self.upstream_display = upstream_display or ":0"
         self.upstream_wayland = upstream_wayland or os.environ.get("WAYLAND_DISPLAY") or "wayland-0"
+        self.upstream_gamescope_wayland = (
+            upstream_gamescope_wayland
+            if upstream_gamescope_wayland is not None
+            else os.environ.get("GAMESCOPE_WAYLAND_DISPLAY", "")
+        ).strip()
         self.xauthority_src = _discover_xauthority(uid, xauthority or os.environ.get("XAUTHORITY"))
 
         self.proxies: Dict[str, UnixStreamProxy] = {}
@@ -1070,29 +1076,33 @@ class GameProxyBundle:
         os.chmod(self.session_dir, 0o755)
         env: Dict[str, str] = {}
 
-        # 1. Wayland proxy
+        # 1. Wayland proxy (skip if upstream_wayland is identical to gamescope_wayland so
+        #    Gaming Mode always exposes the dedicated `gamescope-0` socket at the exact path!)
+        gs_wl = self.upstream_gamescope_wayland
+        gs_up = (
+            (Path(gs_wl) if gs_wl.startswith("/") else Path(f"/run/user/{self.uid}") / gs_wl)
+            if gs_wl
+            else None
+        )
         wl_up = (
             Path(self.upstream_wayland)
             if self.upstream_wayland.startswith("/")
             else Path(f"/run/user/{self.uid}") / self.upstream_wayland
         )
-        if wl_up.exists():
+        if wl_up.exists() and (gs_up is None or wl_up != gs_up):
             wl_listen = self.session_dir / "wayland-0"
             wl_proxy = UnixStreamProxy(wl_up, wl_listen, name="WaylandProxy")
             wl_proxy.start(mode=0o666)
             self.proxies["wayland"] = wl_proxy
             env["WAYLAND_DISPLAY"] = str(wl_listen)
 
-        # 1b. Gamescope Wayland proxy (Gaming Mode direct surface channel, if distinct)
-        gs_wl = os.environ.get("GAMESCOPE_WAYLAND_DISPLAY", "").strip()
-        if gs_wl:
-            gs_up = Path(gs_wl) if gs_wl.startswith("/") else Path(f"/run/user/{self.uid}") / gs_wl
-            if gs_up.exists() and gs_up != wl_up:
-                gs_listen = self.session_dir / "gamescope-0"
-                gs_proxy = UnixStreamProxy(gs_up, gs_listen, name="GamescopeWaylandProxy")
-                gs_proxy.start(mode=0o666)
-                self.proxies["gamescope_wayland"] = gs_proxy
-                env["GAMESCOPE_WAYLAND_DISPLAY"] = str(gs_listen)
+        # 1b. Gamescope Wayland proxy (Gaming Mode direct surface channel)
+        if gs_up is not None and gs_up.exists():
+            gs_listen = self.session_dir / "gamescope-0"
+            gs_proxy = UnixStreamProxy(gs_up, gs_listen, name="GamescopeWaylandProxy")
+            gs_proxy.start(mode=0o666)
+            self.proxies["gamescope_wayland"] = gs_proxy
+            env["GAMESCOPE_WAYLAND_DISPLAY"] = str(gs_listen)
 
         # 2. X11 / XWayland proxy + mirrored Xauthority cookie
         up_num = self.upstream_display.lstrip(":").split(".", 1)[0]
@@ -1153,14 +1163,25 @@ class GameProxyBundle:
             env["PIPEWIRE_RUNTIME_DIR"] = str(pw_dir)
             env["PIPEWIRE_REMOTE"] = "pipewire-0"
 
-        # 4. PulseAudio proxy (for games using libpulse / pipewire-pulse)
+        # 4. Stateful PulseAudio proxy (replays streams across full reboots so winepulse/FMOD never hit EOF!)
         pa_up = Path(f"/run/user/{self.uid}/pulse/native")
         if pa_up.exists():
+            from .pulse_protocol import PulseProtocolProxy
+
             pa_listen = self.session_dir / "pulse-native"
-            pa_proxy = UnixStreamProxy(pa_up, pa_listen, name="PulseProxy")
+            pa_proxy = PulseProtocolProxy(pa_up, pa_listen, name="PulseProxy", uid=self.uid)
             pa_proxy.start(mode=0o666)
             self.proxies["pulse"] = pa_proxy
             env["PULSE_SERVER"] = f"unix:{pa_listen}"
+            # Disable PulseAudio SHM/memfd rings so 100% of audio flows as pure inline socket PCM
+            # frames (survives both same-boot CRIU and full post-reboot cold-boot recovery cleanly!).
+            pa_conf = self.session_dir / "pulse-client.conf"
+            try:
+                pa_conf.write_text("enable-shm = no\nenable-memfd = no\n", encoding="utf-8")
+                os.chmod(pa_conf, 0o644)
+                env["PULSE_CLIENTCONFIG"] = str(pa_conf)
+            except OSError:
+                pass
 
         # 5. D-Bus Session Bus proxy
         dbus_sess_up = Path(f"/run/user/{self.uid}/bus")
@@ -1200,6 +1221,18 @@ class GameProxyBundle:
             xauth_path=self.xauthority_src,
             upstream_display_num=up_num,
         )
+
+    def export_pulse_state(self, allowed_inodes: Optional[set[int]] = None) -> Dict[str, object]:
+        pa_prx = self.proxies.get("pulse")
+        if pa_prx is not None and hasattr(pa_prx, "export_state"):
+            return pa_prx.export_state(allowed_inodes=allowed_inodes)
+        return {}
+
+    def cold_reconnect_pulse(self, state: Dict[str, object]) -> Dict[str, int]:
+        pa_prx = self.proxies.get("pulse")
+        if pa_prx is None or not hasattr(pa_prx, "cold_reconnect_from_state"):
+            return {"channels": 0, "streams": 0}
+        return pa_prx.cold_reconnect_from_state(state=state)
 
     def pause_all(self) -> Dict[str, List[int]]:
         """Pause all proxies for checkpoint and return `{proxy_name: [client_peer_inodes]}`."""

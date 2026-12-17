@@ -11,6 +11,7 @@ Encodes the empirically verified SteamOS findings from HANDOFF.md:
 
 from __future__ import annotations
 
+import math
 import os
 import subprocess
 import time
@@ -68,10 +69,12 @@ def compute_restore_clock_offset(
       ensure monotonic/boottime clocks resume seamlessly without going backwards!
     """
     now_mono = time.monotonic() if resumed_at_monotonic is None else resumed_at_monotonic
-    mono_offset = int(round(suspended_at_monotonic - now_mono))
+    # Always use math.ceil so `now + offset >= suspended_at` (monotonic NEVER goes backwards
+    # even by a fraction of a second on either same-boot or cold-boot restore!).
+    mono_offset = int(math.ceil(suspended_at_monotonic - now_mono))
     if suspended_at_boottime is not None and suspended_at_boottime > 0.0:
         now_boot = read_boottime_seconds() if resumed_at_boottime is None else resumed_at_boottime
-        boot_offset = int(round(suspended_at_boottime - now_boot))
+        boot_offset = int(math.ceil(suspended_at_boottime - now_boot))
         # On same-boot sleep, CLOCK_BOOTTIME advances at least as much as CLOCK_MONOTONIC
         if mono_offset <= 0 and boot_offset > mono_offset:
             boot_offset = mono_offset

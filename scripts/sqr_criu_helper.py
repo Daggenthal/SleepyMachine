@@ -48,6 +48,9 @@ _TCP_QUEUE_SEQ = getattr(socket, "TCP_QUEUE_SEQ", 21)
 _TCP_REPAIR_OPTIONS = getattr(socket, "TCP_REPAIR_OPTIONS", 22)
 _TCP_TIMESTAMP = getattr(socket, "TCP_TIMESTAMP", 24)
 _TCP_REPAIR_WINDOW = getattr(socket, "TCP_REPAIR_WINDOW", 29)
+_TCP_REPAIR_OFF = 0
+_TCP_REPAIR_ON = 1
+_TCP_REPAIR_OFF_NO_WP = -1
 _TCP_NO_QUEUE = 0
 _TCP_RECV_QUEUE = 1
 _TCP_SEND_QUEUE = 2
@@ -836,9 +839,34 @@ def _cmd_diag(args: argparse.Namespace) -> int:
             timeout=25,
         )
         matched = []
-        for blk in g.stdout.split("\nThread "):
-            if any(k in blk for k in ("dxvk-", "UnityGfx", "VkLayer", "vkWait", "vkAcquire", "vkQueue", "winevulkan", "xcb", "wsi_", "CreateSwapchain", "SqrIpc")):
+        for idx_blk, blk in enumerate(g.stdout.split("\nThread ")):
+            if idx_blk == 0:
+                continue
+            if idx_blk == 1 or any(
+                k in blk
+                for k in (
+                    "dxvk-",
+                    "UnityGfx",
+                    "VkLayer",
+                    "vkWait",
+                    "vkAcquire",
+                    "vkQueue",
+                    "winevulkan",
+                    "xcb",
+                    "wsi_",
+                    "CreateSwapchain",
+                    "SqrIpc",
+                    "audio_client",
+                    "winepulse",
+                    "FMOD",
+                    "steamclient",
+                    "NtWaitForAlert",
+                    "futex",
+                )
+            ):
                 matched.append("Thread " + blk[:1600])
+                if len(matched) >= 16:
+                    break
         out["bt"] = matched
         if g.stderr.strip():
             out["gdb_stderr"] = g.stderr[-400:]
@@ -897,12 +925,12 @@ def _cmd_tcp_snapshot(args: argparse.Namespace) -> int:
                 local_ip, local_port = sock_obj.getsockname()[:2]
                 peer_ip, peer_port = sock_obj.getpeername()[:2]
                 info = sock_obj.getsockopt(socket.IPPROTO_TCP, _TCP_INFO, 256)
-                _state, _ca, _ret, _prb, _back, opts, wscales = _struct.unpack_from("=BBBBBBB", info, 0)
+                tcp_state, _ca, _ret, _prb, _back, opts, wscales = _struct.unpack_from("=BBBBBBB", info, 0)
                 snd_wscale = wscales & 0x0F
                 rcv_wscale = (wscales >> 4) & 0x0F
                 _rto, _ato, snd_mss, _rcv_mss = _struct.unpack_from("=IIII", info, 8)
 
-                sock_obj.setsockopt(socket.IPPROTO_TCP, _TCP_REPAIR, 1)
+                sock_obj.setsockopt(socket.IPPROTO_TCP, _TCP_REPAIR, _TCP_REPAIR_ON)
                 repair_on = True
 
                 sock_obj.setsockopt(socket.IPPROTO_TCP, _TCP_REPAIR_QUEUE, _TCP_SEND_QUEUE)
@@ -925,6 +953,7 @@ def _cmd_tcp_snapshot(args: argparse.Namespace) -> int:
                 out_sockets.append(
                     {
                         "fd": fd_num,
+                        "state": int(tcp_state),
                         "local_ip": str(local_ip),
                         "local_port": int(local_port),
                         "peer_ip": str(peer_ip),
@@ -948,9 +977,13 @@ def _cmd_tcp_snapshot(args: argparse.Namespace) -> int:
             finally:
                 if repair_on:
                     try:
-                        sock_obj.setsockopt(socket.IPPROTO_TCP, _TCP_REPAIR, 0)
+                        # Exit repair WITHOUT firing a window probe (avoids spurious packets during dump)
+                        sock_obj.setsockopt(socket.IPPROTO_TCP, _TCP_REPAIR, _TCP_REPAIR_OFF_NO_WP)
                     except OSError:
-                        pass
+                        try:
+                            sock_obj.setsockopt(socket.IPPROTO_TCP, _TCP_REPAIR, _TCP_REPAIR_OFF)
+                        except OSError:
+                            pass
                 try:
                     sock_obj.close()
                 except OSError:
@@ -1053,7 +1086,13 @@ def _cmd_tcp_restore(args: argparse.Namespace) -> int:
                         pass
 
                 s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                s.setsockopt(socket.IPPROTO_TCP, _TCP_REPAIR, 0)
+                # CRITICAL: Use TCP_REPAIR_OFF_NO_WP (-1) so exiting repair mode does NOT
+                # immediately send a window probe to the not-yet-restored CRIU peer socket
+                # (which would otherwise elicit an immediate loopback RST -> ECONNRESET!).
+                try:
+                    s.setsockopt(socket.IPPROTO_TCP, _TCP_REPAIR, _TCP_REPAIR_OFF_NO_WP)
+                except OSError:
+                    s.setsockopt(socket.IPPROTO_TCP, _TCP_REPAIR, _TCP_REPAIR_OFF)
                 s.setblocking(False)
                 repaired_socks.append(s)
                 restored_indices.append(idx)

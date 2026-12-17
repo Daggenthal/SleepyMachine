@@ -49,6 +49,7 @@ from .x11_window import (
     capture_window_thumbnail,
     find_windows_for_pid,
     get_window_pid,
+    get_window_wm_state_names,
     hide_windows,
     list_client_windows,
     show_windows,
@@ -632,6 +633,9 @@ class CriuGameSession:
         self.active_timens_mono_offset: int = 0
         self.active_timens_boot_offset: int = 0
         self.hidden_window_ids: List[int] = []
+        self.saved_wm_state_names: Dict[int, List[str]] = {}
+        self._is_cold_boot_resume: bool = False
+        self._stall_bt_captured: bool = False
         self._pre_launch_windows: Set[int] = set()
         self.dumped_inodes: Set[int] = set()
         self.dumped_nonblock_inodes: Set[int] = set()
@@ -1058,6 +1062,16 @@ class CriuGameSession:
             except Exception:
                 pass
             totals[name] = (c2u, u2c)
+        try:
+            sc2u = 0
+            su2c = 0
+            with self.steam_proxy._lock:
+                for ch in self.steam_proxy._channels.values():
+                    sc2u += int(getattr(ch, "bytes_c2u", 0) or 0)
+                    su2c += int(getattr(ch, "bytes_u2c", 0) or 0)
+            totals["steam"] = (sc2u, su2c)
+        except Exception:
+            pass
         return totals
 
     def _capture_live_stall_diag(self, reason: str, proxy_deltas: Dict[str, tuple[int, int]]) -> None:
@@ -1085,9 +1099,16 @@ class CriuGameSession:
 
         if diag_pid > 0 and is_pid_alive(diag_pid):
             try:
-                # Non-invasive read-only /proc/<pid>/task/*/wchan + syscall snapshot (does NOT pause game)
-                diag = self.runner.run(["diag", "--pid", str(diag_pid)], timeout=10.0)
-                diag_line = f"LIVE STALL DIAG (PID {diag_pid}): {json.dumps(diag)[:3500]}"
+                # Capture gdb backtraces once on the first stall so any future stall report
+                # immediately identifies the exact blocked function; subsequent polls stay read-only.
+                diag_cmd = ["diag", "--pid", str(diag_pid)]
+                diag_timeout = 10.0
+                if not self._stall_bt_captured and shutil.which("gdb"):
+                    self._stall_bt_captured = True
+                    diag_cmd.append("--bt")
+                    diag_timeout = 25.0
+                diag = self.runner.run(diag_cmd, timeout=diag_timeout)
+                diag_line = f"LIVE STALL DIAG (PID {diag_pid}): {json.dumps(diag)[:24000]}"
                 self._log(diag_line)
                 self._live_log(diag_line)
             except Exception as exc:
@@ -1179,6 +1200,7 @@ class CriuGameSession:
 
                     pulse_c, pulse_u = px_deltas.get("pulse", (0, 0))
                     x11_c, x11_u = px_deltas.get("x11", (0, 0))
+                    steam_c, steam_u = px_deltas.get("steam", (0, 0))
                     audio_active = (pulse_c + pulse_u) > 0
 
                     if self.live_logging:
@@ -1186,7 +1208,7 @@ class CriuGameSession:
                             f"[LIVE] state={self.state} fps={fps:.1f} pres={cur_pres}(+{d_pres}) "
                             f"sc={layer_st.tracked_swapchains} vram={vram_mib}MiB rss={rss_mib}MiB "
                             f"procs={proc_cnt} drm_fds={layer_st.open_drm_fds} "
-                            f"x11=(+{x11_c}/+{x11_u}B) pulse=(+{pulse_c}/+{pulse_u}B)"
+                            f"x11=(+{x11_c}/+{x11_u}B) pulse=(+{pulse_c}/+{pulse_u}B) steam=(+{steam_c}/+{steam_u}B)"
                         )
 
                     if layer_st.tracked_swapchains > 0 and d_pres == 0:
@@ -1323,6 +1345,7 @@ class CriuGameSession:
             if steam_env:
                 env["SQR_STEAM_IPC_PROXY_PORT"] = steam_env["SQR_STEAM_IPC_PROXY_PORT"]
                 env["SQR_STEAM_IPC_UPSTREAM_PORT"] = steam_env["SQR_STEAM_IPC_UPSTREAM_PORT"]
+                env.setdefault("SQR_REMAP_MONOTONIC_RAW", "1")
                 existing_preload = env.get("LD_PRELOAD", "").strip()
                 shim_str = steam_env["SQR_STEAM_SHIM_PATH"]
                 env["LD_PRELOAD"] = f"{shim_str}:{existing_preload}" if existing_preload else shim_str
@@ -1587,7 +1610,9 @@ class CriuGameSession:
         # Give any in-flight layer IPC status poll 100ms to finish & close before CRIU scans sockets
         time.sleep(0.10)
 
-        # 4. Withdraw X11 window(s) so the game vanishes immediately from screen & taskbar
+        # 4. Capture EWMH _NET_WM_STATE atom names (e.g. _NET_WM_STATE_FULLSCREEN) before
+        #    withdrawing X11 windows so fullscreen state survives full reboots!
+        wm_state_names = get_window_wm_state_names(win_ids, display=self.upstream_display)
         if os.environ.get("SQR_SKIP_HIDE_WINDOW") != "1":
             hidden_count = hide_windows(win_ids, display=self.upstream_display)
             self.hidden_window_ids = list(win_ids)
@@ -1649,12 +1674,15 @@ class CriuGameSession:
         slot.suspended_at_boottime = self.suspended_at_boottime
 
         # 5b. Capture cold-boot recovery state (ephemeral /tmp & /dev/shm files, X11 protocol state,
-        #     and SteamIpcProxy TCP_REPAIR snapshot) BEFORE `criu dump` kills the process tree!
+        #     PulseAudio stream state, and SteamIpcProxy TCP_REPAIR snapshot) BEFORE `criu dump` kills
+        #     the process tree (and refresh X11/Pulse/TCP/ephemeral AFTER dump for 100% exact sync!).
         slot_dir = images_dir.parent
         ephemeral_dir = slot_dir / "ephemeral_files"
         ephemeral_manifest: Dict[str, Any] = {}
         x11_state_export: Dict[str, Any] = {}
+        pulse_state_export: Dict[str, Any] = {}
         steam_ipc_export: Dict[str, Any] = {}
+        tcp_snaps_by_fd: Dict[int, Dict[str, Any]] = {}
         try:
             ephemeral_manifest = capture_ephemeral_tree_state(
                 self.pid,
@@ -1663,7 +1691,7 @@ class CriuGameSession:
                 extra_listening_paths=list(self._frozen_layer_sockets),
             )
             x11_state_export = self.bundle.export_x11_state(allowed_inodes=proxied_inodes)
-            tcp_snaps_by_fd: Dict[int, Dict[str, Any]] = {}
+            pulse_state_export = self.bundle.export_pulse_state(allowed_inodes=proxied_inodes)
             steam_fds = self.steam_proxy.get_client_socket_fds()
             if steam_fds:
                 snap_args = ["tcp-snapshot", "--pid", str(os.getpid())]
@@ -1754,8 +1782,9 @@ class CriuGameSession:
         proc_gone = not is_pid_alive(self.pid)
 
         # CRITICAL: Re-copy ephemeral files (/dev/shm/wine-*-fsync, game.log, wineserver lock)
-        # AFTER `criu dump` atomically froze & SIGKILLed the tree so backed-up shared memory is
-        # 100% bit-for-bit synchronized with `wineserver`'s dumped heap!
+        # AND re-export X11/PulseAudio/TCP_REPAIR state AFTER `criu dump` atomically froze &
+        # SIGKILLed the tree so `client_seq`, Pulse stream indices, TCP `send_seq`/`recv_seq`,
+        # and shared memory are 100% bit-for-bit synchronized with the CRIU checkpoint!
         if ephemeral_manifest.get("files"):
             try:
                 ref_stats = refresh_ephemeral_tree_files(ephemeral_manifest, ephemeral_dir)
@@ -1766,6 +1795,26 @@ class CriuGameSession:
                 )
             except Exception as exc:
                 self._log(f"Post-dump ephemeral sync warning: {exc}")
+        try:
+            post_x11 = self.bundle.export_x11_state(allowed_inodes=proxied_inodes)
+            if post_x11.get("channels"):
+                x11_state_export = post_x11
+            post_pulse = self.bundle.export_pulse_state(allowed_inodes=proxied_inodes)
+            if post_pulse.get("channels"):
+                pulse_state_export = post_pulse
+            post_steam_fds = self.steam_proxy.get_client_socket_fds()
+            if post_steam_fds:
+                post_args = ["tcp-snapshot", "--pid", str(os.getpid())]
+                for _cid, fd_num in post_steam_fds:
+                    post_args.extend(["--fd", str(fd_num)])
+                post_snap = self.runner.run(post_args, timeout=15.0)
+                if post_snap.get("ok"):
+                    for item in post_snap.get("sockets") or []:
+                        if isinstance(item, dict) and "fd" in item and int(item.get("state", 1)) == 1:
+                            tcp_snaps_by_fd[int(item["fd"])] = item
+                steam_ipc_export = self.steam_proxy.export_state(tcp_snapshots_by_fd=tcp_snaps_by_fd)
+        except Exception as exc:
+            self._log(f"Post-dump protocol state refresh warning: {exc}")
 
         # 7. Preserve dump.log if verbose logging or debug dir enabled, then compress to NVMe
         dbg_dir_env = os.environ.get("SQR_CRIU_DEBUG_DIR")
@@ -1825,11 +1874,13 @@ class CriuGameSession:
                 "had_unproxied_sockets": self.had_unproxied_sockets,
                 "used_tcp_close_fallback": self.used_tcp_close_fallback,
                 "hidden_window_ids": list(self.hidden_window_ids),
+                "wm_state_names": {str(k): list(v) for k, v in wm_state_names.items()},
                 "suspended_at_monotonic": self.suspended_at_monotonic,
                 "suspended_at_boottime": self.suspended_at_boottime,
                 "suspended_at_wall": self.suspended_at_wall,
                 "game_on_microsd": self.game_on_microsd,
                 "x11_state": x11_state_export,
+                "pulse_state": pulse_state_export,
                 "steam_ipc_state": steam_ipc_export,
                 "ephemeral_manifest": ephemeral_manifest,
             }
@@ -1838,9 +1889,12 @@ class CriuGameSession:
             tmp_rb.write_text(json.dumps(reboot_state), encoding="utf-8")
             os.replace(tmp_rb, reboot_path)
             slot.cold_boot_capable = True
+            pulse_ch_cnt = len(pulse_state_export.get("channels") or [])
+            pulse_st_cnt = sum(len(c.get("streams") or []) for c in (pulse_state_export.get("channels") or []))
             self._log(
                 f"Saved cold-boot recovery manifest (x11_ch={len(x11_state_export.get('channels') or [])}, "
                 f"x11_wins={len(x11_state_export.get('windows') or [])}, "
+                f"pulse_ch={pulse_ch_cnt}, pulse_streams={pulse_st_cnt}, "
                 f"steam_tcp={len(steam_ipc_export.get('channels') or [])}, "
                 f"ephemeral_files={len(ephemeral_manifest.get('files') or [])})"
             )
@@ -2114,12 +2168,17 @@ class CriuGameSession:
 
         # 3. Start GameProxyBundle at exact saved proxy_dir & X11 proxy display number
         pref_disp_num = rb.get("proxy_display_num")
+        live_gs_wl = (
+            live_env.get("GAMESCOPE_WAYLAND_DISPLAY")
+            or str(rb.get("upstream_gamescope_wayland") or "")
+        ).strip()
         sess.bundle = GameProxyBundle(
             session_dir=Path(str(rb.get("proxy_dir") or (session_dir / "proxies"))),
             uid=sess.uid,
             upstream_display=up_display,
             upstream_wayland=up_wayland,
             xauthority=live_env.get("XAUTHORITY"),
+            upstream_gamescope_wayland=live_gs_wl,
         )
         proxy_env = sess.bundle.start(
             preferred_x11_display_num=int(pref_disp_num) if pref_disp_num is not None else None
@@ -2145,7 +2204,30 @@ class CriuGameSession:
                 os.chmod(remap_file, 0o644)
 
         old_hidden = [int(w) for w in (rb.get("hidden_window_ids") or [])]
-        sess.hidden_window_ids = [int(window_remap.get(w, w)) for w in old_hidden]
+        merged_wins: List[int] = [int(window_remap.get(w, w)) for w in old_hidden]
+        x11_prx = sess.bundle.proxies.get("x11")
+        if x11_prx is not None and hasattr(x11_prx, "get_mapped_top_level_windows"):
+            for tw in x11_prx.get_mapped_top_level_windows():
+                if tw not in merged_wins:
+                    merged_wins.append(tw)
+        sess.hidden_window_ids = merged_wins
+        raw_wm_states = rb.get("wm_state_names") or {}
+        sess.saved_wm_state_names = {
+            int(window_remap.get(int(k), int(k))): [str(nm) for nm in v]
+            for k, v in raw_wm_states.items()
+            if str(k).isdigit() and isinstance(v, list)
+        }
+        sess._is_cold_boot_resume = True
+
+        # 4b. Reconnect & replay PulseAudio streams onto new boot's pipewire-pulse server
+        #     so winepulse.drv / FMOD / OpenAL resume live audio cleanly without PA_CONTEXT_FAILED!
+        pulse_state = rb.get("pulse_state") or {}
+        if pulse_state.get("channels"):
+            pa_rec = sess.bundle.cold_reconnect_pulse(pulse_state)
+            sess._log(
+                f"Cold-boot PulseAudio reconnect complete: channels={pa_rec.get('channels', 0)}/"
+                f"{len(pulse_state.get('channels') or [])}, streams={pa_rec.get('streams', 0)}"
+            )
 
         # 5. Reconstruct SteamIpcProxy loopback TCP sockets via kernel TCP_REPAIR
         steam_state = rb.get("steam_ipc_state") or {}
@@ -2555,8 +2637,16 @@ class CriuGameSession:
         shown_wins = list(self.hidden_window_ids)
         if not shown_wins:
             shown_wins = find_windows_for_pid(self.pid, display=self.upstream_display, extra_pids=[self.ns_pid])
-        show_windows(shown_wins, display=self.upstream_display)
+        show_windows(
+            shown_wins,
+            display=self.upstream_display,
+            wm_state_names=self.saved_wm_state_names or None,
+            force_input_focus=self._is_cold_boot_resume,
+        )
         self.hidden_window_ids = []
+        self.saved_wm_state_names = {}
+        self._is_cold_boot_resume = False
+        self._stall_bt_captured = False
 
         # 8. Measure exact Warm-Up time to the first genuine post-resume rendered frame!
         baseline_frames = th.layer_status.present_count
