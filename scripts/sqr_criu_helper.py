@@ -124,14 +124,28 @@ def _cmd_launch(args: argparse.Namespace) -> int:
     meta_file = Path(tempfile.mktemp(prefix="sqr-launch-meta-", dir="/tmp"))
 
     # Outer mount ns unmounts /sys/kernel/tracing FIRST, then execs into a fresh PID ns
-    # with --mount-proc so PID 1 = bash reaper and PID 2 = target game!
+    # with --mount-proc so PID 1 = bash reaper and PID 2 = target game (marked PR_SET_CHILD_SUBREAPER
+    # so Proton's wineserver, services.exe, and the Windows game .exe all reparent into --tree 2,
+    # and given its own child CLONE_NEWIPC namespace so CRIU dumps/restores SysV shmem cleanly!).
+    subreaper_trampoline = (
+        "import ctypes, os, sys; "
+        "uid, gid = sys.argv[1], sys.argv[2]; "
+        "os.setsid(); "
+        'libc = ctypes.CDLL("libc.so.6"); '
+        "libc.prctl(36, 1, 0, 0, 0); "
+        "libc.unshare(0x08000000); "
+        'os.execvp("setpriv", ["setpriv", f"--reuid={uid}", f"--regid={gid}", "--init-groups", "--", *sys.argv[3:]])'
+    )
     inner_pidns_script = (
-        'workdir="$1"; logfile="$2"; uid="$3"; gid="$4"; meta="$5"; shift 5; '
+        'workdir="$1"; logfile="$2"; uid="$3"; gid="$4"; meta="$5"; tramp="$6"; shift 6; '
         'cd "$workdir"; '
-        'setsid setpriv --reuid="$uid" --regid="$gid" --init-groups -- "$@" </dev/null >"$logfile" 2>&1 & '
+        'python3 -c "$tramp" "$uid" "$gid" "$@" </dev/null >"$logfile" 2>&1 & '
         'child=$!; '
         'echo "$child" > "$meta"; '
-        'wait "$child"'
+        'wait "$child"; '
+        'for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do '
+        '  pgrep -x criu >/dev/null 2>&1 || break; sleep 0.05; '
+        'done'
     )
 
     outer_script = (
@@ -156,6 +170,7 @@ def _cmd_launch(args: argparse.Namespace) -> int:
             str(args.uid),
             str(args.gid),
             str(meta_file),
+            subreaper_trampoline,
             *cmd_args,
         ],
         env=child_env,
@@ -314,6 +329,26 @@ def _cmd_restore(args: argparse.Namespace) -> int:
             for ino, fd in zip(inodes, received_fds):
                 inherit_args.extend(["--inherit-fd", f"fd[{fd}]:socket:[{ino}]"])
 
+        for dev_spec in args.external_dev or []:
+            parts = dev_spec.split(":", 3)
+            if len(parts) != 4:
+                continue
+            mnt_id_s, ino_s, flags_s, dev_path = parts
+            orig_flags = int(flags_s)
+            open_mode = orig_flags & (os.O_RDONLY | os.O_WRONLY | os.O_RDWR)
+            if orig_flags & os.O_NONBLOCK:
+                open_mode |= os.O_NONBLOCK
+            try:
+                dfd = os.open(dev_path, open_mode)
+            except OSError:
+                try:
+                    dfd = os.open(dev_path, os.O_RDONLY | os.O_NONBLOCK)
+                except OSError:
+                    dfd = os.open("/dev/null", os.O_RDWR)
+            os.set_inheritable(dfd, True)
+            received_fds.append(dfd)
+            inherit_args.extend(["--inherit-fd", f"fd[{dfd}]:file[{int(mnt_id_s):x}:{int(ino_s):x}]"])
+
         extra_flags = ["--shell-job", "--file-locks", "--tcp-established", "--restore-detached"]
         if args.ext_unix_sk:
             extra_flags.append("--ext-unix-sk")
@@ -334,7 +369,10 @@ def _cmd_restore(args: argparse.Namespace) -> int:
             'rc=$?; '
             'echo "$rc" > "$rcfile"; '
             'if [ "$rc" -ne 0 ]; then exit "$rc"; fi; '
-            'while kill -0 "$nspid" 2>/dev/null; do sleep 0.5; done'
+            'while kill -0 "$nspid" 2>/dev/null; do sleep 0.5; done; '
+            'for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do '
+            '  pgrep -x criu >/dev/null 2>&1 || break; sleep 0.05; '
+            'done'
         )
 
         if offset_sec != 0:
@@ -486,6 +524,20 @@ def _cmd_diag(args: argparse.Namespace) -> int:
         out["wchan"] = Path(f"/proc/{pid}/wchan").read_text(encoding="utf-8", errors="replace").strip()
     except OSError:
         pass
+    if getattr(args, "bt", False):
+        g = subprocess.run(
+            ["gdb", "-batch", "-ex", "thread apply all bt 12", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=25,
+        )
+        matched = []
+        for blk in g.stdout.split("\nThread "):
+            if any(k in blk for k in ("dxvk-", "UnityGfx", "VkLayer", "vkWait", "vkAcquire", "vkQueue", "winevulkan", "xcb")):
+                matched.append("Thread " + blk[:1600])
+        out["bt"] = matched
+        if g.stderr.strip():
+            out["gdb_stderr"] = g.stderr[-400:]
     try:
         out["kstack"] = Path(f"/proc/{pid}/stack").read_text(encoding="utf-8", errors="replace").splitlines()[:15]
     except OSError:
@@ -523,11 +575,13 @@ def main() -> int:
     p_restore.add_argument("--ns-pid", type=int, default=2)
     p_restore.add_argument("--fd-handoff", default=None)
     p_restore.add_argument("--ext-unix-sk", action="store_true")
+    p_restore.add_argument("--external-dev", action="append", default=[])
     p_restore.add_argument("--chown-uid", type=int, default=None)
     p_restore.add_argument("--chown-gid", type=int, default=None)
 
     p_diag = sub.add_parser("diag", help="Read-only syscall/wchan/fd diagnostic for a process")
     p_diag.add_argument("--pid", type=int, required=True)
+    p_diag.add_argument("--bt", action="store_true")
 
     args = parser.parse_args()
     if args.action == "launch":

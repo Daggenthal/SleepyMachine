@@ -44,6 +44,39 @@ from quick_resume_daemon.snapshot_store import SnapshotStore  # noqa: E402
 _AUTO_ZINK_APPIDS = {"413150"}  # Stardew Valley
 
 
+def _unwrap_for_criu(cmd: List[str]) -> tuple[List[str], bool]:
+    """Strip Steam's reaper / steam-launch-wrapper / pressure-vessel (srt-bwrap) for CRIU.
+
+    CRIU cannot checkpoint a nested unprivileged user namespace (`srt-bwrap`), and
+    `reaper` / `steam-launch-wrapper` only duplicate lifecycle supervision that
+    `sleepymachine-wrap` + `SteamIpcProxy` already handle cleanly. Steam's full
+    environment (`LD_PRELOAD` Steam Overlay, Steam Input, Steam Game Recording,
+    `STEAM_COMPAT_*`) is preserved intact.
+    """
+    if os.environ.get("SQR_KEEP_BWRAP") == "1":
+        return list(cmd), any(Path(a).name == "proton" for a in cmd)
+
+    # Proton: jump straight to `<Proton>/proton waitforexitandrun <game.exe> ...`
+    for idx, arg in enumerate(cmd):
+        if Path(arg).name == "proton" and Path(arg).is_file():
+            return list(cmd[idx:]), True
+
+    # Native Linux: strip leading `reaper ... --` and `steam-launch-wrapper --` wrappers
+    # (and `SteamLinuxRuntime*/_v2-entry-point ... --` if present)
+    out = list(cmd)
+    for _ in range(4):
+        if not out:
+            break
+        head = Path(out[0]).name
+        if head in ("reaper", "steam-launch-wrapper", "_v2-entry-point", "run") and "--" in out:
+            sep = out.index("--")
+            if sep + 1 < len(out):
+                out = out[sep + 1 :]
+                continue
+        break
+    return out, False
+
+
 def _exec_untouched(cmd: List[str]) -> int:
     os.execvp(cmd[0], cmd)
     return 127
@@ -94,11 +127,40 @@ def _serve_session(spec_path: Path) -> int:
         # while allowing CriuGameSession to override proxies + prepend libsqr_steam_shim.so
         for k, v in extra_env.items():
             os.environ[k] = v
+        os.environ.setdefault("DXVK_LOG_LEVEL", "warn")
+        os.environ.setdefault("DXVK_LOG_PATH", "none")
+        if Path("/tmp/sqr-wine-debug").exists():
+            os.environ["WINEDEBUG"] = "+err,+seh"
 
-        session.launch(cmd=cmd, use_zink=use_zink, wait_ipc_timeout=35.0)
+        launch_cmd, is_proton = _unwrap_for_criu(cmd)
+        if is_proton:
+            # CRIU natively checkpoints fsync (futex/shm) & esync (eventfd), but Linux 6.14+
+            # /dev/ntsync char devices do not yet have a CRIU kernel dump plugin.
+            os.environ.setdefault("PROTON_NO_NTSYNC", "1")
+            # Wine's ntdll opens anon_inode:[userfaultfd] for write-watch acceleration, which
+            # CRIU cannot dump; returning EPERM via libsqr_steam_shim makes Wine fall back
+            # cleanly to standard mprotect/SIGSEGV write-watches (100% CRIU-compatible).
+            os.environ.setdefault("SQR_DISABLE_USERFAULTFD", "1")
+            # Steam's Vulkan overlay layer disables its own IPC across PID namespaces and
+            # crashes inside vkQueuePresentKHR when stacked below our layer on host Proton.
+            os.environ.setdefault("DISABLE_VK_LAYER_VALVE_steam_overlay_1", "1")
+            # Route any Wine helper (explorer.exe / xalia.exe) or OpenGL Windows game through
+            # Mesa Zink -> Vulkan so ALL /dev/dri/renderD* fds & VMAs are tracked and closed
+            # cleanly on FREEZE (DXVK/VKD3D-Proton already use Vulkan directly at zero cost).
+            if os.environ.get("SQR_USE_ZINK") != "0":
+                use_zink = True
+            _log(
+                f"Unwrapped Proton from pressure-vessel/srt-bwrap for CRIU "
+                f"(PROTON_NO_NTSYNC=1, zink={use_zink}): {launch_cmd[0]}"
+            )
+        elif launch_cmd != cmd:
+            _log(f"Stripped Steam launcher wrapper(s) for CRIU: {launch_cmd[0]}")
 
-        # Wait up to 6s for SteamIpcProxy to register the sentinel PID with Steam
-        deadline = time.monotonic() + 6.0
+        session.launch(cmd=launch_cmd, use_zink=use_zink, wait_ipc_timeout=35.0)
+
+        # Wait up to 15s for SteamIpcProxy to register the sentinel PID with Steam
+        # (Proton games take several seconds to boot wineserver + steam.exe + Game.exe)
+        deadline = time.monotonic() + 15.0
         while session.steam_proxy.sentinel_pid == 0 and time.monotonic() < deadline:
             time.sleep(0.1)
 
@@ -117,7 +179,13 @@ def _serve_session(spec_path: Path) -> int:
         server.serve_forever()
         return 0
     except Exception as exc:
-        _log(f"ERROR: {exc}")
+        import traceback
+        tb = traceback.format_exc()
+        print(f"[sleepymachine-wrap] FATAL: {exc}\n{tb}", file=sys.stderr, flush=True)
+        try:
+            _log(f"ERROR: {exc}\n{tb}")
+        except OSError:
+            pass
         try:
             ready_file.write_text(json.dumps({"ok": False, "error": str(exc)}), encoding="utf-8")
         except OSError:
@@ -183,17 +251,46 @@ def main() -> int:
     )
     os.chmod(spec_file, 0o600)
 
-    subprocess.Popen(
-        [sys.executable, str(Path(__file__).resolve()), "--serve-session", str(spec_file)],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-        close_fds=True,
-    )
+    # Spawn session host in its own independent `systemd --user` transient service so
+    # Steam's `steam-runtime-supervisor` cgroup/subreaper NEVER kills X11Proxy / sessiond
+    # when `sleepymachine-wrap` returns 0 after handoff!
+    serve_cmd = [sys.executable, str(Path(__file__).resolve()), "--serve-session", str(spec_file)]
+    unit_name = f"sleepymachine-{app_id}-{os.getpid()}"
+    launched_via_systemd = False
+    try:
+        res_sd = subprocess.run(
+            [
+                "systemd-run",
+                "--user",
+                "--quiet",
+                "--collect",
+                f"--unit={unit_name}",
+                "--description=SleepyMachine Quick Resume Session",
+                "--",
+                *serve_cmd,
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5.0,
+        )
+        launched_via_systemd = res_sd.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        launched_via_systemd = False
 
-    # Wait until the session host has launched the game & registered the sentinel with Steam
-    deadline = time.monotonic() + 45.0
+    if not launched_via_systemd:
+        subprocess.Popen(
+            serve_cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+
+    # Wait until the session host has launched the game & opened its session control socket
+    sess_sock_path: Path | None = None
+    deadline = time.monotonic() + 55.0
     while time.monotonic() < deadline:
         if ready_file.is_file():
             try:
@@ -204,8 +301,9 @@ def main() -> int:
                 ready_file.unlink(missing_ok=True)
             except OSError:
                 pass
-            if info.get("ok"):
-                return 0
+            if info.get("ok") and info.get("sock_path"):
+                sess_sock_path = Path(info["sock_path"])
+                break
             # If CRIU session failed for any reason, transparently fall back to running directly!
             return _exec_untouched(cmd)
         time.sleep(0.1)
@@ -214,7 +312,44 @@ def main() -> int:
         ready_file.unlink(missing_ok=True)
     except OSError:
         pass
-    return 0
+
+    if sess_sock_path is None:
+        return 0
+
+    # Stay alive while the game is RUNNING so `steam-runtime-supervisor` does NOT kill our
+    # sentinel or game! Exit 0 cleanly the instant the game transitions to SUSPENDED (so Steam
+    # immediately flips to "Not Playing" with 0 fake playtime!) or CLOSED!
+    import signal as _sig
+    from quick_resume_daemon.session_server import RemoteCriuSessionClient
+
+    stop_requested = False
+
+    def _on_sig(_signo: int, _frame: object) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+
+    _sig.signal(_sig.SIGTERM, _on_sig)
+    _sig.signal(_sig.SIGINT, _on_sig)
+
+    client = RemoteCriuSessionClient(sess_sock_path, timeout=3.0)
+    while True:
+        if stop_requested:
+            try:
+                # Only terminate if the game is actively RUNNING (user clicked Stop in Steam).
+                # If state is SUSPENDING/SUSPENDED, Steam is just cleaning up after sentinel exit!
+                client.terminate(only_if_running=True)
+            except OSError:
+                pass
+            return 0
+        try:
+            st = client.get_status()
+            state = str(st.get("state") or "")
+            if state != "RUNNING":
+                # SUSPENDING / SUSPENDED on disk (handoff complete; Steam flips to Not Playing!) or CLOSED
+                return 0
+        except OSError:
+            return 0
+        time.sleep(0.25)
 
 
 if __name__ == "__main__":

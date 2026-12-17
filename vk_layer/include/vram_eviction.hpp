@@ -32,7 +32,8 @@ private:
         bool is_host_coherent = false;
     };
 
-    bool init_staging_context(DeviceData& dev, VkDeviceSize requested_size, StagingContext& ctx);
+    bool init_staging_context(
+        DeviceData& dev, VkDeviceSize requested_size, StagingContext& ctx, bool prefer_cached = false);
     void destroy_staging_context(DeviceData& dev, StagingContext& ctx);
 
     // Freeze helpers

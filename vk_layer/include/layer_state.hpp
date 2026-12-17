@@ -203,10 +203,13 @@ struct MemoryAllocationRecord {
     bool is_host_visible = false;
     bool is_host_coherent = false;
 
-    // Shadow host-RAM buffer for vkMapMemory so persistent application pointers
-    // remain valid at the exact same virtual address across FREEZE -> THAW.
+    // Shadow host-RAM buffer for vkMapMemory while frozen (or fallback if DRM aliasing fails),
+    // and zero-copy direct DRM VMA alias after THAW so cached app pointers stay at the exact
+    // same virtual address with full native hardware performance.
     bool is_mapped = false;
     void* real_mapped_ptr = nullptr;
+    void* direct_alias_ptr = nullptr;
+    size_t direct_alias_len = 0;
     void* shadow_ptr = nullptr;
     bool shadow_is_mmap = false;
     size_t shadow_mmap_len = 0;
@@ -229,6 +232,7 @@ struct SwapchainRecord {
     bool frame_acquired_in_flight = false;
     VkSemaphore last_acquire_semaphore = VK_NULL_HANDLE;
     bool trigger_out_of_date_once = false;
+    bool thawed_swapchain = false;
 };
 
 struct DeviceCreateSnapshot {
@@ -437,9 +441,10 @@ inline PfnT resolve_device_fn(DeviceData& dev, const char* name) {
     return reinterpret_cast<PfnT>(fn);
 }
 
-// Sync shadow-mapped host-visible allocations between host RAM and real GPU memory
+// Sync fallback shadow-mapped allocations and manage zero-copy direct DRM VMA aliases
 void sync_shadow_mappings_to_gpu(DeviceData& dev);
 void sync_gpu_to_shadow_mappings(DeviceData& dev);
+void unmap_direct_alias(MemoryAllocationRecord& rec);
 
 // ---------------------------------------------------------------------------
 // Instance & PhysicalDevice Hooks
@@ -720,7 +725,15 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkGetSwapchainImagesKHR(
 VKAPI_ATTR VkResult VKAPI_CALL hook_vkAcquireNextImageKHR(
     VkDevice device, VkSwapchainKHR swapchain, uint64_t timeout, VkSemaphore semaphore,
     VkFence fence, uint32_t* pImageIndex);
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkAcquireNextImage2KHR(
+    VkDevice device, const VkAcquireNextImageInfoKHR* pAcquireInfo, uint32_t* pImageIndex);
 VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(
     VkQueue queue, const VkPresentInfoKHR* pPresentInfo);
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkReleaseSwapchainImagesKHR(
+    VkDevice device, const VkReleaseSwapchainImagesInfoEXT* pReleaseInfo);
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkWaitForPresentKHR(
+    VkDevice device, VkSwapchainKHR swapchain, uint64_t presentId, uint64_t timeout);
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkWaitForPresent2KHR(
+    VkDevice device, VkSwapchainKHR swapchain, const void* pPresentWait2Info);
 
 } // namespace sqr

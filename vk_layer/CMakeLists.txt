@@ -122,6 +122,21 @@ target_compile_options(sqr_steam_shim
         -Wextra
 )
 
+add_library(sqr_dev_plugin SHARED
+    src/sqr_dev_plugin.c
+)
+
+set_target_properties(sqr_dev_plugin PROPERTIES
+    PREFIX ""
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/criu_plugins"
+)
+
+target_compile_options(sqr_dev_plugin
+    PRIVATE
+        -Wall
+        -Wextra
+)
+
 set_target_properties(sqr_steam_shim PROPERTIES
     OUTPUT_NAME "sqr_steam_shim"
 )

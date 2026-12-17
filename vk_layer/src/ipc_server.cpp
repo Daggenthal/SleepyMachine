@@ -87,6 +87,12 @@ IpcServer::~IpcServer() {
 }
 
 std::string IpcServer::resolve_socket_path() {
+    const char* sock_dir = std::getenv("STEAM_QUICK_RESUME_SOCK_DIR");
+    if (sock_dir && sock_dir[0] != '\0') {
+        pid_t pid = getpid();
+        return std::string(sock_dir) + "/layer-" + std::to_string(pid) + ".sock";
+    }
+
     const char* explicit_path = std::getenv("STEAM_QUICK_RESUME_SOCK");
     if (explicit_path && explicit_path[0] != '\0') {
         return std::string(explicit_path);
@@ -104,8 +110,11 @@ std::string IpcServer::resolve_socket_path() {
 }
 
 void IpcServer::install_signal_handlers() {
-    const char* disable_sig = std::getenv("STEAM_QUICK_RESUME_NO_SIGNALS");
-    if (disable_sig && std::strcmp(disable_sig, "1") == 0) {
+    // Wine/Proton, Unity, Mono, and .NET GC use SIGUSR1/SIGUSR2 internally (e.g., Wine
+    // SuspendThread). Installing SIGUSR1/SIGUSR2 handlers by default steals Wine's signals
+    // and freezes Proton games on startup! Only opt-in when explicitly requested.
+    const char* enable_sig = std::getenv("STEAM_QUICK_RESUME_ENABLE_SIGNALS");
+    if (!enable_sig || std::strcmp(enable_sig, "1") != 0) {
         return;
     }
 

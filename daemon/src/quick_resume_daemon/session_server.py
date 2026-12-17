@@ -79,6 +79,8 @@ class CriuSessionServer:
         # Reconcile RUNNING state if the game exited on its own
         if self.session.state == "RUNNING" and self.session.pid > 0 and not is_pid_alive(self.session.pid):
             self.session.terminate()
+        if self.session.state == "RUNNING" and not self._op_lock.locked():
+            self.session.refresh_primary_layer_socket()
         return {
             "ok": True,
             "session_id": self.session_id,
@@ -141,7 +143,11 @@ class CriuSessionServer:
                 return payload
 
         if cmd == "TERMINATE":
+            if req.get("only_if_running") and self.session.state != "RUNNING":
+                return {"ok": True, "message": f"Ignored terminate while state={self.session.state}"}
             with self._op_lock:
+                if req.get("only_if_running") and self.session.state != "RUNNING":
+                    return {"ok": True, "message": f"Ignored terminate while state={self.session.state}"}
                 self.session.terminate()
             self._stop_event.set()
             return {"ok": True, "message": f"Terminated {self.session.title}"}
@@ -166,8 +172,10 @@ class CriuSessionServer:
                 # Exit cleanly once the wrapped game has closed on its own (skip check mid-SUSPEND/RESUME!)
                 if not self._op_lock.locked():
                     if self.session.state == "CLOSED":
+                        self.session._log("Session server stopping: session.state == CLOSED")
                         break
                     if self.session.state == "RUNNING" and self.session.pid > 0 and not is_pid_alive(self.session.pid):
+                        self.session._log(f"Session server stopping: game host PID {self.session.pid} exited")
                         self.session.terminate()
                         break
 
@@ -182,12 +190,26 @@ class CriuSessionServer:
                     try:
                         req = _recv_json_line(c, timeout=10.0)
                         if req is not None:
-                            resp = self._handle_request(req)
-                            _send_json_line(c, resp)
+                            try:
+                                resp = self._handle_request(req)
+                            except Exception as exc:
+                                import traceback
+                                resp = {
+                                    "ok": False,
+                                    "message": f"Session RPC error: {exc}",
+                                    "error_detail": traceback.format_exc(),
+                                }
+                            try:
+                                _send_json_line(c, resp)
+                            except OSError:
+                                pass
                     except OSError:
                         pass
                     finally:
-                        c.close()
+                        try:
+                            c.close()
+                        except OSError:
+                            pass
 
                 threading.Thread(target=_client_worker, args=(conn,), daemon=True).start()
         finally:
@@ -230,8 +252,11 @@ class RemoteCriuSessionClient:
     def resume(self) -> Dict[str, Any]:
         return self._call({"cmd": "RESUME"}, timeout=120.0)
 
-    def terminate(self) -> Dict[str, Any]:
-        return self._call({"cmd": "TERMINATE"}, timeout=10.0)
+    def terminate(self, only_if_running: bool = False) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {"cmd": "TERMINATE"}
+        if only_if_running:
+            payload["only_if_running"] = True
+        return self._call(payload, timeout=10.0)
 
 
 def discover_remote_sessions(sock_dir: Path = SESSION_SOCK_DIR) -> List[Dict[str, Any]]:
@@ -242,7 +267,7 @@ def discover_remote_sessions(sock_dir: Path = SESSION_SOCK_DIR) -> List[Dict[str
     for sock_file in sorted(sock_dir.glob("*.sock")):
         try:
             st = RemoteCriuSessionClient(sock_file, timeout=1.0).get_status()
-            if st.get("ok") and st.get("state") in ("RUNNING", "SUSPENDED"):
+            if st.get("ok") and st.get("state") in ("RUNNING", "SUSPENDING", "SUSPENDED"):
                 results.append(st)
         except OSError:
             # Stale socket from a crashed/killed process — clean up

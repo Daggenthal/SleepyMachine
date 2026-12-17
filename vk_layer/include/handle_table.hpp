@@ -372,6 +372,7 @@ struct FenceRecord {
     VkFence real_handle = VK_NULL_HANDLE;
     VkFenceCreateFlags create_flags = 0;
     bool signaled_at_freeze = false;
+    bool used_as_present_fence = false;
 };
 
 struct SemaphoreRecord {

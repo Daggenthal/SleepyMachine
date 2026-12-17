@@ -2,8 +2,10 @@
 #include "layer_log.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <limits>
 #include <new>
@@ -100,6 +102,94 @@ bool pick_transfer_queue(DeviceData& dev, VkQueue& out_queue, uint32_t& out_fami
     return false;
 }
 
+bool alias_drm_vma_to_app_va(void* real_ptr, void* app_va, size_t len) {
+    if (!real_ptr || !app_va || len == 0) {
+        return false;
+    }
+    const size_t page_sz = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    const uintptr_t real_addr = reinterpret_cast<uintptr_t>(real_ptr);
+    const uintptr_t target_addr = reinterpret_cast<uintptr_t>(app_va);
+    if (page_sz == 0 || (real_addr % page_sz) != 0 || (target_addr % page_sz) != 0 || (len % page_sz) != 0) {
+        return false;
+    }
+
+    // 1. Locate the DRM GEM VMA backing real_ptr in /proc/self/maps
+    FILE* maps = std::fopen("/proc/self/maps", "r");
+    if (!maps) {
+        return false;
+    }
+    uintptr_t vma_start = 0;
+    uintptr_t vma_end = 0;
+    uint64_t vma_off = 0;
+    std::string vma_path;
+    char line[1024];
+    while (std::fgets(line, sizeof(line), maps)) {
+        unsigned long long s = 0, e = 0, off = 0;
+        char perms[8]{};
+        char dev[32]{};
+        unsigned long long inode = 0;
+        char path[512]{};
+        int n = std::sscanf(line, "%llx-%llx %7s %llx %31s %llu %511[^\n]", &s, &e, perms, &off, dev, &inode, path);
+        if (n >= 7 && real_addr >= static_cast<uintptr_t>(s) && real_addr < static_cast<uintptr_t>(e)) {
+            vma_start = static_cast<uintptr_t>(s);
+            vma_end = static_cast<uintptr_t>(e);
+            vma_off = static_cast<uint64_t>(off);
+            vma_path = path;
+            break;
+        }
+    }
+    std::fclose(maps);
+
+    if (vma_path.rfind("/dev/dri/", 0) != 0 || (vma_end - real_addr) < len) {
+        return false;
+    }
+
+    const off_t map_off = static_cast<off_t>(vma_off + (real_addr - vma_start));
+
+    // 2. Find the open DRM fd that owns this GEM BO (probe safely WITHOUT MAP_FIXED first!)
+    DIR* dir = opendir("/proc/self/fd");
+    if (!dir) {
+        return false;
+    }
+    int owning_fd = -1;
+    struct dirent* ent = nullptr;
+    while ((ent = readdir(dir)) != nullptr) {
+        if (ent->d_name[0] < '0' || ent->d_name[0] > '9') {
+            continue;
+        }
+        int fd = std::atoi(ent->d_name);
+        if (fd < 0) {
+            continue;
+        }
+        char fd_link[64];
+        char target[512];
+        std::snprintf(fd_link, sizeof(fd_link), "/proc/self/fd/%d", fd);
+        ssize_t n = readlink(fd_link, target, sizeof(target) - 1);
+        if (n <= 0) {
+            continue;
+        }
+        target[n] = '\0';
+        if (vma_path != target) {
+            continue;
+        }
+        void* probe = mmap(nullptr, page_sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, map_off);
+        if (probe != MAP_FAILED) {
+            munmap(probe, page_sz);
+            owning_fd = fd;
+            break;
+        }
+    }
+    closedir(dir);
+
+    if (owning_fd < 0) {
+        return false;
+    }
+
+    // 3. Atomically replace anonymous host RAM at app_va with a zero-copy direct DRM GEM alias!
+    void* aliased = mmap(app_va, len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, owning_fd, map_off);
+    return aliased == app_va;
+}
+
 } // namespace
 
 VramEvictionController& VramEvictionController::instance() {
@@ -110,7 +200,8 @@ VramEvictionController& VramEvictionController::instance() {
 bool VramEvictionController::init_staging_context(
     DeviceData& dev,
     VkDeviceSize requested_size,
-    StagingContext& ctx) {
+    StagingContext& ctx,
+    bool prefer_cached) {
     if (!dev.dispatch.CreateBuffer || !dev.dispatch.GetBufferMemoryRequirements ||
         !dev.dispatch.AllocateMemory || !dev.dispatch.BindBufferMemory ||
         !dev.dispatch.MapMemory || !dev.dispatch.CreateCommandPool ||
@@ -147,11 +238,16 @@ bool VramEvictionController::init_staging_context(
 
     uint32_t mem_type_idx = 0;
     VkMemoryPropertyFlags mem_flags = 0;
+    VkMemoryPropertyFlags preferred_flags =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    if (prefer_cached) {
+        preferred_flags |= VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    }
     if (!find_memory_type(
             dev.memory_properties,
             mem_reqs.memoryTypeBits,
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            preferred_flags,
             mem_type_idx,
             mem_flags)) {
         SQR_LOG_ERROR("No HOST_VISIBLE memory type available for VRAM staging buffer");
@@ -284,12 +380,14 @@ sqr_ipc_status_t VramEvictionController::freeze(LayerRuntime& runtime) {
             if (dev->dispatch.GetFenceStatus) {
                 for (auto& [_, frec] : dev->fences) {
                     frec.signaled_at_freeze =
+                        frec.used_as_present_fence ||
                         (dev->dispatch.GetFenceStatus(dev->real_device, frec.real_handle) == VK_SUCCESS);
                 }
             }
             for (auto& [_, srec] : dev->swapchains) {
+                srec.thawed_swapchain = true;
+                srec.trigger_out_of_date_once = true;
                 if (srec.frame_acquired_in_flight) {
-                    srec.trigger_out_of_date_once = true;
                     auto sem_it = dev->semaphores.find(srec.last_acquire_semaphore);
                     if (sem_it != dev->semaphores.end()) {
                         sem_it->second.acquired_pending = true;
@@ -332,17 +430,31 @@ sqr_ipc_status_t VramEvictionController::freeze(LayerRuntime& runtime) {
 sqr_ipc_status_t VramEvictionController::evict_device_memory(DeviceData& dev) {
     std::lock_guard<std::mutex> lock(dev.state_mutex);
 
-    VkDeviceSize max_device_local_size = 0;
+    VkDeviceSize max_dma_evict_size = 0;
+    auto should_dma_evict = [](const MemoryAllocationRecord& rec) -> bool {
+        if (!rec.is_host_visible) {
+            return true;
+        }
+        // Uncached write-combined HOST_VISIBLE memory (e.g. Resizable BAR VRAM or WC GTT) is
+        // 20-50x slower for CPU memcpy reads than GPU DMA -> HOST_CACHED staging buffer!
+        if ((rec.property_flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) == 0 &&
+            rec.is_host_coherent &&
+            !(rec.is_mapped && rec.shadow_ptr) &&
+            rec.size >= 256ull * 1024ull) {
+            return true;
+        }
+        return false;
+    };
     for (const auto& [_, rec] : dev.allocations) {
-        if (!rec.is_host_visible && rec.size > max_device_local_size) {
-            max_device_local_size = rec.size;
+        if (should_dma_evict(rec) && rec.size > max_dma_evict_size) {
+            max_dma_evict_size = rec.size;
         }
     }
 
     StagingContext staging{};
     bool has_staging = false;
-    if (max_device_local_size > 0) {
-        has_staging = init_staging_context(dev, max_device_local_size, staging);
+    if (max_dma_evict_size > 0) {
+        has_staging = init_staging_context(dev, max_dma_evict_size, staging, /*prefer_cached=*/true);
         if (!has_staging) {
             return SQR_STATUS_ERR_VULKAN;
         }
@@ -359,12 +471,19 @@ sqr_ipc_status_t VramEvictionController::evict_device_memory(DeviceData& dev) {
         }
 
         sqr_ipc_status_t status = SQR_STATUS_OK;
-        if (rec.is_host_visible) {
+        if (should_dma_evict(rec)) {
+            status = evict_device_local_allocation(dev, staging, rec);
+            if (status == SQR_STATUS_OK && rec.is_host_visible && rec.host_backup.size() < rec.size) {
+                // Fallback to direct CPU map if buffer aliasing didn't match this memory type
+                status = evict_host_visible_allocation(dev, rec);
+            }
+            if (status == SQR_STATUS_OK) {
+                if (rec.is_host_visible) ++host_vis_count;
+                else ++dev_local_count;
+            }
+        } else {
             status = evict_host_visible_allocation(dev, rec);
             if (status == SQR_STATUS_OK) ++host_vis_count;
-        } else {
-            status = evict_device_local_allocation(dev, staging, rec);
-            if (status == SQR_STATUS_OK) ++dev_local_count;
         }
 
         if (status != SQR_STATUS_OK) {
@@ -827,13 +946,16 @@ void VramEvictionController::teardown_device_for_criu(DeviceData& dev) {
 
     if (dev.dispatch.FreeMemory) {
         for (auto& [_, rec] : dev.allocations) {
-            if (rec.is_mapped && !rec.shadow_ptr && rec.real_mapped_ptr && rec.size > 0) {
-                uintptr_t addr = reinterpret_cast<uintptr_t>(rec.real_mapped_ptr);
+            void* app_va = rec.direct_alias_ptr ? rec.direct_alias_ptr
+                                                : (!rec.shadow_ptr ? rec.real_mapped_ptr : nullptr);
+            if (rec.is_mapped && app_va && rec.size > 0) {
+                uintptr_t addr = reinterpret_cast<uintptr_t>(app_va);
                 if ((addr % page_sz) == 0) {
                     size_t aligned = ((static_cast<size_t>(rec.size) + page_sz - 1) / page_sz) * page_sz;
-                    pins.push_back({&rec, rec.real_mapped_ptr, aligned});
+                    pins.push_back({&rec, app_va, aligned});
                 }
             }
+            unmap_direct_alias(rec);
             if (rec.real_mapped_ptr && dev.dispatch.UnmapMemory) {
                 dev.dispatch.UnmapMemory(dev.real_device, rec.real_handle);
                 rec.real_mapped_ptr = nullptr;
@@ -861,6 +983,9 @@ void VramEvictionController::teardown_device_for_criu(DeviceData& dev) {
         if (mapped == p.app_va) {
             if (!p.rec->host_backup.empty()) {
                 std::memcpy(mapped, p.rec->host_backup.data(), std::min(p.rec->host_backup.size(), p.mmap_len));
+                // Avoid dumping two copies of persistently-mapped buffers in the CRIU image
+                p.rec->host_backup.clear();
+                p.rec->host_backup.shrink_to_fit();
             }
             p.rec->shadow_ptr = mapped;
             p.rec->shadow_is_mmap = true;
@@ -1496,6 +1621,8 @@ sqr_ipc_status_t VramEvictionController::restore_device(
     bool has_staging = init_staging_context(dev, std::max<VkDeviceSize>(max_upload_size, 4096), staging);
 
     uint64_t uploaded_bytes = 0;
+    uint32_t direct_aliased_count = 0;
+    uint32_t persistent_mapped_count = 0;
     for (auto& [_, rec] : dev.allocations) {
         if (rec.is_host_visible) {
             void* ptr = nullptr;
@@ -1518,6 +1645,19 @@ sqr_ipc_status_t VramEvictionController::restore_device(
                 }
                 if (rec.is_mapped) {
                     rec.real_mapped_ptr = ptr;
+                    ++persistent_mapped_count;
+                    if (rec.shadow_ptr && rec.shadow_is_mmap && rec.shadow_mmap_len > 0) {
+                        void* app_va = rec.shadow_ptr;
+                        size_t map_len = rec.shadow_mmap_len;
+                        if (alias_drm_vma_to_app_va(ptr, app_va, map_len)) {
+                            rec.direct_alias_ptr = app_va;
+                            rec.direct_alias_len = map_len;
+                            rec.shadow_ptr = nullptr;
+                            rec.shadow_is_mmap = false;
+                            rec.shadow_mmap_len = 0;
+                            ++direct_aliased_count;
+                        }
+                    }
                 } else {
                     dev.dispatch.UnmapMemory(new_dev, rec.real_handle);
                     rec.real_mapped_ptr = nullptr;
@@ -1534,6 +1674,10 @@ sqr_ipc_status_t VramEvictionController::restore_device(
         rec.evicted = false;
         rec.host_backup.clear();
         rec.host_backup.shrink_to_fit();
+    }
+    if (persistent_mapped_count > 0) {
+        SQR_LOG_INFO("THAW: zero-copy direct DRM aliased %u/%u persistent GPU mappings at exact app VAs",
+                     direct_aliased_count, persistent_mapped_count);
     }
 
     if (has_staging) {
@@ -1810,6 +1954,13 @@ sqr_ipc_status_t VramEvictionController::restore_device(
             cpci.flags = prec.flags & ~VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
             cpci.stage = stages[0];
             cpci.layout = translate_handle(dev.pipeline_layouts, prec.layout);
+            VkPipelineCreateFlags2CreateInfoKHR cflags2{};
+            if (prec.has_flags2) {
+                cflags2.sType = VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR;
+                cflags2.flags = prec.flags2 & ~static_cast<VkPipelineCreateFlags2KHR>(
+                                                  VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT);
+                cpci.pNext = &cflags2;
+            }
             res = dev.dispatch.CreateComputePipelines(new_dev, real_cache, 1, &cpci, nullptr, &prec.real_handle);
             for (auto m : temp_shader_modules) {
                 dev.dispatch.DestroyShaderModule(new_dev, m, nullptr);

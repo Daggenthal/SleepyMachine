@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <shared_mutex>
 #include <sys/mman.h>
@@ -83,11 +84,21 @@ void free_shadow_buffer(MemoryAllocationRecord& rec) {
     rec.shadow_mmap_len = 0;
 }
 
+void unmap_direct_alias(MemoryAllocationRecord& rec) {
+    if (rec.direct_alias_ptr && rec.direct_alias_len > 0) {
+        munmap(rec.direct_alias_ptr, rec.direct_alias_len);
+        rec.direct_alias_ptr = nullptr;
+        rec.direct_alias_len = 0;
+    }
+}
+
 void sync_shadow_mappings_to_gpu(DeviceData& dev) {
     std::lock_guard<std::mutex> lock(dev.state_mutex);
     if (dev.torn_down_for_freeze) {
         return;
     }
+    // Fast-path: when all post-thaw persistent maps are zero-copy DRM-aliased,
+    // rec.shadow_ptr is nullptr and this loop is an immediate no-op!
     for (auto& [_, rec] : dev.allocations) {
         if (!rec.is_mapped || !rec.shadow_ptr || !rec.real_mapped_ptr || rec.size == 0) {
             continue;
@@ -1417,6 +1428,7 @@ VKAPI_ATTR void VKAPI_CALL hook_vkFreeMemory(
         auto it = dev.allocations.find(memory);
         if (it != dev.allocations.end()) {
             real_mem = it->second.real_handle;
+            unmap_direct_alias(it->second);
             if (it->second.real_mapped_ptr && dev.dispatch.UnmapMemory && !dev.torn_down_for_freeze) {
                 dev.dispatch.UnmapMemory(wdev->real, real_mem);
                 it->second.real_mapped_ptr = nullptr;
@@ -1460,7 +1472,8 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkMapMemory(
     rec.mapped_offset = offset;
     rec.mapped_size = (size == VK_WHOLE_SIZE) ? (rec.size - offset) : size;
     if (ppData) {
-        void* base = rec.shadow_ptr ? rec.shadow_ptr : rec.real_mapped_ptr;
+        void* base = rec.direct_alias_ptr ? rec.direct_alias_ptr
+                                          : (rec.shadow_ptr ? rec.shadow_ptr : rec.real_mapped_ptr);
         *ppData = static_cast<uint8_t*>(base) + offset;
     }
     return VK_SUCCESS;
@@ -1481,6 +1494,7 @@ VKAPI_ATTR void VKAPI_CALL hook_vkUnmapMemory(VkDevice device, VkDeviceMemory me
     }
 
     auto& rec = it->second;
+    unmap_direct_alias(rec);
     if (rec.real_mapped_ptr && !dev.torn_down_for_freeze) {
         if (rec.shadow_ptr) {
             std::memcpy(rec.real_mapped_ptr, rec.shadow_ptr, static_cast<size_t>(rec.size));
@@ -2363,6 +2377,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateGraphicsPipelines(
     std::vector<std::vector<VkPipelineShaderStageCreateInfo>> stages_vec(createInfoCount);
     std::vector<VkPipelineLibraryCreateInfoKHR> lib_infos(createInfoCount);
     std::vector<std::vector<VkPipeline>> lib_pipes(createInfoCount);
+    std::vector<std::vector<std::vector<uint8_t>>> pnext_storage(createInfoCount);
     {
         std::lock_guard<std::mutex> lock(dev.state_mutex);
         real_cache = translate_handle(dev.pipeline_caches, pipelineCache);
@@ -2384,20 +2399,93 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateGraphicsPipelines(
             } else {
                 translated[i].pStages = nullptr;
             }
-            // Translate VkPipelineLibraryCreateInfoKHR::pLibraries if present at head of pNext
-            if (pCreateInfos[i].pNext &&
-                static_cast<const VkBaseInStructure*>(pCreateInfos[i].pNext)->sType ==
-                    VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR) {
-                const auto* pl = static_cast<const VkPipelineLibraryCreateInfoKHR*>(pCreateInfos[i].pNext);
-                lib_infos[i] = *pl;
-                if (pl->pLibraries && pl->libraryCount > 0) {
-                    lib_pipes[i].resize(pl->libraryCount);
-                    for (uint32_t l = 0; l < pl->libraryCount; ++l) {
-                        lib_pipes[i][l] = translate_handle(dev.pipelines, pl->pLibraries[l]);
+            // Translate VkPipelineLibraryCreateInfoKHR::pLibraries ANYWHERE in the pNext chain
+            // (DXVK commonly chains VkPipelineCreateFlags2CreateInfoKHR / VkPipelineRenderingCreateInfo
+            // / VkGraphicsPipelineLibraryCreateInfoEXT ahead of VkPipelineLibraryCreateInfoKHR).
+            std::vector<const VkBaseInStructure*> before;
+            const VkPipelineLibraryCreateInfoKHR* orig_pl = nullptr;
+            {
+                const auto* cur = static_cast<const VkBaseInStructure*>(pCreateInfos[i].pNext);
+                while (cur) {
+                    if (cur->sType == VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR) {
+                        orig_pl = reinterpret_cast<const VkPipelineLibraryCreateInfoKHR*>(cur);
+                        break;
+                    }
+                    before.push_back(cur);
+                    cur = cur->pNext;
+                }
+            }
+            if (orig_pl) {
+                lib_infos[i] = *orig_pl;
+                if (orig_pl->pLibraries && orig_pl->libraryCount > 0) {
+                    lib_pipes[i].resize(orig_pl->libraryCount);
+                    for (uint32_t l = 0; l < orig_pl->libraryCount; ++l) {
+                        lib_pipes[i][l] = translate_handle(dev.pipelines, orig_pl->pLibraries[l]);
                     }
                     lib_infos[i].pLibraries = lib_pipes[i].data();
                 }
-                translated[i].pNext = &lib_infos[i];
+                if (before.empty()) {
+                    translated[i].pNext = &lib_infos[i];
+                } else {
+                    const void* tail = &lib_infos[i];
+                    bool rebuilt = true;
+                    auto& storage = pnext_storage[i];
+                    storage.reserve(before.size());
+                    for (auto it = before.rbegin(); it != before.rend(); ++it) {
+                        const auto* node = *it;
+                        size_t sz = 0;
+                        switch (node->sType) {
+                            case VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR:
+                                sz = sizeof(VkPipelineCreateFlags2CreateInfoKHR);
+                                break;
+                            case VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO:
+                                sz = sizeof(VkPipelineRenderingCreateInfo);
+                                break;
+                            case VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT:
+                                sz = sizeof(VkGraphicsPipelineLibraryCreateInfoEXT);
+                                break;
+                            case VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO:
+                                sz = sizeof(VkPipelineCreationFeedbackCreateInfo);
+                                break;
+                            case VK_STRUCTURE_TYPE_PIPELINE_ROBUSTNESS_CREATE_INFO_EXT:
+                                sz = sizeof(VkPipelineRobustnessCreateInfoEXT);
+                                break;
+                            case VK_STRUCTURE_TYPE_PIPELINE_DISCARD_RECTANGLE_STATE_CREATE_INFO_EXT:
+                                sz = sizeof(VkPipelineDiscardRectangleStateCreateInfoEXT);
+                                break;
+                            case VK_STRUCTURE_TYPE_PIPELINE_FRAGMENT_SHADING_RATE_STATE_CREATE_INFO_KHR:
+                                sz = sizeof(VkPipelineFragmentShadingRateStateCreateInfoKHR);
+                                break;
+                            case VK_STRUCTURE_TYPE_ATTACHMENT_SAMPLE_COUNT_INFO_AMD:
+                                sz = sizeof(VkAttachmentSampleCountInfoAMD);
+                                break;
+                            case VK_STRUCTURE_TYPE_MULTIVIEW_PER_VIEW_ATTRIBUTES_INFO_NVX:
+                                sz = sizeof(VkMultiviewPerViewAttributesInfoNVX);
+                                break;
+#ifdef VK_KHR_dynamic_rendering_local_read
+                            case VK_STRUCTURE_TYPE_RENDERING_INPUT_ATTACHMENT_INDEX_INFO_KHR:
+                                sz = sizeof(VkRenderingInputAttachmentIndexInfoKHR);
+                                break;
+                            case VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO_KHR:
+                                sz = sizeof(VkRenderingAttachmentLocationInfoKHR);
+                                break;
+#endif
+                            default:
+                                SQR_LOG_WARN(
+                                    "vkCreateGraphicsPipelines: unknown sType=%d before VkPipelineLibraryCreateInfoKHR",
+                                    static_cast<int>(node->sType));
+                                rebuilt = false;
+                                break;
+                        }
+                        if (!rebuilt) break;
+                        storage.emplace_back(sz);
+                        std::memcpy(storage.back().data(), node, sz);
+                        auto* out_hdr = reinterpret_cast<VkBaseOutStructure*>(storage.back().data());
+                        out_hdr->pNext = const_cast<VkBaseOutStructure*>(static_cast<const VkBaseOutStructure*>(tail));
+                        tail = out_hdr;
+                    }
+                    translated[i].pNext = rebuilt ? tail : static_cast<const void*>(&lib_infos[i]);
+                }
             }
         }
     }
@@ -2640,6 +2728,10 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateComputePipelines(
             translated[i] = pCreateInfos[i];
             translated[i].layout = translate_handle(dev.pipeline_layouts, pCreateInfos[i].layout);
             translated[i].stage.module = translate_handle(dev.shader_modules, pCreateInfos[i].stage.module);
+            if (pCreateInfos[i].basePipelineHandle != VK_NULL_HANDLE) {
+                translated[i].basePipelineHandle =
+                    translate_handle(dev.pipelines, pCreateInfos[i].basePipelineHandle);
+            }
         }
     }
     std::vector<VkPipeline> real_pipes(createInfoCount, VK_NULL_HANDLE);
@@ -2670,6 +2762,30 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateComputePipelines(
             auto sm_it = dev.shader_modules.find(ci.stage.module);
             if (sm_it != dev.shader_modules.end()) {
                 srec.spirv_code = sm_it->second.code;
+            } else if (ci.stage.pNext) {
+                const auto* snext = static_cast<const VkBaseInStructure*>(ci.stage.pNext);
+                while (snext) {
+                    if (snext->sType == VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO) {
+                        const auto* smci = reinterpret_cast<const VkShaderModuleCreateInfo*>(snext);
+                        if (smci->pCode && smci->codeSize >= sizeof(uint32_t)) {
+                            srec.spirv_code.assign(
+                                smci->pCode, smci->pCode + (smci->codeSize / sizeof(uint32_t)));
+                        }
+                        break;
+                    }
+                    snext = snext->pNext;
+                }
+            }
+            if (ci.pNext) {
+                const auto* cur = static_cast<const VkBaseInStructure*>(ci.pNext);
+                while (cur) {
+                    if (cur->sType == VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR) {
+                        const auto* f2 = reinterpret_cast<const VkPipelineCreateFlags2CreateInfoKHR*>(cur);
+                        rec.has_flags2 = true;
+                        rec.flags2 = f2->flags;
+                    }
+                    cur = cur->pNext;
+                }
             }
             srec.entry_name = ci.stage.pName ? ci.stage.pName : "main";
             if (ci.stage.pSpecializationInfo) {
@@ -3415,7 +3531,13 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkResetFences(
     {
         std::lock_guard<std::mutex> lock(dev.state_mutex);
         for (uint32_t i = 0; i < fenceCount; ++i) {
-            real_fences[i] = translate_handle(dev.fences, pFences[i]);
+            auto it = dev.fences.find(pFences[i]);
+            if (it != dev.fences.end()) {
+                it->second.used_as_present_fence = false;
+                real_fences[i] = it->second.real_handle;
+            } else {
+                real_fences[i] = pFences[i];
+            }
         }
     }
     return dev.dispatch.ResetFences(wdev->real, fenceCount, real_fences.data());
@@ -3431,7 +3553,13 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkWaitForFences(
     {
         std::lock_guard<std::mutex> lock(dev.state_mutex);
         for (uint32_t i = 0; i < fenceCount; ++i) {
-            real_fences[i] = translate_handle(dev.fences, pFences[i]);
+            auto it = dev.fences.find(pFences[i]);
+            if (it != dev.fences.end()) {
+                it->second.used_as_present_fence = false;
+                real_fences[i] = it->second.real_handle;
+            } else {
+                real_fences[i] = pFences[i];
+            }
         }
     }
     VkResult res = dev.dispatch.WaitForFences(wdev->real, fenceCount, real_fences.data(), waitAll, timeout);
@@ -3748,7 +3876,13 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkAcquireNextImageKHR(
         std::lock_guard<std::mutex> lock(dev.state_mutex);
         real_sc = translate_handle(dev.swapchains, swapchain);
         real_sem = translate_handle(dev.semaphores, semaphore);
-        real_fence = translate_handle(dev.fences, fence);
+        auto fit = dev.fences.find(fence);
+        if (fit != dev.fences.end()) {
+            fit->second.used_as_present_fence = true;
+            real_fence = fit->second.real_handle;
+        } else {
+            real_fence = fence;
+        }
         auto sit = dev.semaphores.find(semaphore);
         if (sit != dev.semaphores.end()) {
             sit->second.acquired_pending = false;
@@ -3766,6 +3900,47 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkAcquireNextImageKHR(
     return res;
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkAcquireNextImage2KHR(
+    VkDevice device, const VkAcquireNextImageInfoKHR* pAcquireInfo, uint32_t* pImageIndex) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    auto fn = resolve_device_fn<PFN_vkAcquireNextImage2KHR>(dev, "vkAcquireNextImage2KHR");
+    if (!fn) {
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    }
+    if (!pAcquireInfo) {
+        return fn(wdev->real, nullptr, pImageIndex);
+    }
+
+    VkAcquireNextImageInfoKHR translated = *pAcquireInfo;
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        translated.swapchain = translate_handle(dev.swapchains, pAcquireInfo->swapchain);
+        translated.semaphore = translate_handle(dev.semaphores, pAcquireInfo->semaphore);
+        auto fit = dev.fences.find(pAcquireInfo->fence);
+        if (fit != dev.fences.end()) {
+            fit->second.used_as_present_fence = true;
+            translated.fence = fit->second.real_handle;
+        }
+        auto sit = dev.semaphores.find(pAcquireInfo->semaphore);
+        if (sit != dev.semaphores.end()) {
+            sit->second.acquired_pending = false;
+        }
+    }
+    VkResult res = fn(wdev->real, &translated, pImageIndex);
+    if (res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR) {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        auto sc_it = dev.swapchains.find(pAcquireInfo->swapchain);
+        if (sc_it != dev.swapchains.end()) {
+            sc_it->second.frame_acquired_in_flight = true;
+            sc_it->second.last_acquire_semaphore = pAcquireInfo->semaphore;
+        }
+    }
+    return res;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(
     VkQueue queue, const VkPresentInfoKHR* pPresentInfo) {
     auto* wq = unwrap_queue(queue);
@@ -3775,6 +3950,9 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(
     VkPresentInfoKHR translated = *pPresentInfo;
     std::vector<VkSemaphore> real_sems(pPresentInfo->waitSemaphoreCount);
     std::vector<VkSwapchainKHR> real_scs(pPresentInfo->swapchainCount);
+    VkSwapchainPresentFenceInfoEXT fence_info_copy{};
+    std::vector<VkFence> real_present_fences;
+    std::vector<std::vector<uint8_t>> pnext_storage;
     bool force_out_of_date = false;
     {
         std::lock_guard<std::mutex> lock(dev.state_mutex);
@@ -3796,11 +3974,99 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(
                 real_scs[i] = app_sc;
             }
         }
+        // Translate VkSwapchainPresentFenceInfoEXT/KHR::pFences anywhere in pPresentInfo->pNext
+        std::vector<const VkBaseInStructure*> before;
+        const VkSwapchainPresentFenceInfoEXT* orig_fi = nullptr;
+        {
+            const auto* cur = static_cast<const VkBaseInStructure*>(pPresentInfo->pNext);
+            while (cur) {
+                if (cur->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_EXT) {
+                    orig_fi = reinterpret_cast<const VkSwapchainPresentFenceInfoEXT*>(cur);
+                    break;
+                }
+                before.push_back(cur);
+                cur = cur->pNext;
+            }
+        }
+        if (orig_fi) {
+            fence_info_copy = *orig_fi;
+            if (orig_fi->pFences && orig_fi->swapchainCount > 0) {
+                real_present_fences.resize(orig_fi->swapchainCount);
+                for (uint32_t i = 0; i < orig_fi->swapchainCount; ++i) {
+                    auto fit = dev.fences.find(orig_fi->pFences[i]);
+                    if (fit != dev.fences.end()) {
+                        fit->second.used_as_present_fence = true;
+                        real_present_fences[i] = fit->second.real_handle;
+                    } else {
+                        real_present_fences[i] = orig_fi->pFences[i];
+                    }
+                }
+                fence_info_copy.pFences = real_present_fences.data();
+            }
+            if (before.empty()) {
+                translated.pNext = &fence_info_copy;
+            } else {
+                const void* tail = &fence_info_copy;
+                bool rebuilt = true;
+                pnext_storage.reserve(before.size());
+                for (auto it = before.rbegin(); it != before.rend(); ++it) {
+                    const auto* node = *it;
+                    size_t sz = 0;
+                    switch (node->sType) {
+                        case VK_STRUCTURE_TYPE_PRESENT_ID_KHR:
+                            sz = sizeof(VkPresentIdKHR);
+                            break;
+                        case VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_MODE_INFO_EXT:
+                            sz = sizeof(VkSwapchainPresentModeInfoEXT);
+                            break;
+                        case VK_STRUCTURE_TYPE_PRESENT_REGIONS_KHR:
+                            sz = sizeof(VkPresentRegionsKHR);
+                            break;
+                        case VK_STRUCTURE_TYPE_DEVICE_GROUP_PRESENT_INFO_KHR:
+                            sz = sizeof(VkDeviceGroupPresentInfoKHR);
+                            break;
+                        case VK_STRUCTURE_TYPE_DISPLAY_PRESENT_INFO_KHR:
+                            sz = sizeof(VkDisplayPresentInfoKHR);
+                            break;
+                        case VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE:
+                            sz = sizeof(VkPresentTimesInfoGOOGLE);
+                            break;
+                        default:
+                            if (static_cast<uint32_t>(node->sType) == 1000479002u) {
+                                // VkPresentId2KHR: { sType, pNext, swapchainCount, pPresentIds } = 32 bytes on 64-bit
+                                sz = sizeof(VkPresentIdKHR);
+                                break;
+                            }
+                            SQR_LOG_WARN(
+                                "vkQueuePresentKHR: unknown sType=%d before VkSwapchainPresentFenceInfoEXT",
+                                static_cast<int>(node->sType));
+                            rebuilt = false;
+                            break;
+                    }
+                    if (!rebuilt) break;
+                    pnext_storage.emplace_back(sz);
+                    std::memcpy(pnext_storage.back().data(), node, sz);
+                    auto* out_hdr = reinterpret_cast<VkBaseOutStructure*>(pnext_storage.back().data());
+                    out_hdr->pNext = const_cast<VkBaseOutStructure*>(static_cast<const VkBaseOutStructure*>(tail));
+                    tail = out_hdr;
+                }
+                translated.pNext = rebuilt ? tail : static_cast<const void*>(&fence_info_copy);
+            }
+        }
     }
     translated.pWaitSemaphores = real_sems.empty() ? nullptr : real_sems.data();
     translated.pSwapchains = real_scs.empty() ? nullptr : real_scs.data();
 
     if (force_out_of_date) {
+        // Signal any VkSwapchainPresentFenceInfoEXT fences so DXVK/apps calling vkWaitForFences
+        // before recreating the swapchain never deadlock waiting on a skipped present!
+        if (dev.dispatch.QueueSubmit) {
+            for (VkFence rf : real_present_fences) {
+                if (rf != VK_NULL_HANDLE) {
+                    dev.dispatch.QueueSubmit(wq->real, 0, nullptr, rf);
+                }
+            }
+        }
         LayerRuntime::instance().increment_present_count();
         return VK_ERROR_OUT_OF_DATE_KHR;
     }
@@ -3810,6 +4076,83 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(
         LayerRuntime::instance().increment_present_count();
     }
     return res;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkReleaseSwapchainImagesKHR(
+    VkDevice device, const VkReleaseSwapchainImagesInfoEXT* pReleaseInfo) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    auto fn = reinterpret_cast<PFN_vkReleaseSwapchainImagesEXT>(
+        dev.dispatch.GetDeviceProcAddr(wdev->real, "vkReleaseSwapchainImagesKHR"));
+    if (!fn) {
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    }
+    if (!pReleaseInfo) {
+        return fn(wdev->real, nullptr);
+    }
+    VkReleaseSwapchainImagesInfoEXT translated = *pReleaseInfo;
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        translated.swapchain = translate_handle(dev.swapchains, pReleaseInfo->swapchain);
+    }
+    return fn(wdev->real, &translated);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkWaitForPresentKHR(
+    VkDevice device, VkSwapchainKHR swapchain, uint64_t presentId, uint64_t timeout) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkSwapchainKHR real_sc = swapchain;
+    bool was_thawed = false;
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        auto it = dev.swapchains.find(swapchain);
+        if (it != dev.swapchains.end()) {
+            real_sc = it->second.real_handle;
+            was_thawed = it->second.thawed_swapchain;
+        }
+    }
+    if (was_thawed) {
+        return VK_ERROR_OUT_OF_DATE_KHR;
+    }
+    auto fn = reinterpret_cast<PFN_vkWaitForPresentKHR>(
+        dev.dispatch.GetDeviceProcAddr(wdev->real, "vkWaitForPresentKHR"));
+    if (!fn) {
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    }
+    return fn(wdev->real, real_sc, presentId, timeout);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkWaitForPresent2KHR(
+    VkDevice device, VkSwapchainKHR swapchain, const void* pPresentWait2Info) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    using PFN_sqr_vkWaitForPresent2KHR = VkResult (VKAPI_CALL*)(VkDevice, VkSwapchainKHR, const void*);
+    VkSwapchainKHR real_sc = swapchain;
+    bool was_thawed = false;
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        auto it = dev.swapchains.find(swapchain);
+        if (it != dev.swapchains.end()) {
+            real_sc = it->second.real_handle;
+            was_thawed = it->second.thawed_swapchain;
+        }
+    }
+    if (was_thawed) {
+        return VK_ERROR_OUT_OF_DATE_KHR;
+    }
+    auto fn = reinterpret_cast<PFN_sqr_vkWaitForPresent2KHR>(
+        dev.dispatch.GetDeviceProcAddr(wdev->real, "vkWaitForPresent2KHR"));
+    if (!fn) {
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    }
+    return fn(wdev->real, real_sc, pPresentWait2Info);
 }
 
 } // namespace sqr

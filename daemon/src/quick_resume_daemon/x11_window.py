@@ -53,8 +53,16 @@ class _XEvent(ctypes.Union):
 _CLIENT_MESSAGE = 33
 _SUBSTRUCTURE_REDIRECT_MASK = 1 << 20
 _SUBSTRUCTURE_NOTIFY_MASK = 1 << 19
+_XA_ATOM = 4
 _XA_CARDINAL = 6
 _XA_WINDOW = 33
+_PROP_MODE_REPLACE = 0
+
+# Remember each withdrawn window's EWMH _NET_WM_STATE atoms (e.g. _NET_WM_STATE_FULLSCREEN)
+# so show_windows() restores them BEFORE XMapRaised — preventing KWin/Gamescope from briefly
+# mapping a fullscreen game at non-fullscreen dimensions (e.g. 3840x2088) and triggering
+# redundant Unity/DXVK swapchain + render-target reallocations!
+_SAVED_WM_STATES: Dict[int, List[int]] = {}
 
 
 def _collect_tree_pids(root_pid: int) -> Set[int]:
@@ -122,6 +130,18 @@ class _LibX11:
             ctypes.POINTER(ctypes.c_void_p),
         ]
         lib.XGetWindowProperty.restype = ctypes.c_int
+
+        lib.XChangeProperty.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_int,
+        ]
+        lib.XChangeProperty.restype = ctypes.c_int
 
         lib.XQueryTree.argtypes = [
             ctypes.c_void_p,
@@ -317,6 +337,37 @@ def find_windows_for_pid(
         _close_display(x11, dpy, xauthority, old_xauth)
 
 
+def _read_atom_list_property(x11: _LibX11, dpy: int, win: int, prop_atom: int) -> List[int]:
+    actual_type = ctypes.c_ulong(0)
+    actual_format = ctypes.c_int(0)
+    nitems = ctypes.c_ulong(0)
+    bytes_after = ctypes.c_ulong(0)
+    prop_ptr = ctypes.c_void_p(0)
+    status = x11.lib.XGetWindowProperty(
+        dpy,
+        win,
+        prop_atom,
+        0,
+        64,
+        0,
+        _XA_ATOM,
+        ctypes.byref(actual_type),
+        ctypes.byref(actual_format),
+        ctypes.byref(nitems),
+        ctypes.byref(bytes_after),
+        ctypes.byref(prop_ptr),
+    )
+    if status != 0 or not prop_ptr.value or nitems.value == 0:
+        if prop_ptr.value:
+            x11.lib.XFree(prop_ptr)
+        return []
+    try:
+        arr = ctypes.cast(prop_ptr, ctypes.POINTER(ctypes.c_ulong))
+        return [int(arr[i]) for i in range(nitems.value)]
+    finally:
+        x11.lib.XFree(prop_ptr)
+
+
 def hide_windows(
     window_ids: Sequence[int],
     display: str = ":0",
@@ -330,10 +381,15 @@ def hide_windows(
         return 0
     try:
         screen = x11.lib.XDefaultScreen(dpy)
+        atom_wm_state = x11.lib.XInternAtom(dpy, b"_NET_WM_STATE", 0)
         count = 0
         for win in window_ids:
-            x11.lib.XWithdrawWindow(dpy, int(win), screen)
-            x11.lib.XUnmapWindow(dpy, int(win))
+            win_id = int(win)
+            saved_atoms = _read_atom_list_property(x11, dpy, win_id, atom_wm_state)
+            if saved_atoms:
+                _SAVED_WM_STATES[win_id] = saved_atoms
+            x11.lib.XWithdrawWindow(dpy, win_id, screen)
+            x11.lib.XUnmapWindow(dpy, win_id)
             count += 1
         x11.lib.XSync(dpy, 0)
         return count
@@ -346,7 +402,7 @@ def show_windows(
     display: str = ":0",
     xauthority: Optional[str] = None,
 ) -> int:
-    """Re-map and raise X11 windows and request EWMH focus (`_NET_ACTIVE_WINDOW`)."""
+    """Re-map and raise X11 windows (preserving _NET_WM_STATE_FULLSCREEN) and request EWMH focus."""
     if not window_ids:
         return 0
     x11, dpy, old_xauth = _open_display(display, xauthority)
@@ -356,10 +412,44 @@ def show_windows(
         screen = x11.lib.XDefaultScreen(dpy)
         root = x11.lib.XRootWindow(dpy, screen)
         atom_active = x11.lib.XInternAtom(dpy, b"_NET_ACTIVE_WINDOW", 0)
+        atom_wm_state = x11.lib.XInternAtom(dpy, b"_NET_WM_STATE", 0)
+        atom_fullscreen = x11.lib.XInternAtom(dpy, b"_NET_WM_STATE_FULLSCREEN", 0)
         count = 0
         for win in window_ids:
             win_id = int(win)
+            saved_atoms = _SAVED_WM_STATES.pop(win_id, [])
+            if saved_atoms:
+                arr = (ctypes.c_ulong * len(saved_atoms))(*saved_atoms)
+                x11.lib.XChangeProperty(
+                    dpy,
+                    win_id,
+                    atom_wm_state,
+                    _XA_ATOM,
+                    32,
+                    _PROP_MODE_REPLACE,
+                    ctypes.byref(arr),
+                    len(saved_atoms),
+                )
             x11.lib.XMapRaised(dpy, win_id)
+            if atom_fullscreen in saved_atoms:
+                fs_ev = _XEvent()
+                fs_ev.xclient.type = _CLIENT_MESSAGE
+                fs_ev.xclient.send_event = 1
+                fs_ev.xclient.display = dpy
+                fs_ev.xclient.window = win_id
+                fs_ev.xclient.message_type = atom_wm_state
+                fs_ev.xclient.format = 32
+                fs_ev.xclient.data.l[0] = 1  # _NET_WM_STATE_ADD
+                fs_ev.xclient.data.l[1] = int(atom_fullscreen)
+                fs_ev.xclient.data.l[2] = 0
+                fs_ev.xclient.data.l[3] = 1  # source indication: normal app
+                x11.lib.XSendEvent(
+                    dpy,
+                    root,
+                    0,
+                    _SUBSTRUCTURE_REDIRECT_MASK | _SUBSTRUCTURE_NOTIFY_MASK,
+                    ctypes.byref(fs_ev),
+                )
             ev = _XEvent()
             ev.xclient.type = _CLIENT_MESSAGE
             ev.xclient.send_event = 1

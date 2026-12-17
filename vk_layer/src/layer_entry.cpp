@@ -151,7 +151,11 @@ PFN_vkVoidFunction lookup_device_hook(const char* pName) {
     SQR_MATCH_DEV(vkDestroySwapchainKHR);
     SQR_MATCH_DEV(vkGetSwapchainImagesKHR);
     SQR_MATCH_DEV(vkAcquireNextImageKHR);
+    SQR_MATCH_DEV(vkAcquireNextImage2KHR);
     SQR_MATCH_DEV(vkQueuePresentKHR);
+    SQR_MATCH_DEV(vkReleaseSwapchainImagesKHR);
+    SQR_MATCH_DEV(vkWaitForPresentKHR);
+    SQR_MATCH_DEV(vkWaitForPresent2KHR);
 
 #undef SQR_MATCH_DEV
     return nullptr;

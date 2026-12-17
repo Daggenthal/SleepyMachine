@@ -28,6 +28,7 @@ from .steam_ipc_proxy import SteamIpcProxy
 from .wayland_proxy import (
     GameProxyBundle,
     find_tree_connected_unix_stream_inodes,
+    find_tree_external_char_devices,
     find_tree_nonblock_socket_inodes,
 )
 from .x11_window import find_windows_for_pid, hide_windows, list_client_windows, show_windows
@@ -165,6 +166,7 @@ class CriuGameSession:
         self.uid = os.getuid()
         self.gid = os.getgid()
         self.ipc_socket = self.session_dir / "layer.sock"
+        self.layer_socks_dir = self.session_dir / "layer_socks"
         self.game_log = self.session_dir / "game.log"
 
         self.bundle = GameProxyBundle(
@@ -188,7 +190,54 @@ class CriuGameSession:
         self._pre_launch_windows: Set[int] = set()
         self.dumped_inodes: Set[int] = set()
         self.dumped_nonblock_inodes: Set[int] = set()
+        self.dumped_ext_devs: List[Dict[str, Any]] = []
+        self.had_unproxied_sockets: bool = False
+        self._frozen_layer_sockets: List[Path] = []
         self.pre_suspend_present_count: int = 0
+
+    def discover_live_layer_sockets(self) -> List[tuple[Path, Any]]:
+        """Discover all live VK_LAYER_STEAM_QUICK_RESUME IPC sockets in this session (multi-process Proton safe)."""
+        candidates: List[Path] = []
+        if self.layer_socks_dir.is_dir():
+            candidates.extend(sorted(self.layer_socks_dir.glob("*.sock")))
+        if self.ipc_socket.exists() and self.ipc_socket not in candidates:
+            candidates.append(self.ipc_socket)
+
+        live: List[tuple[Path, Any]] = []
+        for sock_path in candidates:
+            try:
+                resp = LayerIpcClient(sock_path, timeout_seconds=1.5).get_status()
+                if resp.layer_status is not None:
+                    live.append((sock_path, resp.layer_status))
+                    continue
+            except (ConnectionRefusedError, FileNotFoundError):
+                # Prune stale sockets from short-lived Wine helper processes that already exited
+                if sock_path.parent == self.layer_socks_dir:
+                    try:
+                        sock_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            except OSError:
+                # Socket may just be busy (e.g. mid-FREEZE/THAW) — never unlink it!
+                pass
+        return live
+
+    def refresh_primary_layer_socket(self) -> Path:
+        """Select the main rendering process's layer socket (prefers swapchains > devices > VRAM)."""
+        live = self.discover_live_layer_sockets()
+        if not live:
+            return self.ipc_socket
+        live.sort(
+            key=lambda item: (
+                item[1].tracked_swapchains > 0,
+                item[1].tracked_devices > 0,
+                item[1].tracked_vram_bytes,
+                item[1].present_count,
+            ),
+            reverse=True,
+        )
+        self.ipc_socket = live[0][0]
+        return self.ipc_socket
 
     def _log(self, msg: str) -> None:
         if self._log_fn:
@@ -210,6 +259,13 @@ class CriuGameSession:
     ) -> int:
         self.session_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(self.session_dir, 0o755)
+        self.layer_socks_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.layer_socks_dir, 0o777)
+        for old_s in self.layer_socks_dir.glob("*.sock"):
+            try:
+                old_s.unlink()
+            except OSError:
+                pass
         if self.ipc_socket.exists():
             self.ipc_socket.unlink()
 
@@ -223,6 +279,7 @@ class CriuGameSession:
         env.update(proxy_env)
         env["VK_ADD_IMPLICIT_LAYER_PATH"] = str(self.layer_build_dir)
         env["STEAM_QUICK_RESUME"] = "1"
+        env["STEAM_QUICK_RESUME_SOCK_DIR"] = str(self.layer_socks_dir)
         env["STEAM_QUICK_RESUME_SOCK"] = str(self.ipc_socket)
         env.setdefault("STEAM_QUICK_RESUME_LOG", "info")
         if self.app_id and self.app_id != "0":
@@ -288,17 +345,15 @@ class CriuGameSession:
 
         deadline = time.monotonic() + wait_ipc_timeout
         while time.monotonic() < deadline:
-            if self.ipc_socket.exists():
-                try:
-                    st = LayerIpcClient(self.ipc_socket, timeout_seconds=1.0).get_status()
-                    if st.layer_status is not None:
-                        self.state = "RUNNING"
-                        self._log(
-                            f"Connected to {self.title} layer IPC (host PID {self.pid}, ns PID {st.layer_status.pid})"
-                        )
-                        return self.pid
-                except OSError:
-                    pass
+            live = self.discover_live_layer_sockets()
+            if live:
+                primary_sock = self.refresh_primary_layer_socket()
+                st_obj = dict(live).get(primary_sock) or live[0][1]
+                self.state = "RUNNING"
+                self._log(
+                    f"Connected to {self.title} layer IPC (host PID {self.pid}, ns PID {st_obj.pid}, sock={primary_sock.name})"
+                )
+                return self.pid
             time.sleep(0.1)
 
         log_tail = ""
@@ -317,36 +372,68 @@ class CriuGameSession:
             return SuspendOutcome(ok=False, message=f"Session is not running (state={self.state})")
 
         timings = StageTimingsMs()
-        client = LayerIpcClient(self.ipc_socket, timeout_seconds=30.0)
+        live_layers = self.discover_live_layer_sockets()
+        if not live_layers:
+            return SuspendOutcome(ok=False, message=f"No live Vulkan layer IPC sockets found for {self.title}")
+        primary_sock = self.refresh_primary_layer_socket()
 
         # 1. Discover X11 windows BEFORE freeze/dump (supports both host PID & PID-ns _NET_WM_PID)
         win_ids = find_windows_for_pid(self.pid, display=self.upstream_display, extra_pids=[self.ns_pid])
         if not win_ids:
             now_wins = set(list_client_windows(display=self.upstream_display))
             win_ids = sorted(now_wins - self._pre_launch_windows)
-        self._log(f"Detected {len(win_ids)} X11 window(s) for PID {self.pid} (ns={self.ns_pid}): {[hex(w) for w in win_ids]}")
+        self._log(
+            f"Detected {len(win_ids)} X11 window(s) for PID {self.pid} (ns={self.ns_pid}): "
+            f"{[hex(w) for w in win_ids]} | live Vulkan processes={len(live_layers)}"
+        )
 
-        # 2. FREEZE Vulkan layer (evict VRAM to host RAM & close all /dev/dri/renderD* fds)
+        # 2. FREEZE ALL live Vulkan layer processes in this session (e.g. Proton helper + game .exe)
         t_freeze0 = time.perf_counter()
-        try:
-            fr = client.freeze()
-        except OSError as exc:
-            return SuspendOutcome(ok=False, message=f"Layer FREEZE IPC failed: {exc}")
-        timings.freeze_ms = round((time.perf_counter() - t_freeze0) * 1000.0, 2)
-
-        if fr.status != IpcStatus.OK or fr.layer_status is None or fr.layer_status.open_drm_fds != 0:
+        frozen_sockets: List[Path] = []
+        vram_evicted = 0
+        primary_presents = 0
+        for sock_path, _ls in live_layers:
+            c = LayerIpcClient(sock_path, timeout_seconds=45.0)
             try:
-                client.abort_freeze()
-            except OSError:
-                pass
-            return SuspendOutcome(
-                ok=False,
-                message=f"Layer FREEZE failed (status={fr.status.name}, drm_fds={fr.layer_status.open_drm_fds if fr.layer_status else '?'})",
-                timings=timings,
-            )
+                fr = c.freeze()
+            except OSError as exc:
+                for fs in frozen_sockets:
+                    try:
+                        LayerIpcClient(fs, timeout_seconds=30.0).thaw()
+                    except OSError:
+                        pass
+                return SuspendOutcome(ok=False, message=f"Layer FREEZE IPC failed on {sock_path.name}: {exc}")
 
-        vram_evicted = fr.layer_status.evicted_host_bytes
-        self.pre_suspend_present_count = fr.layer_status.present_count
+            if fr.status != IpcStatus.OK or fr.layer_status is None or fr.layer_status.open_drm_fds != 0:
+                try:
+                    c.abort_freeze()
+                except OSError:
+                    pass
+                for fs in frozen_sockets:
+                    try:
+                        LayerIpcClient(fs, timeout_seconds=30.0).thaw()
+                    except OSError:
+                        pass
+                return SuspendOutcome(
+                    ok=False,
+                    message=(
+                        f"Layer FREEZE failed on {sock_path.name} "
+                        f"(status={fr.status.name}, drm_fds={fr.layer_status.open_drm_fds if fr.layer_status else '?'})"
+                    ),
+                    timings=timings,
+                )
+            frozen_sockets.append(sock_path)
+            vram_evicted += fr.layer_status.evicted_host_bytes
+            if sock_path == primary_sock:
+                primary_presents = fr.layer_status.present_count
+
+        timings.freeze_ms = round((time.perf_counter() - t_freeze0) * 1000.0, 2)
+        self._frozen_layer_sockets = frozen_sockets
+        self.pre_suspend_present_count = primary_presents
+
+        # Mark SUSPENDING before disconnecting Steam sentinel so Steam's cleanup SIGTERM
+        # to `sleepymachine-wrap` does not terminate the session mid-dump!
+        self.state = "SUSPENDING"
 
         # 3. Pause all proxies FIRST (so hide_windows X11 events are buffered in proxy, NOT dropped in old kernel socket queue!)
         proxy_summary = self.bundle.pause_all()
@@ -364,15 +451,17 @@ class CriuGameSession:
         else:
             self.hidden_window_ids = []
 
-        # 5. Gather every connected AF_UNIX SOCK_STREAM inode & preserve O_NONBLOCK flags
+        # 5. Gather every connected AF_UNIX SOCK_STREAM inode, O_NONBLOCK flags, & external char devices (/dev/hidraw*)
         proxied_inodes = set(self.bundle.get_all_proxied_client_inodes())
         tree_inodes = set(find_tree_connected_unix_stream_inodes(self.pid))
         nonblock_inodes = find_tree_nonblock_socket_inodes(self.pid)
+        ext_devs = find_tree_external_char_devices(self.pid)
         all_external_inodes = sorted(proxied_inodes | tree_inodes)
         unproxied = sorted(tree_inodes - proxied_inodes)
         self._log(
             f"Paused proxies: { {k: len(v) for k, v in proxy_summary.items() if v} } "
-            f"(total external unix sockets={len(all_external_inodes)}, nonblock={len(nonblock_inodes & proxied_inodes)}, unproxied={len(unproxied)})"
+            f"(total external unix sockets={len(all_external_inodes)}, nonblock={len(nonblock_inodes & proxied_inodes)}, "
+            f"unproxied={len(unproxied)}, ext_char_devs={len(ext_devs)})"
         )
 
         # 5. Register SnapshotSlot in NVMe store
@@ -389,8 +478,12 @@ class CriuGameSession:
         if all_external_inodes:
             slot.wayland_inode = all_external_inodes[0]
         images_dir = Path(slot.images_dir)
-        empty_plugins_dir = images_dir.parent / "empty_plugins"
-        empty_plugins_dir.mkdir(parents=True, exist_ok=True)
+        criu_plugins_dir = self.layer_build_dir / "criu_plugins"
+        if criu_plugins_dir.is_dir():
+            empty_plugins_dir = criu_plugins_dir
+        else:
+            empty_plugins_dir = images_dir.parent / "empty_plugins"
+            empty_plugins_dir.mkdir(parents=True, exist_ok=True)
 
         self.suspended_at_monotonic = time.monotonic()
         slot.suspended_at_monotonic = self.suspended_at_monotonic
@@ -414,18 +507,22 @@ class CriuGameSession:
         timings.criu_dump_ms = float(dump_res.get("criu_dump_ms", 0.0))
 
         if not dump_res.get("ok"):
+            err_detail = str(dump_res.get("dump_log_errors") or dump_res.get("stderr") or dump_res.get("error") or "")
             # Clean rollback: resume proxies, thaw Vulkan layer, and bring window back!
+            self._log(f"criu dump failed (rc={dump_res.get('returncode', -1)}): {err_detail[-600:]}")
             self._log(f"criu dump failed — rolling back and resuming {self.title} cleanly…")
             self.steam_proxy.reconnect_and_resume()
             self.bundle.resume_all()
-            try:
-                client.thaw()
-            except OSError:
-                pass
+            for fs in self._frozen_layer_sockets:
+                try:
+                    LayerIpcClient(fs, timeout_seconds=45.0).thaw()
+                except OSError:
+                    pass
+            self._frozen_layer_sockets = []
             show_windows(self.hidden_window_ids, display=self.upstream_display)
             self.hidden_window_ids = []
+            self.state = "RUNNING"
             store.discard_slot(slot_id)
-            err_detail = str(dump_res.get("dump_log_errors") or dump_res.get("stderr") or dump_res.get("error") or "")
             return SuspendOutcome(
                 ok=False,
                 message=f"criu dump failed (rc={dump_res.get('returncode', -1)})",
@@ -455,6 +552,8 @@ class CriuGameSession:
 
         self.dumped_inodes = proxied_inodes
         self.dumped_nonblock_inodes = nonblock_inodes & proxied_inodes
+        self.dumped_ext_devs = ext_devs
+        self.had_unproxied_sockets = bool(unproxied)
         self.suspended_slot_id = slot.slot_id
         self.state = "SUSPENDED"
 
@@ -489,8 +588,12 @@ class CriuGameSession:
         # 1. Stream-decompress checkpoint from NVMe
         slot = store.decompress_slot(slot_id)
         images_dir = Path(slot.images_dir)
-        empty_plugins_dir = images_dir.parent / "empty_plugins"
-        empty_plugins_dir.mkdir(parents=True, exist_ok=True)
+        criu_plugins_dir = self.layer_build_dir / "criu_plugins"
+        if criu_plugins_dir.is_dir():
+            empty_plugins_dir = criu_plugins_dir
+        else:
+            empty_plugins_dir = images_dir.parent / "empty_plugins"
+            empty_plugins_dir.mkdir(parents=True, exist_ok=True)
 
         # 2. Prepare exact 1-to-1 socketpairs (preserving O_NONBLOCK!) & start SCM_RIGHTS fd handoff server
         inode_to_sock, _criu_args, _pass_fds = self.bundle.prepare_restore_inherit_fds(
@@ -517,6 +620,8 @@ class CriuGameSession:
             "--chown-uid", str(self.uid),
             "--chown-gid", str(self.gid),
         ]
+        if self.had_unproxied_sockets:
+            restore_args.append("--ext-unix-sk")
         restore_res = self.runner.run(restore_args, timeout=120.0)
         handoff_thread.join(timeout=3.0)
         slot.timings.criu_restore_ms = float(restore_res.get("criu_restore_ms", 0.0))
@@ -554,25 +659,32 @@ class CriuGameSession:
         self.bundle.resume_all()
         time.sleep(0.03)
 
-        # 6. Send THAW to VK_LAYER_STEAM_QUICK_RESUME (rebuilds GPU stack + uploads VRAM)
-        client = LayerIpcClient(self.ipc_socket, timeout_seconds=30.0)
+        # 6. Send THAW to ALL frozen VK_LAYER_STEAM_QUICK_RESUME processes (rebuilds GPU stack + uploads VRAM)
+        thaw_targets = list(self._frozen_layer_sockets) if self._frozen_layer_sockets else [self.ipc_socket]
         t_thaw0 = time.perf_counter()
-        try:
-            th = client.thaw()
-        except OSError as exc:
-            return ResumeOutcome(
-                ok=False,
-                message=f"Layer THAW IPC failed after restore: {exc}",
-                timings=slot.timings,
-            )
+        th = None
+        for sock_path in thaw_targets:
+            c = LayerIpcClient(sock_path, timeout_seconds=45.0)
+            try:
+                resp = c.thaw()
+            except OSError as exc:
+                return ResumeOutcome(
+                    ok=False,
+                    message=f"Layer THAW IPC failed after restore on {sock_path.name}: {exc}",
+                    timings=slot.timings,
+                )
+            if resp.status != IpcStatus.OK or resp.layer_status is None or resp.layer_status.lifecycle_state != LifecycleState.RUNNING:
+                return ResumeOutcome(
+                    ok=False,
+                    message=f"Layer THAW failed on {sock_path.name} (status={resp.status.name})",
+                    timings=slot.timings,
+                )
+            if sock_path == self.ipc_socket or th is None:
+                th = resp
         slot.timings.thaw_ms = round((time.perf_counter() - t_thaw0) * 1000.0, 2)
-
-        if th.status != IpcStatus.OK or th.layer_status is None or th.layer_status.lifecycle_state != LifecycleState.RUNNING:
-            return ResumeOutcome(
-                ok=False,
-                message=f"Layer THAW failed (status={th.status.name})",
-                timings=slot.timings,
-            )
+        self._frozen_layer_sockets = []
+        client = LayerIpcClient(self.ipc_socket, timeout_seconds=45.0)
+        assert th is not None and th.layer_status is not None
 
         # Keep host PID (not ns_pid from layer_status.pid!) so subsequent dumps & /proc checks work
         if self.pid <= 0:
@@ -630,6 +742,18 @@ class CriuGameSession:
         )
 
     def terminate(self) -> None:
+        if self.state == "CLOSED":
+            return
+        self.state = "CLOSED"
+        # Preserve latest logs for debugging if session exited unexpectedly
+        try:
+            if self.game_log.is_file():
+                shutil.copy2(self.game_log, Path("/tmp/sleepymachine-last-game.log"))
+            wlog = self.session_dir / "wrapper.log"
+            if wlog.is_file():
+                shutil.copy2(wlog, Path("/tmp/sleepymachine-last-wrapper.log"))
+        except OSError:
+            pass
         if self.pid > 0 and is_pid_alive(self.pid):
             try:
                 os.kill(self.pid, signal.SIGTERM)
@@ -644,4 +768,3 @@ class CriuGameSession:
         self.bundle.stop_all()
         if self.session_dir.exists():
             shutil.rmtree(self.session_dir, ignore_errors=True)
-        self.state = "CLOSED"

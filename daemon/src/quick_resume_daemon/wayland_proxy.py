@@ -70,6 +70,22 @@ def _send_with_fds(sock: socket.socket, data: bytes, fds: List[int]) -> None:
         remaining = remaining[n:]
 
 
+def _send_nonblock_with_fds(sock: socket.socket, data: bytes, fds: List[int]) -> Tuple[int, bool]:
+    """Attempt a single non-blocking sendmsg; returns (bytes_sent, fds_sent)."""
+    if not data and not fds:
+        return 0, False
+    ancdata = []
+    if fds:
+        ancdata.append((socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", fds)))
+    try:
+        sent = sock.sendmsg([data], ancdata)
+    except OSError as exc:
+        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+            return 0, False
+        raise
+    return sent, bool(fds and sent > 0)
+
+
 def _close_fds(fds: Sequence[int]) -> None:
     for fd in fds:
         try:
@@ -136,6 +152,7 @@ class _ProxyChannel:
     upstream_sock: Optional[socket.socket]
     client_peer_inode: Optional[int] = None
     buffered_from_upstream: Deque[Tuple[bytes, List[int]]] = field(default_factory=deque)
+    buffered_from_client: Deque[Tuple[bytes, List[int]]] = field(default_factory=deque)
     bytes_c2u: int = 0
     bytes_u2c: int = 0
 
@@ -341,6 +358,9 @@ class WaylandSocketProxy:
                 while ch.buffered_from_upstream:
                     _, fds = ch.buffered_from_upstream.popleft()
                     _close_fds(fds)
+                while ch.buffered_from_client:
+                    _, fds = ch.buffered_from_client.popleft()
+                    _close_fds(fds)
             self._channels.clear()
 
         for fd in (self._wakeup_r, self._wakeup_w):
@@ -354,19 +374,52 @@ class WaylandSocketProxy:
             except OSError:
                 pass
 
-    def _flush_channel_locked(self, ch: _ProxyChannel) -> None:
+    def _flush_u2c_locked(self, ch: _ProxyChannel) -> None:
+        """Non-blocking flush of upstream->client queue. Never blocks the proxy event loop."""
         if self._paused or ch.client_sock is None:
             return
         while ch.buffered_from_upstream:
             data, fds = ch.buffered_from_upstream[0]
             try:
-                ch.client_sock.setblocking(True)
-                _send_with_fds(ch.client_sock, data, fds)
-                ch.client_sock.setblocking(False)
+                sent, fds_sent = _send_nonblock_with_fds(ch.client_sock, data, fds)
             except OSError:
                 break
+            if sent == 0 and not fds_sent:
+                # Client socket send buffer full (e.g., paused during FREEZE); wait for EVENT_WRITE
+                break
+            ch.bytes_u2c += sent
+            if fds_sent:
+                _close_fds(fds)
+                fds = []
+            if sent < len(data):
+                ch.buffered_from_upstream[0] = (data[sent:], fds)
+                break
             ch.buffered_from_upstream.popleft()
-            _close_fds(fds)
+            if fds:
+                _close_fds(fds)
+
+    def _flush_c2u_locked(self, ch: _ProxyChannel) -> None:
+        """Non-blocking flush of client->upstream queue. Never blocks the proxy event loop."""
+        if ch.upstream_sock is None:
+            return
+        while ch.buffered_from_client:
+            data, fds = ch.buffered_from_client[0]
+            try:
+                sent, fds_sent = _send_nonblock_with_fds(ch.upstream_sock, data, fds)
+            except OSError:
+                break
+            if sent == 0 and not fds_sent:
+                break
+            ch.bytes_c2u += sent
+            if fds_sent:
+                _close_fds(fds)
+                fds = []
+            if sent < len(data):
+                ch.buffered_from_client[0] = (data[sent:], fds)
+                break
+            ch.buffered_from_client.popleft()
+            if fds:
+                _close_fds(fds)
 
     def _loop(self) -> None:
         while self._running:
@@ -376,22 +429,33 @@ class WaylandSocketProxy:
             with self._lock:
                 listen_sock = self._listen_sock
                 paused = self._paused
-                channel_snapshot: List[Tuple[int, Optional[socket.socket], Optional[socket.socket]]] = []
+                channel_snapshot: List[Tuple[int, Optional[socket.socket], Optional[socket.socket], bool, bool]] = []
                 for cid, ch in list(self._channels.items()):
-                    self._flush_channel_locked(ch)
-                    channel_snapshot.append((cid, ch.client_sock, ch.upstream_sock))
+                    self._flush_u2c_locked(ch)
+                    self._flush_c2u_locked(ch)
+                    channel_snapshot.append(
+                        (
+                            cid,
+                            ch.client_sock,
+                            ch.upstream_sock,
+                            bool(ch.buffered_from_upstream),
+                            bool(ch.buffered_from_client),
+                        )
+                    )
 
             if listen_sock is not None:
                 sel.register(listen_sock, selectors.EVENT_READ, ("accept", 0))
-            for cid, cli, up in channel_snapshot:
+            for cid, cli, up, need_cli_w, need_up_w in channel_snapshot:
                 if cli is not None and not paused:
+                    ev = selectors.EVENT_READ | (selectors.EVENT_WRITE if need_cli_w else 0)
                     try:
-                        sel.register(cli, selectors.EVENT_READ, ("client", cid))
+                        sel.register(cli, ev, ("client", cid))
                     except (OSError, ValueError):
                         pass
                 if up is not None:
+                    ev = selectors.EVENT_READ | (selectors.EVENT_WRITE if need_up_w else 0)
                     try:
-                        sel.register(up, selectors.EVENT_READ, ("upstream", cid))
+                        sel.register(up, ev, ("upstream", cid))
                     except (OSError, ValueError):
                         pass
 
@@ -402,7 +466,7 @@ class WaylandSocketProxy:
                 continue
             sel.close()
 
-            for key, _ in events:
+            for key, mask in events:
                 tag, cid = key.data
                 if tag == "wake":
                     try:
@@ -413,9 +477,21 @@ class WaylandSocketProxy:
                 elif tag == "accept":
                     self._handle_accept()
                 elif tag == "client":
-                    self._handle_client_readable(cid)
+                    if mask & selectors.EVENT_WRITE:
+                        with self._lock:
+                            ch = self._channels.get(cid)
+                            if ch is not None:
+                                self._flush_u2c_locked(ch)
+                    if mask & selectors.EVENT_READ:
+                        self._handle_client_readable(cid)
                 elif tag == "upstream":
-                    self._handle_upstream_readable(cid)
+                    if mask & selectors.EVENT_WRITE:
+                        with self._lock:
+                            ch = self._channels.get(cid)
+                            if ch is not None:
+                                self._flush_c2u_locked(ch)
+                    if mask & selectors.EVENT_READ:
+                        self._handle_upstream_readable(cid)
 
     def _handle_accept(self) -> None:
         assert self._listen_sock is not None
@@ -514,21 +590,19 @@ class WaylandSocketProxy:
                         while ch.buffered_from_upstream:
                             _, bfds = ch.buffered_from_upstream.popleft()
                             _close_fds(bfds)
+                        while ch.buffered_from_client:
+                            _, bfds = ch.buffered_from_client.popleft()
+                            _close_fds(bfds)
                         self._channels.pop(cid, None)
             return
 
-        try:
-            up.setblocking(True)
-            _send_with_fds(up, data, fds)
-            up.setblocking(False)
-            with self._lock:
-                ch2 = self._channels.get(cid)
-                if ch2 is not None:
-                    ch2.bytes_c2u += len(data)
-        except OSError:
-            pass
-        finally:
-            _close_fds(fds)
+        with self._lock:
+            ch = self._channels.get(cid)
+            if ch is None or ch.upstream_sock is None:
+                _close_fds(fds)
+                return
+            ch.buffered_from_client.append((data, fds))
+            self._flush_c2u_locked(ch)
 
     def _handle_upstream_readable(self, cid: int) -> None:
         with self._lock:
@@ -571,28 +645,16 @@ class WaylandSocketProxy:
             if ch is None:
                 _close_fds(fds)
                 return
-            if self._paused or ch.client_sock is None or paused:
-                ch.buffered_from_upstream.append((data, fds))
-                return
-            target_cli = ch.client_sock
+            ch.buffered_from_upstream.append((data, fds))
+            if not self._paused and not paused:
+                self._flush_u2c_locked(ch)
 
-        try:
-            target_cli.setblocking(True)
-            _send_with_fds(target_cli, data, fds)
-            target_cli.setblocking(False)
-            with self._lock:
-                ch2 = self._channels.get(cid)
-                if ch2 is not None:
-                    ch2.bytes_u2c += len(data)
-        except OSError:
-            with self._lock:
-                ch = self._channels.get(cid)
-                if ch is not None:
-                    ch.buffered_from_upstream.append((data, fds))
-                else:
-                    _close_fds(fds)
-            return
-        _close_fds(fds)
+
+def _safe_iterdir(path: Path) -> List[Path]:
+    try:
+        return list(path.iterdir())
+    except OSError:
+        return []
 
 
 def find_connected_unix_stream_inodes(pid: int) -> List[int]:
@@ -601,7 +663,7 @@ def find_connected_unix_stream_inodes(pid: int) -> List[int]:
     pid_sock_inodes: set[int] = set()
     if not fd_dir.exists():
         return []
-    for entry in fd_dir.iterdir():
+    for entry in _safe_iterdir(fd_dir):
         try:
             target = os.readlink(entry)
         except OSError:
@@ -644,7 +706,7 @@ def find_tree_nonblock_socket_inodes(root_pid: int) -> set[int]:
         fdinfo_dir = Path(f"/proc/{pid}/fdinfo")
         if not fd_dir.is_dir():
             continue
-        for entry in fd_dir.iterdir():
+        for entry in _safe_iterdir(fd_dir):
             try:
                 target = os.readlink(entry)
             except OSError:
@@ -669,16 +731,113 @@ def find_tree_nonblock_socket_inodes(root_pid: int) -> set[int]:
 
 
 def find_tree_connected_unix_stream_inodes(root_pid: int) -> List[int]:
-    """Return all connected AF_UNIX SOCK_STREAM socket inodes across `root_pid` and descendants."""
+    """Return truly EXTERNAL connected AF_UNIX SOCK_STREAM socket inodes across `root_pid` and descendants.
+
+    Sockets whose peer also belongs to the same process tree (e.g., Wine `wineserver`
+    IPC sockets or internal socketpairs) are excluded so CRIU dumps them natively.
+    """
     pids = _collect_process_tree_pids(root_pid)
+    tree_all_sock_inodes: set[int] = set()
+    connected_ordered: List[int] = []
     seen: set[int] = set()
-    ordered: List[int] = []
     for pid in pids:
+        fd_dir = Path(f"/proc/{pid}/fd")
+        if fd_dir.exists():
+            for entry in _safe_iterdir(fd_dir):
+                try:
+                    target = os.readlink(entry)
+                except OSError:
+                    continue
+                if target.startswith("socket:[") and target.endswith("]"):
+                    try:
+                        tree_all_sock_inodes.add(int(target[8:-1]))
+                    except ValueError:
+                        pass
         for ino in find_connected_unix_stream_inodes(pid):
             if ino not in seen:
                 seen.add(ino)
-                ordered.append(ino)
-    return ordered
+                connected_ordered.append(ino)
+
+    peer_map = query_unix_socket_peer_map()
+    external: List[int] = []
+    for ino in connected_ordered:
+        peer = peer_map.get(ino)
+        if peer is not None and peer in tree_all_sock_inodes:
+            continue
+        external.append(ino)
+    return external
+
+
+_CRIU_NATIVE_CHAR_PREFIXES = (
+    "/dev/null",
+    "/dev/zero",
+    "/dev/full",
+    "/dev/random",
+    "/dev/urandom",
+    "/dev/tty",
+    "/dev/pts/",
+    "/dev/ptmx",
+    "/dev/console",
+)
+
+
+def find_tree_external_char_devices(root_pid: int) -> List[Dict[str, object]]:
+    """Find open character devices (e.g., `/dev/hidraw*`, `/dev/input/*`) in `root_pid` tree.
+
+    CRIU cannot natively dump arbitrary hardware char devices like Wine's `winebus.sys`
+    `/dev/hidraw*` handles, but supports `--external file[mnt_id:ino]` on dump and
+    re-opening + `--inherit-fd fd[N]:file[mnt_id:ino]` on restore so controllers keep working!
+    """
+    import stat as _stat
+
+    pids = _collect_process_tree_pids(root_pid)
+    seen: set[tuple[int, int]] = set()
+    devices: List[Dict[str, object]] = []
+    for pid in pids:
+        fd_dir = Path(f"/proc/{pid}/fd")
+        fdinfo_dir = Path(f"/proc/{pid}/fdinfo")
+        if not fd_dir.is_dir():
+            continue
+        for entry in _safe_iterdir(fd_dir):
+            try:
+                target = os.readlink(entry)
+            except OSError:
+                continue
+            if not target.startswith("/dev/"):
+                continue
+            if any(target == p or target.startswith(p) for p in _CRIU_NATIVE_CHAR_PREFIXES):
+                continue
+            try:
+                st = os.stat(entry)
+            except OSError:
+                continue
+            if not _stat.S_ISCHR(st.st_mode):
+                continue
+            mnt_id = -1
+            flags = 0
+            try:
+                for line in (fdinfo_dir / entry.name).read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if line.startswith("mnt_id:"):
+                        mnt_id = int(line.split(":", 1)[1].strip())
+                    elif line.startswith("flags:"):
+                        flags = int(line.split(":", 1)[1].strip(), 8)
+            except (OSError, ValueError):
+                continue
+            if mnt_id < 0:
+                continue
+            key = (mnt_id, st.st_ino)
+            if key in seen:
+                continue
+            seen.add(key)
+            devices.append(
+                {
+                    "mnt_id": mnt_id,
+                    "ino": st.st_ino,
+                    "path": target,
+                    "flags": flags,
+                }
+            )
+    return devices
 
 
 def _collect_process_tree_pids(root_pid: int) -> List[int]:
@@ -1025,9 +1184,10 @@ class GameProxyBundle:
             proxy.resume_after_restore()
 
     def stop_all(self) -> None:
-        for proxy in self.proxies.values():
-            proxy.stop()
+        proxies = list(self.proxies.values())
         self.proxies.clear()
+        for proxy in proxies:
+            proxy.stop()
         self._started = False
         if self.session_dir.exists():
             shutil.rmtree(self.session_dir, ignore_errors=True)
