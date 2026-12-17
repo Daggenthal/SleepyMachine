@@ -26,6 +26,8 @@ import {
 import { FC, useCallback, useEffect, useState } from "react";
 import {
   FaBolt,
+  FaChevronDown,
+  FaChevronRight,
   FaExclamationTriangle,
   FaFileAlt,
   FaGamepad,
@@ -242,6 +244,7 @@ const QuickResumeContent: FC = () => {
     timings?: StageTimingsMs | null;
   } | null>(null);
   const [quotaSliderGiB, setQuotaSliderGiB] = useState<number>(32);
+  const [suspendedExpanded, setSuspendedExpanded] = useState<boolean>(false);
 
   const refresh = useCallback(async (includeDiagnostics = false) => {
     try {
@@ -618,6 +621,10 @@ const QuickResumeContent: FC = () => {
   );
   const standaloneRunning = running_games.filter((g) => !remoteIpcSet.has(g.socket_path));
   const standaloneSlots = slots.slots.filter((sl) => !remoteSlotSet.has(sl.slot_id));
+  const totalSuspendedCount = suspendedSessions.length + standaloneSlots.length;
+  const totalSuspendedBytes =
+    suspendedSessions.reduce((acc, s) => acc + (s.slot_compressed_bytes || 0), 0) +
+    standaloneSlots.reduce((acc, sl) => acc + (sl.size_bytes || 0), 0);
 
   const minGiB = Math.max(4, bytesToGiB(storage.min_quota_bytes));
   const maxGiB = Math.max(minGiB, bytesToGiB(storage.max_quota_bytes));
@@ -743,234 +750,7 @@ const QuickResumeContent: FC = () => {
         </PanelSection>
       )}
 
-      {/* 1. Suspended Games (Multi-Game Quick Resume Slots) */}
-      <PanelSection
-        title={`Suspended Games (${suspendedSessions.length + standaloneSlots.length})`}
-      >
-        {suspendedSessions.length === 0 && standaloneSlots.length === 0 ? (
-          <PanelSectionRow>
-            <div style={{ fontSize: "12px", color: "#8f98a0" }}>
-              No games suspended on disk. Suspend an active game below to pause it at 0 B RAM and
-              resume later right where you left off.
-            </div>
-          </PanelSectionRow>
-        ) : (
-          <>
-            {suspendedSessions.map((sess) => {
-              const when = formatSuspendedTimestamp(sess.suspended_at_wall);
-              const isResumingNow =
-                sess.state === "RESUMING" ||
-                busyAction === `resume:${sess.sock_path}` ||
-                (Boolean(sess.op_progress?.active) && sess.op_progress?.operation === "resume");
-              const bgProg = sess.bg_compress_progress;
-              const sz =
-                sess.slot_compressed_bytes > 0
-                  ? formatBytes(sess.slot_compressed_bytes)
-                  : "Saved on disk";
-              const mbpsStr =
-                sess.compression_mb_per_sec > 0
-                  ? ` • ${sess.compression_mb_per_sec.toFixed(0)} MB/s`
-                  : "";
-              const ratioStr =
-                sess.slot_raw_bytes > 0 &&
-                sess.slot_compressed_bytes > 0 &&
-                sess.slot_compressed_bytes < sess.slot_raw_bytes
-                  ? ` (${(sess.slot_raw_bytes / sess.slot_compressed_bytes).toFixed(1)}x)`
-                  : "";
-              return (
-                <div key={sess.session_id} style={{ width: "100%", marginBottom: "8px" }}>
-                  <PanelSectionRow>
-                    <div
-                      style={{
-                        width: "100%",
-                        padding: "7px 9px",
-                        borderRadius: "6px",
-                        background: "rgba(103, 193, 245, 0.08)",
-                        border: "1px solid rgba(103, 193, 245, 0.30)",
-                      }}
-                    >
-                      <div
-                        style={{
-                          display: "flex",
-                          justifyContent: "space-between",
-                          alignItems: "center",
-                        }}
-                      >
-                        <span
-                          style={{
-                            fontSize: "13px",
-                            fontWeight: 700,
-                            display: "flex",
-                            alignItems: "center",
-                            gap: "5px",
-                          }}
-                        >
-                          <FaMoon color="#67c1f5" /> {sess.title}
-                        </span>
-                        <span style={{ fontSize: "11px", color: "#67c1f5", fontWeight: 600 }}>
-                          {sz}
-                          {ratioStr}
-                        </span>
-                      </div>
-                      <div style={{ fontSize: "11px", color: "#b8bcbf", marginTop: "2px" }}>
-                        Suspended {when}
-                        {sess.bg_compressing ? "" : mbpsStr}
-                        {sess.game_on_microsd ? " • MicroSD install (disk snapshot)" : ""}
-                      </div>
-                      {sess.bg_compressing && (
-                        <div style={{ marginTop: "5px" }}>
-                          <div
-                            style={{
-                              display: "flex",
-                              justifyContent: "space-between",
-                              fontSize: "10.5px",
-                              color: "#93c5fd",
-                              fontVariantNumeric: "tabular-nums",
-                            }}
-                          >
-                            <span>
-                              Compressing ({bgProg?.codec || config.compression})
-                              {bgProg && bgProg.speed_mb_per_sec > 0
-                                ? ` • ${bgProg.speed_mb_per_sec.toFixed(0)} MB/s`
-                                : ""}
-                              {bgProg && bgProg.eta_sec > 0
-                                ? ` • ~${Math.ceil(bgProg.eta_sec)}s left`
-                                : ""}
-                            </span>
-                            <span>{bgProg ? `${bgProg.progress_pct}%` : "…"}</span>
-                          </div>
-                          <ProgressBar ratio={(bgProg?.progress_pct ?? 15) / 100} color="#38bdf8" />
-                        </div>
-                      )}
-                      {isResumingNow && (
-                        <div style={{ marginTop: "6px" }}>
-                          <LiveProgressCard
-                            title={sess.title}
-                            progress={
-                              sess.op_progress?.active
-                                ? sess.op_progress
-                                : {
-                                    active: true,
-                                    operation: "resume",
-                                    stage: "decompress",
-                                    stage_label: "Restoring from disk…",
-                                    stage_index: 1,
-                                    stage_total: 3,
-                                    started_at: 0,
-                                    est_total_sec: 8,
-                                    elapsed_sec: 0,
-                                    eta_sec: 8,
-                                    progress_pct: 5,
-                                    vram_bytes: sess.slot_vram_evicted_bytes,
-                                    raw_bytes: sess.slot_raw_bytes,
-                                    compressed_bytes: sess.slot_compressed_bytes,
-                                    speed_mb_per_sec: 0,
-                                    compression_mb_per_sec: 0,
-                                  }
-                            }
-                          />
-                        </div>
-                      )}
-                      {sess.last_error && (
-                        <div style={{ fontSize: "10px", color: "#fca5a5", marginTop: "3px" }}>
-                          Last error: {sess.last_error.slice(0, 140)}
-                        </div>
-                      )}
-                      {devEnabled && sess.last_suspend?.timings && (
-                        <StageTimingsCard timings={sess.last_suspend.timings} />
-                      )}
-                    </div>
-                  </PanelSectionRow>
-                  <PanelSectionRow>
-                    <ButtonItem
-                      layout="below"
-                      disabled={busyAction !== null || isResumingNow}
-                      onClick={() =>
-                        void handleResumeRemote(
-                          sess,
-                          runningSessions.length > 0 && !autoSwitchEnabled
-                        )
-                      }
-                    >
-                      <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-                        <FaPlay />{" "}
-                        {isResumingNow
-                          ? `Resuming from disk (${sess.op_progress?.progress_pct || 5}%)…`
-                          : runningSessions.length > 0
-                            ? `Switch & Resume (Sleeps ${runningSessions[0].title})`
-                            : "Resume Game"}
-                      </div>
-                    </ButtonItem>
-                  </PanelSectionRow>
-                  <PanelSectionRow>
-                    <ButtonItem
-                      layout="below"
-                      disabled={busyAction !== null}
-                      onClick={() => void handleDiscardRemote(sess)}
-                    >
-                      <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-                        <FaTrash /> Close &amp; Discard Snapshot
-                      </div>
-                    </ButtonItem>
-                  </PanelSectionRow>
-                </div>
-              );
-            })}
-
-            {standaloneSlots.map((slot) => (
-              <div key={slot.slot_id} style={{ width: "100%", marginBottom: "8px" }}>
-                <PanelSectionRow>
-                  <div style={{ width: "100%" }}>
-                    <div
-                      style={{
-                        display: "flex",
-                        justifyContent: "space-between",
-                        alignItems: "center",
-                      }}
-                    >
-                      <span style={{ fontSize: "13px", fontWeight: 600 }}>{slot.title}</span>
-                      <span style={{ fontSize: "11px", color: "#67c1f5" }}>
-                        {formatBytes(slot.size_bytes)}
-                      </span>
-                    </div>
-                    <div style={{ fontSize: "11px", color: "#8f98a0" }}>
-                      Suspended {formatSuspendedTimestamp(slot.created_at_wall)} •{" "}
-                      {slot.compression} ({slot.compression_ratio}x)
-                      {slot.game_on_microsd ? " • MicroSD install" : ""}
-                    </div>
-                    {devEnabled && <StageTimingsCard timings={slot.timings} />}
-                  </div>
-                </PanelSectionRow>
-                <PanelSectionRow>
-                  <ButtonItem
-                    layout="below"
-                    disabled={busyAction !== null}
-                    onClick={() => void handleResumeLegacy(slot)}
-                  >
-                    <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-                      <FaPlay />{" "}
-                      {busyAction === `resume:${slot.slot_id}` ? "Resuming…" : "Resume Game"}
-                    </div>
-                  </ButtonItem>
-                </PanelSectionRow>
-                <PanelSectionRow>
-                  <ButtonItem
-                    layout="below"
-                    disabled={busyAction !== null}
-                    onClick={() => void handleDiscardLegacy(slot)}
-                  >
-                    <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-                      <FaTrash /> Discard Snapshot
-                    </div>
-                  </ButtonItem>
-                </PanelSectionRow>
-              </div>
-            ))}
-          </>
-        )}
-      </PanelSection>
-
-      {/* 2. Running Games Section */}
+      {/* 1. Running Games Section (at the top so Suspend is immediately reachable) */}
       <PanelSection title="Running Games">
         {runningSessions.length === 0 &&
         standaloneRunning.length === 0 &&
@@ -1160,6 +940,266 @@ const QuickResumeContent: FC = () => {
                 </PanelSectionRow>
               </div>
             ))}
+          </>
+        )}
+      </PanelSection>
+
+      {/* 2. Suspended Games (Collapsible Multi-Game Quick Resume Menu) */}
+      <PanelSection title={`Suspended Games (${totalSuspendedCount})`}>
+        {totalSuspendedCount === 0 ? (
+          <PanelSectionRow>
+            <div style={{ fontSize: "12px", color: "#8f98a0" }}>
+              No games suspended on disk. Suspend an active game above to pause it at 0 B RAM and
+              resume later right where you left off.
+            </div>
+          </PanelSectionRow>
+        ) : (
+          <>
+            <PanelSectionRow>
+              <ButtonItem
+                layout="below"
+                onClick={() => setSuspendedExpanded((prev) => !prev)}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    width: "100%",
+                    gap: "8px",
+                  }}
+                >
+                  <span style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                    {suspendedExpanded ? <FaChevronDown /> : <FaChevronRight />}
+                    <FaMoon color="#67c1f5" />
+                    {suspendedExpanded
+                      ? `Hide Suspended Games (${totalSuspendedCount})`
+                      : `Suspended Games (${totalSuspendedCount})`}
+                  </span>
+                  {totalSuspendedBytes > 0 && (
+                    <span style={{ fontSize: "11px", color: "#67c1f5", fontWeight: 600 }}>
+                      {formatBytes(totalSuspendedBytes)}
+                      {hasBgCompressing ? " • …" : ""}
+                    </span>
+                  )}
+                </div>
+              </ButtonItem>
+            </PanelSectionRow>
+
+            {suspendedExpanded && (
+              <>
+                {suspendedSessions.map((sess) => {
+                  const when = formatSuspendedTimestamp(sess.suspended_at_wall);
+                  const isResumingNow =
+                    sess.state === "RESUMING" ||
+                    busyAction === `resume:${sess.sock_path}` ||
+                    (Boolean(sess.op_progress?.active) && sess.op_progress?.operation === "resume");
+                  const bgProg = sess.bg_compress_progress;
+                  const sz =
+                    sess.slot_compressed_bytes > 0
+                      ? formatBytes(sess.slot_compressed_bytes)
+                      : "Saved on disk";
+                  const mbpsStr =
+                    sess.compression_mb_per_sec > 0
+                      ? ` • ${sess.compression_mb_per_sec.toFixed(0)} MB/s`
+                      : "";
+                  const ratioStr =
+                    sess.slot_raw_bytes > 0 &&
+                    sess.slot_compressed_bytes > 0 &&
+                    sess.slot_compressed_bytes < sess.slot_raw_bytes
+                      ? ` (${(sess.slot_raw_bytes / sess.slot_compressed_bytes).toFixed(1)}x)`
+                      : "";
+                  return (
+                    <div key={sess.session_id} style={{ width: "100%", marginBottom: "8px" }}>
+                      <PanelSectionRow>
+                        <div
+                          style={{
+                            width: "100%",
+                            padding: "7px 9px",
+                            borderRadius: "6px",
+                            background: "rgba(103, 193, 245, 0.08)",
+                            border: "1px solid rgba(103, 193, 245, 0.30)",
+                          }}
+                        >
+                          <div
+                            style={{
+                              display: "flex",
+                              justifyContent: "space-between",
+                              alignItems: "center",
+                            }}
+                          >
+                            <span
+                              style={{
+                                fontSize: "13px",
+                                fontWeight: 700,
+                                display: "flex",
+                                alignItems: "center",
+                                gap: "5px",
+                              }}
+                            >
+                              <FaMoon color="#67c1f5" /> {sess.title}
+                            </span>
+                            <span style={{ fontSize: "11px", color: "#67c1f5", fontWeight: 600 }}>
+                              {sz}
+                              {ratioStr}
+                            </span>
+                          </div>
+                          <div style={{ fontSize: "11px", color: "#b8bcbf", marginTop: "2px" }}>
+                            Suspended {when}
+                            {sess.bg_compressing ? "" : mbpsStr}
+                            {sess.game_on_microsd ? " • MicroSD install (disk snapshot)" : ""}
+                          </div>
+                          {sess.bg_compressing && (
+                            <div style={{ marginTop: "5px" }}>
+                              <div
+                                style={{
+                                  display: "flex",
+                                  justifyContent: "space-between",
+                                  fontSize: "10.5px",
+                                  color: "#93c5fd",
+                                  fontVariantNumeric: "tabular-nums",
+                                }}
+                              >
+                                <span>
+                                  Compressing ({bgProg?.codec || config.compression})
+                                  {bgProg && bgProg.speed_mb_per_sec > 0
+                                    ? ` • ${bgProg.speed_mb_per_sec.toFixed(0)} MB/s`
+                                    : ""}
+                                  {bgProg && bgProg.eta_sec > 0
+                                    ? ` • ~${Math.ceil(bgProg.eta_sec)}s left`
+                                    : ""}
+                                </span>
+                                <span>{bgProg ? `${bgProg.progress_pct}%` : "…"}</span>
+                              </div>
+                              <ProgressBar ratio={(bgProg?.progress_pct ?? 15) / 100} color="#38bdf8" />
+                            </div>
+                          )}
+                          {isResumingNow && (
+                            <div style={{ marginTop: "6px" }}>
+                              <LiveProgressCard
+                                title={sess.title}
+                                progress={
+                                  sess.op_progress?.active
+                                    ? sess.op_progress
+                                    : {
+                                        active: true,
+                                        operation: "resume",
+                                        stage: "decompress",
+                                        stage_label: "Restoring from disk…",
+                                        stage_index: 1,
+                                        stage_total: 3,
+                                        started_at: 0,
+                                        est_total_sec: 8,
+                                        elapsed_sec: 0,
+                                        eta_sec: 8,
+                                        progress_pct: 5,
+                                        vram_bytes: sess.slot_vram_evicted_bytes,
+                                        raw_bytes: sess.slot_raw_bytes,
+                                        compressed_bytes: sess.slot_compressed_bytes,
+                                        speed_mb_per_sec: 0,
+                                        compression_mb_per_sec: 0,
+                                      }
+                                }
+                              />
+                            </div>
+                          )}
+                          {sess.last_error && (
+                            <div style={{ fontSize: "10px", color: "#fca5a5", marginTop: "3px" }}>
+                              Last error: {sess.last_error.slice(0, 140)}
+                            </div>
+                          )}
+                          {devEnabled && sess.last_suspend?.timings && (
+                            <StageTimingsCard timings={sess.last_suspend.timings} />
+                          )}
+                        </div>
+                      </PanelSectionRow>
+                      <PanelSectionRow>
+                        <ButtonItem
+                          layout="below"
+                          disabled={busyAction !== null || isResumingNow}
+                          onClick={() =>
+                            void handleResumeRemote(
+                              sess,
+                              runningSessions.length > 0 && !autoSwitchEnabled
+                            )
+                          }
+                        >
+                          <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                            <FaPlay />{" "}
+                            {isResumingNow
+                              ? `Resuming from disk (${sess.op_progress?.progress_pct || 5}%)…`
+                              : runningSessions.length > 0
+                                ? `Switch & Resume (Sleeps ${runningSessions[0].title})`
+                                : "Resume Game"}
+                          </div>
+                        </ButtonItem>
+                      </PanelSectionRow>
+                      <PanelSectionRow>
+                        <ButtonItem
+                          layout="below"
+                          disabled={busyAction !== null}
+                          onClick={() => void handleDiscardRemote(sess)}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                            <FaTrash /> Close &amp; Discard Snapshot
+                          </div>
+                        </ButtonItem>
+                      </PanelSectionRow>
+                    </div>
+                  );
+                })}
+
+                {standaloneSlots.map((slot) => (
+                  <div key={slot.slot_id} style={{ width: "100%", marginBottom: "8px" }}>
+                    <PanelSectionRow>
+                      <div style={{ width: "100%" }}>
+                        <div
+                          style={{
+                            display: "flex",
+                            justifyContent: "space-between",
+                            alignItems: "center",
+                          }}
+                        >
+                          <span style={{ fontSize: "13px", fontWeight: 600 }}>{slot.title}</span>
+                          <span style={{ fontSize: "11px", color: "#67c1f5" }}>
+                            {formatBytes(slot.size_bytes)}
+                          </span>
+                        </div>
+                        <div style={{ fontSize: "11px", color: "#8f98a0" }}>
+                          Suspended {formatSuspendedTimestamp(slot.created_at_wall)} •{" "}
+                          {slot.compression} ({slot.compression_ratio}x)
+                          {slot.game_on_microsd ? " • MicroSD install" : ""}
+                        </div>
+                        {devEnabled && <StageTimingsCard timings={slot.timings} />}
+                      </div>
+                    </PanelSectionRow>
+                    <PanelSectionRow>
+                      <ButtonItem
+                        layout="below"
+                        disabled={busyAction !== null}
+                        onClick={() => void handleResumeLegacy(slot)}
+                      >
+                        <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                          <FaPlay />{" "}
+                          {busyAction === `resume:${slot.slot_id}` ? "Resuming…" : "Resume Game"}
+                        </div>
+                      </ButtonItem>
+                    </PanelSectionRow>
+                    <PanelSectionRow>
+                      <ButtonItem
+                        layout="below"
+                        disabled={busyAction !== null}
+                        onClick={() => void handleDiscardLegacy(slot)}
+                      >
+                        <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                          <FaTrash /> Discard Snapshot
+                        </div>
+                      </ButtonItem>
+                    </PanelSectionRow>
+                  </div>
+                ))}
+              </>
+            )}
           </>
         )}
       </PanelSection>

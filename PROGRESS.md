@@ -1,13 +1,45 @@
 # SleepyMachine — Session Progress & Pickup Guide
 
-**Last Updated:** 2026-12-17 01:51 CST  
+**Last Updated:** 2026-12-17 02:16 CST  
 **Repository:** `https://github.com/Daggenthal/SleepyMachine`  
 **Workspace:** `/home/deck/Documents/VMTest`  
 **Target Hardware:** Valve Steam Machine (RADV NAVI33, 8 GiB VRAM + 16 GiB RAM, Micron 2500 512 GB NVMe, Linux 7.2.15-valve1, 4K `3840×2160` 240 Hz Wayland/KWin + Xwayland `:0`). Secondary target: Steam Deck (16 GiB unified APU + optional non-Express MicroSD).
 
 ---
 
-## Latest Update (2026-12-17 01:51 CST) — Fixed Post-Sleep/Multi-Cycle `VK_ERROR_DEVICE_LOST` (`ring gfx_0.0.0 timeout`) on Torn Mid-Frame DX12 Submissions & `VkQueryPool` Initialization
+## Latest Update (2026-12-17 02:16 CST) — Multi-Game + System Sleep + Direct Steam "Play" Auto-Resume Verified; Decky QAM UI Reorganized
+
+**Verified Live in Gaming Mode** (from `~/Desktop/SleepyMachine-Report-20261217-020617.txt`):
+- **Full end-to-end milestone achieved:** Suspended **3 games simultaneously** (`DragonSword: Awakening` UE5.3/DX12, `TurretGirls` DX11/DXVK, `Torchlight III` DX11/DXVK), put the **Steam Machine into System Sleep**, woke it back up, and hit **"Play" directly inside Steam** — games picked up right where they left off!
+- **7/7 suspends & 4/4 resumes succeeded cleanly (`ok=True`, `0` DRM FD leaks, `0` CRIU/netlink failures):**
+  - `DragonSword: Awakening` (`6.6 GiB → 2.7 GiB`, `2.44× zstd-fast`): Suspend `6.7–9.5s`, Resume `7.8–11.0s` (`1st frame 8.0–11.2s`) across 3 cycles + host sleep.
+  - `TurretGirls` (`2.6 GiB → 737 MiB`, `3.59×`): Suspend `2.5–2.8s`, Resume `2.33s` (`1st frame 2.56s`).
+  - `Torchlight III` (`3.0 GiB → 1.1 GiB`, `2.7×`): Suspend `2.54s`.
+  - Thermals & NVMe healthy (`56.5°C` CPU, `56.0°C` GPU, `1051 RPM`, `4.47 / 40 GiB` pool).
+
+### UI Update Shipped (`decky_plugin/`):
+- **Reorganized Decky QAM Layout (`decky_plugin/src/index.tsx`):**
+  - Moved **Running Games** to the top of the panel (immediately below transient `In Progress` / `System Safeguards` / `Last Error` banners) so **Suspend Game** requires zero scrolling even with many suspended games.
+  - Placed **Suspended Games** below it inside a **collapsible menu** (collapsed by default; shows game count + total snapshot size and expands/collapses on one button press).
+  - Verified `tsc --noEmit` + Rollup build (**0 errors**) and repackaged `dist/SleepyMachine-decky.zip` (ready for **Decky → Settings → Developer → Install Plugin from ZIP**).
+
+### Next-Session Pickup Checklist (Known Issues & High-Value Improvements):
+1. **Fix `vkWaitForPresentKHR` / `vkWaitForPresent2KHR -> VK_ERROR_DEVICE_LOST (-4)` log spam:**
+   - Observed 1,167× in `Torchlight III` (DXVK, even before freeze) and ~15× in `DS:A` (VKD3D-Proton right after THAW swapchain recreate). Non-fatal (65–170 FPS unaffected) but spams logs and disrupts frame pacing under `DISABLE_GAMESCOPE_WSI=1` + `X11Proxy`. Investigate Mesa X11 WSI `VK_KHR_present_wait`/`present_wait2` behavior or cleanly filter/handle the extension in `vk_layer/src/dispatch_hooks.cpp`.
+2. **Investigate Intermittent Character Texture Corruption in `DS:A` (cape/clothes/legs, fixed by character swap):**
+   - Visual signature: neon green/magenta/black striped tiled VRAM on specific character textures while world/UI remain intact.
+   - Suspects to check in `vk_layer/`:
+     a) **Discarded pre-freeze upload/copy/skin-cache CBs** (`executable=133, discarded=133` in `DS:A`): consider draining/replaying pure `COPY`/transfer/compute CBs or waiting for transfer queues before freezing, or selectively preserving copy commands.
+     b) **Sparse memory bindings (`vkQueueBindSparse`)** for DX12 Reserved/Tiled Resources & Virtual Texturing (currently unhooked/unreplayed on `THAW`).
+     c) **`VkMemoryDedicatedAllocateInfo` preservation** on `THAW` `vkAllocateMemory` (`vk_layer/src/vram_eviction.cpp:2217`) so RADV DCC/tiling metadata matches dedicated allocations.
+3. **Prune/Deduplicate X11 Window Tracking Across Cycles:**
+   - Detected X11 window count grew across cycles (`DS:A`: `17 → 18 → 35`; `TurretGirls`: `21 → 27`). Deduplicate/filter destroyed or unmapped windows in `x11_window.py`.
+4. **High-Impact Quality-of-Life Ideas (see discussion):**
+   - **Auto-Suspend on SteamOS System Sleep / Low Battery** (systemd sleep hook / inhibitor so games aren't lost on reboot/power-off), **Quick-Resume Hotkey / One-Tap Suspend** (e.g. from QAM header), **Per-Game Compatibility Profiles / Blacklist**, **Snapshot Integrity / Thumbnail Preview** (capture last frame for suspended game cards), and **Persistent Snapshot Survival Across Full Reboot** (warm-resume or clear stale session cleanup on boot).
+
+---
+
+## Earlier Update (2026-12-17 01:51 CST) — Fixed Post-Sleep/Multi-Cycle `VK_ERROR_DEVICE_LOST` (`ring gfx_0.0.0 timeout`) on Torn Mid-Frame DX12 Submissions & `VkQueryPool` Initialization
 
 **Verified Live in Gaming Mode** (from `~/Desktop/SleepyMachine-Report-20261217-013605.txt` + `journalctl -k`):
 - **System Sleep Mode (`S3`/`s2idle`) + Steam Direct `"Play"` Auto-Resume + Step 17 Fix ALL SUCCEEDED!** `DS:A` survived Cycle 1 Suspend → Resume cleanly, Cycle 2 Suspend → Steam Machine Sleep Mode → Wake → hitting `"Play"` directly in Steam auto-resumed CRIU, reconnected Steamworks IPC, restored audio, mapped the window, and finished `THAW` Steps 1–18 cleanly with **0 `SIGSEGV`s** (`2340.8 ms`, `35/35` DRM aliases, `16,596` pipelines).
