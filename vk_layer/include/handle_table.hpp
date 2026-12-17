@@ -241,6 +241,7 @@ struct EventRecord {
     VkEvent app_handle = VK_NULL_HANDLE;
     VkEvent real_handle = VK_NULL_HANDLE;
     VkEventCreateInfo create_info{};
+    bool signaled_at_freeze = false;
 };
 
 struct ImageRecord {

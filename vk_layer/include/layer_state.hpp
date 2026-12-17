@@ -146,8 +146,14 @@ struct DeviceDispatchTable {
     PFN_vkDestroySemaphore DestroySemaphore = nullptr;
     PFN_vkCreateQueryPool CreateQueryPool = nullptr;
     PFN_vkDestroyQueryPool DestroyQueryPool = nullptr;
+    PFN_vkCmdResetQueryPool CmdResetQueryPool = nullptr;
+    PFN_vkCmdWriteTimestamp CmdWriteTimestamp = nullptr;
+    PFN_vkCmdBeginQuery CmdBeginQuery = nullptr;
+    PFN_vkCmdEndQuery CmdEndQuery = nullptr;
     PFN_vkCreateEvent CreateEvent = nullptr;
     PFN_vkDestroyEvent DestroyEvent = nullptr;
+    PFN_vkGetEventStatus GetEventStatus = nullptr;
+    PFN_vkSetEvent SetEvent = nullptr;
 
     // KHR Swapchain
     PFN_vkCreateSwapchainKHR CreateSwapchainKHR = nullptr;
@@ -330,6 +336,7 @@ struct DeviceData {
     PFN_vkSetDeviceLoaderData set_device_loader_data = nullptr;
     DeviceDispatchTable dispatch{};
     VkPhysicalDeviceMemoryProperties memory_properties{};
+    std::vector<VkQueueFamilyProperties> queue_family_props;
     DeviceCreateSnapshot create_snapshot{};
 
     // GPU VA & descriptor-buffer capture/replay state (preserves exact 64-bit GPU VAs across THAW)
@@ -380,6 +387,12 @@ struct DeviceData {
     bool has_preserved_loader_dispatch = false;
 
     bool torn_down_for_freeze = false;
+
+    // Post-THAW torn-frame protection: if a submit contains any stale pre-freeze command buffer
+    // (discard_until_reset), drop the entire torn batch and remaining graphics/compute submits
+    // (preserving all wait/signal semaphores & fences) until the torn frame ends at vkQueuePresentKHR.
+    bool dropping_torn_frame = false;
+    uint32_t torn_frame_submits_dropped = 0;
 };
 
 struct LiveTelemetry {
@@ -402,6 +415,8 @@ struct LiveTelemetry {
     std::atomic<int32_t> last_wait_fence_res{0};
 
     std::atomic<uint32_t> post_thaw_trace_budget{0};
+    std::atomic<uint32_t> post_thaw_wait_sem_trace_budget{0};
+    std::atomic<uint64_t> present_epoch{0};
 };
 
 class IpcServer;
@@ -437,11 +452,22 @@ public:
     void bump_thaw_generation(uint32_t trace_budget) {
         thaw_generation_.fetch_add(1, std::memory_order_acq_rel);
         telemetry_.post_thaw_trace_budget.store(trace_budget, std::memory_order_release);
+        telemetry_.post_thaw_wait_sem_trace_budget.store(trace_budget > 0 ? 4u : 0u, std::memory_order_release);
     }
     bool consume_post_thaw_trace() {
         uint32_t cur = telemetry_.post_thaw_trace_budget.load(std::memory_order_relaxed);
         while (cur > 0) {
             if (telemetry_.post_thaw_trace_budget.compare_exchange_weak(
+                    cur, cur - 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    bool consume_post_thaw_wait_sem_trace() {
+        uint32_t cur = telemetry_.post_thaw_wait_sem_trace_budget.load(std::memory_order_relaxed);
+        while (cur > 0) {
+            if (telemetry_.post_thaw_wait_sem_trace_budget.compare_exchange_weak(
                     cur, cur - 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
                 return true;
             }

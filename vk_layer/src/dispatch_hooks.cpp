@@ -612,8 +612,14 @@ void LayerRuntime::populate_device_dispatch(
     dt.DestroySemaphore = reinterpret_cast<PFN_vkDestroySemaphore>(load("vkDestroySemaphore"));
     dt.CreateQueryPool = reinterpret_cast<PFN_vkCreateQueryPool>(load("vkCreateQueryPool"));
     dt.DestroyQueryPool = reinterpret_cast<PFN_vkDestroyQueryPool>(load("vkDestroyQueryPool"));
+    dt.CmdResetQueryPool = reinterpret_cast<PFN_vkCmdResetQueryPool>(load("vkCmdResetQueryPool"));
+    dt.CmdWriteTimestamp = reinterpret_cast<PFN_vkCmdWriteTimestamp>(load("vkCmdWriteTimestamp"));
+    dt.CmdBeginQuery = reinterpret_cast<PFN_vkCmdBeginQuery>(load("vkCmdBeginQuery"));
+    dt.CmdEndQuery = reinterpret_cast<PFN_vkCmdEndQuery>(load("vkCmdEndQuery"));
     dt.CreateEvent = reinterpret_cast<PFN_vkCreateEvent>(load("vkCreateEvent"));
     dt.DestroyEvent = reinterpret_cast<PFN_vkDestroyEvent>(load("vkDestroyEvent"));
+    dt.GetEventStatus = reinterpret_cast<PFN_vkGetEventStatus>(load("vkGetEventStatus"));
+    dt.SetEvent = reinterpret_cast<PFN_vkSetEvent>(load("vkSetEvent"));
 
     dt.CreateSwapchainKHR = reinterpret_cast<PFN_vkCreateSwapchainKHR>(load("vkCreateSwapchainKHR"));
     dt.DestroySwapchainKHR = reinterpret_cast<PFN_vkDestroySwapchainKHR>(load("vkDestroySwapchainKHR"));
@@ -1192,6 +1198,15 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateDevice(
     if (inst && inst->dispatch.GetPhysicalDeviceMemoryProperties) {
         inst->dispatch.GetPhysicalDeviceMemoryProperties(real_phys, &dev->memory_properties);
     }
+    if (inst && inst->dispatch.GetPhysicalDeviceQueueFamilyProperties) {
+        uint32_t qf_count = 0;
+        inst->dispatch.GetPhysicalDeviceQueueFamilyProperties(real_phys, &qf_count, nullptr);
+        if (qf_count > 0) {
+            dev->queue_family_props.resize(qf_count);
+            inst->dispatch.GetPhysicalDeviceQueueFamilyProperties(
+                real_phys, &qf_count, dev->queue_family_props.data());
+        }
+    }
 
     if (pCreateInfo) {
         if (pCreateInfo->ppEnabledExtensionNames) {
@@ -1373,6 +1388,12 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueueSubmit(
     {
         std::lock_guard<std::mutex> lock(dev.state_mutex);
         real_fence = translate_handle(dev.fences, fence);
+        const bool queue_is_gfx_comp =
+            (wq->family_index >= dev.queue_family_props.size()) ||
+            ((dev.queue_family_props[wq->family_index].queueFlags &
+              (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) != 0);
+        const bool has_swapchains = !dev.swapchains.empty();
+        bool dropped_for_torn_frame = false;
 
         for (uint32_t i = 0; i < submitCount; ++i) {
             translated_submits[i] = pSubmits[i];
@@ -1397,13 +1418,46 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueueSubmit(
             translated_submits[i].pWaitSemaphores = wait_sems[i].empty() ? nullptr : wait_sems[i].data();
             translated_submits[i].pWaitDstStageMask = wait_stages[i].empty() ? nullptr : wait_stages[i].data();
 
-            cmd_bufs[i].reserve(pSubmits[i].commandBufferCount);
-            uint32_t skipped_cbs = 0;
+            uint32_t stale_cbs = 0;
             for (uint32_t j = 0; j < pSubmits[i].commandBufferCount; ++j) {
                 auto* wcb = unwrap_cmd(pSubmits[i].pCommandBuffers[j]);
                 if (wcb->discard_until_reset) {
-                    ++skipped_cbs;
+                    ++stale_cbs;
+                }
+            }
+            bool drop_entire_batch = (stale_cbs > 0);
+            if (stale_cbs > 0) {
+                if (has_swapchains && queue_is_gfx_comp && !dev.dropping_torn_frame) {
+                    dev.dropping_torn_frame = true;
+                    dev.torn_frame_submits_dropped = 0;
+                    SQR_LOG_INFO(
+                        "[POST-THAW] vkQueueSubmit detected torn frame (%u/%u stale pre-freeze CBs) — dropping entire batch & draining torn frame until vkQueuePresentKHR (preserving sync)",
+                        stale_cbs, pSubmits[i].commandBufferCount);
                 } else {
+                    SQR_LOG_INFO(
+                        "[POST-THAW] vkQueueSubmit dropped torn batch (%u/%u stale pre-freeze CBs, preserving sync)",
+                        stale_cbs, pSubmits[i].commandBufferCount);
+                }
+            } else if (dev.dropping_torn_frame && queue_is_gfx_comp) {
+                constexpr uint32_t kMaxTornFrameSubmits = 128u;
+                if (dev.torn_frame_submits_dropped < kMaxTornFrameSubmits) {
+                    drop_entire_batch = true;
+                } else {
+                    SQR_LOG_WARN(
+                        "[POST-THAW] vkQueueSubmit torn-frame drain cap (%u submits) reached without vkQueuePresentKHR — resuming normal submits",
+                        dev.torn_frame_submits_dropped);
+                    dev.dropping_torn_frame = false;
+                    dev.torn_frame_submits_dropped = 0;
+                }
+            }
+            if (drop_entire_batch && dev.dropping_torn_frame && pSubmits[i].commandBufferCount > 0) {
+                dropped_for_torn_frame = true;
+            }
+
+            cmd_bufs[i].reserve(drop_entire_batch ? 0 : pSubmits[i].commandBufferCount);
+            for (uint32_t j = 0; j < pSubmits[i].commandBufferCount; ++j) {
+                auto* wcb = unwrap_cmd(pSubmits[i].pCommandBuffers[j]);
+                if (!drop_entire_batch) {
                     cmd_bufs[i].push_back(wcb->real);
                 }
                 if (wcb->begin_flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) {
@@ -1412,10 +1466,6 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueueSubmit(
                     wcb->replayable = false;
                     wcb->replay_ops.clear();
                 }
-            }
-            if (skipped_cbs > 0) {
-                SQR_LOG_INFO("[POST-THAW] vkQueueSubmit skipped %u/%u stale pre-freeze command buffer(s) (preserving sync)",
-                             skipped_cbs, pSubmits[i].commandBufferCount);
             }
             translated_submits[i].commandBufferCount = static_cast<uint32_t>(cmd_bufs[i].size());
             translated_submits[i].pCommandBuffers = cmd_bufs[i].empty() ? nullptr : cmd_bufs[i].data();
@@ -1430,6 +1480,9 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueueSubmit(
                 sig_sems[i][j] = translate_handle(dev.semaphores, app_sig);
             }
             translated_submits[i].pSignalSemaphores = sig_sems[i].empty() ? nullptr : sig_sems[i].data();
+        }
+        if (dropped_for_torn_frame) {
+            ++dev.torn_frame_submits_dropped;
         }
     }
 
@@ -1461,6 +1514,12 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueueSubmit2(
     {
         std::lock_guard<std::mutex> lock(dev.state_mutex);
         real_fence = translate_handle(dev.fences, fence);
+        const bool queue_is_gfx_comp =
+            (wq->family_index >= dev.queue_family_props.size()) ||
+            ((dev.queue_family_props[wq->family_index].queueFlags &
+              (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) != 0);
+        const bool has_swapchains = !dev.swapchains.empty();
+        bool dropped_for_torn_frame = false;
         for (uint32_t i = 0; i < submitCount; ++i) {
             translated_submits[i] = pSubmits[i];
             for (uint32_t j = 0; j < pSubmits[i].waitSemaphoreInfoCount; ++j) {
@@ -1481,14 +1540,47 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueueSubmit2(
             translated_submits[i].waitSemaphoreInfoCount = static_cast<uint32_t>(wait_infos[i].size());
             translated_submits[i].pWaitSemaphoreInfos = wait_infos[i].empty() ? nullptr : wait_infos[i].data();
 
-            cb_infos[i].reserve(pSubmits[i].commandBufferInfoCount);
-            uint32_t skipped_cbs = 0;
+            uint32_t stale_cbs = 0;
+            for (uint32_t j = 0; j < pSubmits[i].commandBufferInfoCount; ++j) {
+                auto* wcb = unwrap_cmd(pSubmits[i].pCommandBufferInfos[j].commandBuffer);
+                if (wcb->discard_until_reset) {
+                    ++stale_cbs;
+                }
+            }
+            bool drop_entire_batch = (stale_cbs > 0);
+            if (stale_cbs > 0) {
+                if (has_swapchains && queue_is_gfx_comp && !dev.dropping_torn_frame) {
+                    dev.dropping_torn_frame = true;
+                    dev.torn_frame_submits_dropped = 0;
+                    SQR_LOG_INFO(
+                        "[POST-THAW] vkQueueSubmit2 detected torn frame (%u/%u stale pre-freeze CBs) — dropping entire batch & draining torn frame until vkQueuePresentKHR (preserving sync)",
+                        stale_cbs, pSubmits[i].commandBufferInfoCount);
+                } else {
+                    SQR_LOG_INFO(
+                        "[POST-THAW] vkQueueSubmit2 dropped torn batch (%u/%u stale pre-freeze CBs, preserving sync)",
+                        stale_cbs, pSubmits[i].commandBufferInfoCount);
+                }
+            } else if (dev.dropping_torn_frame && queue_is_gfx_comp) {
+                constexpr uint32_t kMaxTornFrameSubmits = 128u;
+                if (dev.torn_frame_submits_dropped < kMaxTornFrameSubmits) {
+                    drop_entire_batch = true;
+                } else {
+                    SQR_LOG_WARN(
+                        "[POST-THAW] vkQueueSubmit2 torn-frame drain cap (%u submits) reached without vkQueuePresentKHR — resuming normal submits",
+                        dev.torn_frame_submits_dropped);
+                    dev.dropping_torn_frame = false;
+                    dev.torn_frame_submits_dropped = 0;
+                }
+            }
+            if (drop_entire_batch && dev.dropping_torn_frame && pSubmits[i].commandBufferInfoCount > 0) {
+                dropped_for_torn_frame = true;
+            }
+
+            cb_infos[i].reserve(drop_entire_batch ? 0 : pSubmits[i].commandBufferInfoCount);
             for (uint32_t j = 0; j < pSubmits[i].commandBufferInfoCount; ++j) {
                 auto ci = pSubmits[i].pCommandBufferInfos[j];
                 auto* wcb = unwrap_cmd(ci.commandBuffer);
-                if (wcb->discard_until_reset) {
-                    ++skipped_cbs;
-                } else {
+                if (!drop_entire_batch) {
                     ci.commandBuffer = wcb->real;
                     cb_infos[i].push_back(ci);
                 }
@@ -1498,10 +1590,6 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueueSubmit2(
                     wcb->replayable = false;
                     wcb->replay_ops.clear();
                 }
-            }
-            if (skipped_cbs > 0) {
-                SQR_LOG_INFO("[POST-THAW] vkQueueSubmit2 skipped %u/%u stale pre-freeze command buffer(s) (preserving sync)",
-                             skipped_cbs, pSubmits[i].commandBufferInfoCount);
             }
             translated_submits[i].commandBufferInfoCount = static_cast<uint32_t>(cb_infos[i].size());
             translated_submits[i].pCommandBufferInfos = cb_infos[i].empty() ? nullptr : cb_infos[i].data();
@@ -1517,6 +1605,9 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueueSubmit2(
                 si.semaphore = translate_handle(dev.semaphores, si.semaphore);
             }
             translated_submits[i].pSignalSemaphoreInfos = sig_infos[i].data();
+        }
+        if (dropped_for_torn_frame) {
+            ++dev.torn_frame_submits_dropped;
         }
     }
 
@@ -4664,7 +4755,8 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkWaitSemaphores(
     }
 
     tel.last_wait_sem_res.store(static_cast<int32_t>(res), std::memory_order_relaxed);
-    if ((res != VK_SUCCESS && !(res == VK_TIMEOUT && timeout == 0)) || runtime.consume_post_thaw_trace()) {
+    if ((res != VK_SUCCESS && !(res == VK_TIMEOUT && timeout == 0)) ||
+        runtime.consume_post_thaw_wait_sem_trace()) {
         uint64_t target_val = (pWaitInfo && pWaitInfo->pValues && pWaitInfo->semaphoreCount > 0) ? pWaitInfo->pValues[0] : 0;
         SQR_LOG_INFO("[TRACE] vkWaitSemaphores(count=%u, val0=%llu, timeout=%llu) -> VkResult=%d",
                      pWaitInfo ? pWaitInfo->semaphoreCount : 0u,
@@ -5119,6 +5211,12 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(
     bool force_out_of_date = false;
     {
         std::lock_guard<std::mutex> lock(dev.state_mutex);
+        if (dev.dropping_torn_frame) {
+            SQR_LOG_INFO("[POST-THAW] Torn frame drained cleanly (%u submit(s) dropped before vkQueuePresentKHR)",
+                         dev.torn_frame_submits_dropped);
+            dev.dropping_torn_frame = false;
+            dev.torn_frame_submits_dropped = 0;
+        }
         for (uint32_t i = 0; i < pPresentInfo->waitSemaphoreCount; ++i) {
             VkSemaphore app_sem = pPresentInfo->pWaitSemaphores[i];
             auto sit = dev.semaphores.find(app_sem);
@@ -5269,6 +5367,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(
         }
         tel.presents_ood.fetch_add(1, std::memory_order_relaxed);
         tel.last_present_res.store(static_cast<int32_t>(VK_ERROR_OUT_OF_DATE_KHR), std::memory_order_relaxed);
+        tel.present_epoch.fetch_add(1, std::memory_order_release);
         SQR_LOG_INFO("[POST-THAW] vkQueuePresentKHR forced VK_ERROR_OUT_OF_DATE_KHR (drained=%zu wait sems, signaled=%zu fences)",
                      drain_sems.size(), real_present_fences.size());
         return VK_ERROR_OUT_OF_DATE_KHR;
@@ -5276,6 +5375,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(
 
     VkResult res = dev.dispatch.QueuePresentKHR(wq->real, &translated);
     tel.last_present_res.store(static_cast<int32_t>(res), std::memory_order_relaxed);
+    tel.present_epoch.fetch_add(1, std::memory_order_release);
     if (res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR) {
         tel.presents_ok.fetch_add(1, std::memory_order_relaxed);
         runtime.increment_present_count();

@@ -1,13 +1,36 @@
 # SleepyMachine — Session Progress & Pickup Guide
 
-**Last Updated:** 2026-12-17 01:28 CST  
+**Last Updated:** 2026-12-17 01:51 CST  
 **Repository:** `https://github.com/Daggenthal/SleepyMachine`  
 **Workspace:** `/home/deck/Documents/VMTest`  
 **Target Hardware:** Valve Steam Machine (RADV NAVI33, 8 GiB VRAM + 16 GiB RAM, Micron 2500 512 GB NVMe, Linux 7.2.15-valve1, 4K `3840×2160` 240 Hz Wayland/KWin + Xwayland `:0`). Secondary target: Steam Deck (16 GiB unified APU + optional non-Express MicroSD).
 
 ---
 
-## Latest Update (2026-12-17 01:28 CST) — Fixed Multi-Cycle VKD3D/DX12 `THAW` Step 17 `SIGSEGV` & Hardened System Sleep Mode (`S3`/`s2idle`) Resume
+## Latest Update (2026-12-17 01:51 CST) — Fixed Post-Sleep/Multi-Cycle `VK_ERROR_DEVICE_LOST` (`ring gfx_0.0.0 timeout`) on Torn Mid-Frame DX12 Submissions & `VkQueryPool` Initialization
+
+**Verified Live in Gaming Mode** (from `~/Desktop/SleepyMachine-Report-20261217-013605.txt` + `journalctl -k`):
+- **System Sleep Mode (`S3`/`s2idle`) + Steam Direct `"Play"` Auto-Resume + Step 17 Fix ALL SUCCEEDED!** `DS:A` survived Cycle 1 Suspend → Resume cleanly, Cycle 2 Suspend → Steam Machine Sleep Mode → Wake → hitting `"Play"` directly in Steam auto-resumed CRIU, reconnected Steamworks IPC, restored audio, mapped the window, and finished `THAW` Steps 1–18 cleanly with **0 `SIGSEGV`s** (`2340.8 ms`, `35/35` DRM aliases, `16,596` pipelines).
+- **Root Cause of Frozen Visuals (`amdgpu: ring gfx_0.0.0 timeout` → `VK_ERROR_DEVICE_LOST`):**
+  - `FREEZE #2` acquired `freeze_gate_` in `1.5 ms` right in the middle of UE5.3 recording Frame #5360 (`recording=1`, `17` unsubmitted pre-freeze command buffers).
+  - On `THAW #2`, `vkQueueSubmit2` omitted those `17` stale pre-freeze CBs (`skipped 1/5`, `6/9`, `4/7`, `6/7`) while **still executing the remaining half of those batches and the rest of Frame #5360** — breaking intra-frame GPU-driven dependencies (indirect draw/dispatch args, UAV/counter resets, barriers, and unresolved queries).
+  - Additionally, the `15` recreated `VkQueryPool`s (`qpools=15`) started with every slot `avail=0`; any `vkCmdCopyQueryPoolResults(..., VK_QUERY_RESULT_WAIT_BIT)` on a pre-freeze or skipped query emits a RADV `PKT3_WAIT_REG_MEM` spin-wait on `gfx_0.0.0`, triggering a 5-second kernel ring timeout (`signaled seq=12347784, emitted seq=12347791`, `Process GameThread thread vkd3d_queue`) → GPU reset → `VK_ERROR_DEVICE_LOST` (`-4`).
+
+### Fixes Shipped (`vk_layer/`):
+1. **Atomic Torn-Frame Drop (`vk_layer/include/layer_state.hpp`, `vk_layer/src/dispatch_hooks.cpp`):**
+   - If any `VkSubmitInfo`/`VkSubmitInfo2` batch contains stale pre-freeze command buffers (`discard_until_reset`), drop the **entire batch's command buffers** (preserving all wait/signal semaphores and fences) and drain remaining graphics/compute submits of that single torn frame (`dev.dropping_torn_frame`, capped at `128` submits) until `vkQueuePresentKHR` (which already returns `VK_ERROR_OUT_OF_DATE_KHR` so VKD3D-Proton/DXVK immediately recreates the swapchain and renders the next frame 100% intact). Pure transfer queues are unaffected.
+2. **Pre-Available `VkQueryPool` Initialization & `VkEvent` State Restoration on `THAW` (`vk_layer/include/handle_table.hpp`, `vk_layer/include/layer_state.hpp`, `vk_layer/src/vram_eviction.cpp`, `vk_layer/src/dispatch_hooks.cpp`):**
+   - Added `initialize_restored_query_pools()` on `THAW`: resets and populates every recreated `TIMESTAMP`, `OCCLUSION`, and `PIPELINE_STATISTICS` `VkQueryPool` slot on a graphics queue so all slots start `avail=1`, eliminating `PKT3_WAIT_REG_MEM` GPU hangs on pre-freeze/torn-frame query resolves.
+   - Snapshot `vkGetEventStatus` on `FREEZE` and re-signal `VK_EVENT_SET` events via `vkSetEvent` on `THAW`.
+3. **Frame-Boundary `FREEZE` Alignment, Atomic Persistent-Mapping Swap & Better Post-`THAW` Tracing (`vk_layer/include/layer_state.hpp`, `vk_layer/src/vram_eviction.cpp`, `vk_layer/src/dispatch_hooks.cpp`):**
+   - Best-effort `vkQueuePresentKHR` frame-boundary alignment (capped at `40 ms`) before `FREEZE` grabs `freeze_gate_` so active games freeze cleanly between frames.
+   - Cycle 2+ `direct_alias_ptr` persistent mappings are now atomically replaced via `mmap(MAP_FIXED)` with zero unmapped window during teardown.
+   - Gave `vkWaitSemaphores` its own 4-call post-`THAW` trace budget so `VK_SUCCESS` waits no longer starve `vkQueueSubmit2` / `vkAcquireNextImageKHR` / `vkQueuePresentKHR` traces.
+   - Rebuilt `vk_layer/build/libVkLayer_STEAM_QUICK_RESUME.so` cleanly (`0` errors, no Decky ZIP reinstall required) and verified **50/50 Python unit tests pass** (`1` sandbox-skipped `unshare`).
+
+---
+
+## Earlier Update (2026-12-17 01:28 CST) — Fixed Multi-Cycle VKD3D/DX12 `THAW` Step 17 `SIGSEGV` & Hardened System Sleep Mode (`S3`/`s2idle`) Resume
 
 **Verified Live in Gaming Mode** (from `~/Desktop/SleepyMachine-Report-20261217-011416.txt`):
 - **Multi-Game Quick Switch (`TG` ↔ `DS:A`) confirmed working cleanly!** Both `TurretGirls` (DX11/DXVK) and `DragonSword: Awakening` (UE5.3 + DX12/VKD3D-Proton) swapped back and forth seamlessly (`TG` resume `3.59s`, `DS:A` resume `8.28s`).

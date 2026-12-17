@@ -12,6 +12,7 @@
 #include <limits>
 #include <new>
 #include <sys/mman.h>
+#include <thread>
 #include <unistd.h>
 
 namespace sqr {
@@ -142,6 +143,154 @@ bool pick_transfer_queue(DeviceData& dev, VkQueue& out_queue, uint32_t& out_fami
     }
 
     return false;
+}
+
+// Initialize all recreated VkQueryPools so every slot has availability=1 on THAW.
+// Prevents RADV PKT3_WAIT_REG_MEM GPU ring timeouts when VKD3D-Proton/DX12 resolves
+// a pre-freeze or torn-frame query via vkCmdCopyQueryPoolResults(..., VK_QUERY_RESULT_WAIT_BIT).
+void initialize_restored_query_pools(DeviceData& dev) {
+    if (dev.query_pools.empty() || !dev.dispatch.CreateCommandPool ||
+        !dev.dispatch.AllocateCommandBuffers || !dev.dispatch.BeginCommandBuffer ||
+        !dev.dispatch.EndCommandBuffer || !dev.dispatch.QueueSubmit ||
+        !dev.dispatch.QueueWaitIdle || !dev.dispatch.DestroyCommandPool ||
+        !dev.dispatch.CmdResetQueryPool) {
+        return;
+    }
+
+    VkQueue q = VK_NULL_HANDLE;
+    uint32_t q_family = 0;
+    bool is_graphics = false;
+    bool ts_valid = true;
+
+    for (const auto& wq : dev.queues) {
+        if (!wq || wq->real == VK_NULL_HANDLE) continue;
+        bool has_gfx = (wq->family_index < dev.queue_family_props.size())
+                           ? ((dev.queue_family_props[wq->family_index].queueFlags & VK_QUEUE_GRAPHICS_BIT) != 0)
+                           : true;
+        if (has_gfx) {
+            q = wq->real;
+            q_family = wq->family_index;
+            is_graphics = true;
+            ts_valid = (wq->family_index < dev.queue_family_props.size())
+                           ? (dev.queue_family_props[wq->family_index].timestampValidBits > 0)
+                           : true;
+            break;
+        }
+        if (q == VK_NULL_HANDLE) {
+            q = wq->real;
+            q_family = wq->family_index;
+            is_graphics = false;
+            ts_valid = (wq->family_index < dev.queue_family_props.size())
+                           ? (dev.queue_family_props[wq->family_index].timestampValidBits > 0)
+                           : true;
+        }
+    }
+    if (q == VK_NULL_HANDLE) {
+        if (!pick_transfer_queue(dev, q, q_family) || q == VK_NULL_HANDLE) {
+            return;
+        }
+        is_graphics = (q_family < dev.queue_family_props.size())
+                          ? ((dev.queue_family_props[q_family].queueFlags & VK_QUEUE_GRAPHICS_BIT) != 0)
+                          : true;
+        ts_valid = (q_family < dev.queue_family_props.size())
+                       ? (dev.queue_family_props[q_family].timestampValidBits > 0)
+                       : true;
+    }
+
+    VkCommandPoolCreateInfo pool_ci{};
+    pool_ci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    pool_ci.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT | VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    pool_ci.queueFamilyIndex = q_family;
+    VkCommandPool tmp_pool = VK_NULL_HANDLE;
+    if (dev.dispatch.CreateCommandPool(dev.real_device, &pool_ci, nullptr, &tmp_pool) != VK_SUCCESS ||
+        tmp_pool == VK_NULL_HANDLE) {
+        return;
+    }
+
+    VkCommandBufferAllocateInfo cb_ai{};
+    cb_ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cb_ai.commandPool = tmp_pool;
+    cb_ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cb_ai.commandBufferCount = 1;
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    if (dev.dispatch.AllocateCommandBuffers(dev.real_device, &cb_ai, &cb) != VK_SUCCESS || cb == VK_NULL_HANDLE) {
+        dev.dispatch.DestroyCommandPool(dev.real_device, tmp_pool, nullptr);
+        return;
+    }
+    if (*reinterpret_cast<uintptr_t*>(cb) == ICD_LOADER_MAGIC) {
+        *reinterpret_cast<void**>(cb) = *reinterpret_cast<void**>(dev.real_device);
+    }
+
+    uint32_t pools_inited = 0;
+    uint32_t slots_inited = 0;
+    constexpr uint32_t kMaxInitQueriesPerPool = 65536u;
+    constexpr uint32_t kChunkQueries = 4096u;
+
+    for (const auto& [_, qprec] : dev.query_pools) {
+        if (qprec.real_handle == VK_NULL_HANDLE || qprec.create_info.queryCount == 0 ||
+            qprec.create_info.queryCount > kMaxInitQueriesPerPool) {
+            continue;
+        }
+        const VkQueryType qt = qprec.create_info.queryType;
+        const bool do_ts = (qt == VK_QUERY_TYPE_TIMESTAMP) && ts_valid && dev.dispatch.CmdWriteTimestamp;
+        const bool do_begin_end =
+            (qt == VK_QUERY_TYPE_OCCLUSION || qt == VK_QUERY_TYPE_PIPELINE_STATISTICS) &&
+            is_graphics && dev.dispatch.CmdBeginQuery && dev.dispatch.CmdEndQuery;
+        if (!do_ts && !do_begin_end) {
+            continue;
+        }
+
+        bool pool_ok = true;
+        const uint32_t total_q = qprec.create_info.queryCount;
+        for (uint32_t first = 0; first < total_q; first += kChunkQueries) {
+            const uint32_t cnt = std::min(kChunkQueries, total_q - first);
+            VkCommandBufferBeginInfo bi{};
+            bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            if (dev.dispatch.BeginCommandBuffer(cb, &bi) != VK_SUCCESS) {
+                pool_ok = false;
+                break;
+            }
+            dev.dispatch.CmdResetQueryPool(cb, qprec.real_handle, first, cnt);
+            if (do_ts) {
+                for (uint32_t i = 0; i < cnt; ++i) {
+                    dev.dispatch.CmdWriteTimestamp(
+                        cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qprec.real_handle, first + i);
+                }
+            } else {
+                for (uint32_t i = 0; i < cnt; ++i) {
+                    dev.dispatch.CmdBeginQuery(cb, qprec.real_handle, first + i, 0);
+                    dev.dispatch.CmdEndQuery(cb, qprec.real_handle, first + i);
+                }
+            }
+            if (dev.dispatch.EndCommandBuffer(cb) != VK_SUCCESS) {
+                pool_ok = false;
+                break;
+            }
+            VkSubmitInfo si{};
+            si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+            si.commandBufferCount = 1;
+            si.pCommandBuffers = &cb;
+            if (dev.dispatch.QueueSubmit(q, 1, &si, VK_NULL_HANDLE) != VK_SUCCESS ||
+                dev.dispatch.QueueWaitIdle(q) != VK_SUCCESS) {
+                pool_ok = false;
+                break;
+            }
+            if (dev.dispatch.ResetCommandBuffer) {
+                dev.dispatch.ResetCommandBuffer(cb, 0);
+            }
+        }
+        if (pool_ok) {
+            ++pools_inited;
+            slots_inited += total_q;
+        }
+    }
+
+    dev.dispatch.DestroyCommandPool(dev.real_device, tmp_pool, nullptr);
+    if (pools_inited > 0) {
+        SQR_LOG_INFO("THAW: initialized %u/%zu VkQueryPool(s) (%u query slots marked available)",
+                     pools_inited, dev.query_pools.size(), slots_inited);
+    }
 }
 
 bool alias_drm_vma_to_app_va(void* real_ptr, void* app_va, size_t len) {
@@ -519,6 +668,37 @@ sqr_ipc_status_t VramEvictionController::freeze(LayerRuntime& runtime) {
         tel.active_acquires.load(std::memory_order_relaxed),
         tel.active_wait_presents.load(std::memory_order_relaxed));
     runtime.set_lifecycle_state(SQR_STATE_FREEZING);
+
+    // Best-effort alignment to the next vkQueuePresentKHR frame boundary (capped at 40 ms)
+    // so actively rendering games freeze cleanly between frames rather than mid-command-recording.
+    if (tel.presents_ok.load(std::memory_order_relaxed) > 0) {
+        bool has_swapchain = false;
+        for (const auto& d : runtime.snapshot_all_devices()) {
+            std::lock_guard<std::mutex> dl(d->state_mutex);
+            if (!d->swapchains.empty()) {
+                has_swapchain = true;
+                break;
+            }
+        }
+        if (has_swapchain) {
+            const uint64_t epoch0 = tel.present_epoch.load(std::memory_order_acquire);
+            const auto t_align0 = std::chrono::steady_clock::now();
+            while (tel.present_epoch.load(std::memory_order_acquire) == epoch0) {
+                const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - t_align0).count();
+                if (elapsed_ms >= 40) {
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            if (tel.present_epoch.load(std::memory_order_acquire) != epoch0) {
+                const double align_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t_align0).count();
+                SQR_LOG_DEBUG("FREEZE: aligned to vkQueuePresentKHR boundary in %.1f ms", align_ms);
+            }
+        }
+    }
+
     runtime.set_freeze_requested(true);
 
     const auto t_freeze_start = std::chrono::steady_clock::now();
@@ -1303,6 +1483,9 @@ void VramEvictionController::teardown_device_for_criu(DeviceData& dev) {
     if (dev.dispatch.DestroyEvent) {
         for (auto& [_, rec] : dev.events) {
             if (rec.real_handle != VK_NULL_HANDLE) {
+                rec.signaled_at_freeze =
+                    dev.dispatch.GetEventStatus &&
+                    (dev.dispatch.GetEventStatus(dev.real_device, rec.real_handle) == VK_EVENT_SET);
                 dev.dispatch.DestroyEvent(dev.real_device, rec.real_handle, nullptr);
                 rec.real_handle = VK_NULL_HANDLE;
             }
@@ -1333,18 +1516,54 @@ void VramEvictionController::teardown_device_for_criu(DeviceData& dev) {
     std::vector<PendingPin> pins;
     const size_t page_sz = static_cast<size_t>(sysconf(_SC_PAGESIZE));
 
+    uint32_t pinned_va_count = 0;
     if (dev.dispatch.FreeMemory) {
         for (auto& [_, rec] : dev.allocations) {
-            void* app_va = rec.direct_alias_ptr ? rec.direct_alias_ptr
-                                                : (!rec.shadow_ptr ? rec.real_mapped_ptr : nullptr);
-            if (rec.is_mapped && app_va && rec.size > 0) {
-                uintptr_t addr = reinterpret_cast<uintptr_t>(app_va);
+            // If direct_alias_ptr is distinct from RADV's real_mapped_ptr (Cycle 2+), atomically
+            // replace app_va with anonymous host RAM via MAP_FIXED without any unmapped hole!
+            if (rec.is_mapped && rec.direct_alias_ptr && rec.direct_alias_ptr != rec.real_mapped_ptr &&
+                rec.size > 0) {
+                uintptr_t addr = reinterpret_cast<uintptr_t>(rec.direct_alias_ptr);
                 if ((addr % page_sz) == 0) {
                     size_t aligned = ((static_cast<size_t>(rec.size) + page_sz - 1) / page_sz) * page_sz;
-                    pins.push_back({&rec, app_va, aligned});
+                    void* mapped = mmap(
+                        rec.direct_alias_ptr,
+                        aligned,
+                        PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+                        -1,
+                        0);
+                    if (mapped == rec.direct_alias_ptr) {
+                        if (!rec.host_backup.empty()) {
+                            std::memcpy(mapped, rec.host_backup.data(), std::min(rec.host_backup.size(), aligned));
+                            rec.host_backup.clear();
+                            rec.host_backup.shrink_to_fit();
+                        }
+                        rec.direct_alias_ptr = nullptr;
+                        rec.direct_alias_len = 0;
+                        rec.shadow_ptr = mapped;
+                        rec.shadow_is_mmap = true;
+                        rec.shadow_mmap_len = aligned;
+                        ++pinned_va_count;
+                    } else {
+                        unmap_direct_alias(rec);
+                        pins.push_back({&rec, reinterpret_cast<void*>(addr), aligned});
+                    }
+                } else {
+                    unmap_direct_alias(rec);
                 }
+            } else {
+                void* app_va = rec.direct_alias_ptr ? rec.direct_alias_ptr
+                                                    : (!rec.shadow_ptr ? rec.real_mapped_ptr : nullptr);
+                if (rec.is_mapped && app_va && rec.size > 0) {
+                    uintptr_t addr = reinterpret_cast<uintptr_t>(app_va);
+                    if ((addr % page_sz) == 0) {
+                        size_t aligned = ((static_cast<size_t>(rec.size) + page_sz - 1) / page_sz) * page_sz;
+                        pins.push_back({&rec, app_va, aligned});
+                    }
+                }
+                unmap_direct_alias(rec);
             }
-            unmap_direct_alias(rec);
             if (rec.real_mapped_ptr && dev.dispatch.UnmapMemory) {
                 dev.dispatch.UnmapMemory(dev.real_device, rec.real_handle);
                 rec.real_mapped_ptr = nullptr;
@@ -1360,7 +1579,6 @@ void VramEvictionController::teardown_device_for_criu(DeviceData& dev) {
 
     // Re-claim exact virtual addresses of persistently mapped buffers as anonymous host RAM
     // so cached application pointers remain valid during CRIU checkpoint and across THAW.
-    uint32_t pinned_va_count = 0;
     for (const auto& p : pins) {
         void* mapped = mmap(
             p.app_va,
@@ -1968,6 +2186,17 @@ sqr_ipc_status_t VramEvictionController::restore_device(
     dev.real_device = new_dev;
     dev.wrapped_device->real = new_dev;
     dev.torn_down_for_freeze = false;
+    dev.dropping_torn_frame = false;
+    dev.torn_frame_submits_dropped = 0;
+    if (dev.instance_data && dev.instance_data->dispatch.GetPhysicalDeviceQueueFamilyProperties) {
+        uint32_t qf_count = 0;
+        dev.instance_data->dispatch.GetPhysicalDeviceQueueFamilyProperties(real_phys, &qf_count, nullptr);
+        if (qf_count > 0) {
+            dev.queue_family_props.resize(qf_count);
+            dev.instance_data->dispatch.GetPhysicalDeviceQueueFamilyProperties(
+                real_phys, &qf_count, dev.queue_family_props.data());
+        }
+    }
     {
         std::lock_guard<std::mutex> flock(dev.fn_cache_mutex);
         dev.ext_fn_cache.clear();
@@ -3012,10 +3241,14 @@ sqr_ipc_status_t VramEvictionController::restore_device(
         res = dev.dispatch.CreateQueryPool(new_dev, &qprec.create_info, nullptr, &qprec.real_handle);
         if (res != VK_SUCCESS) return SQR_STATUS_ERR_VULKAN;
     }
+    initialize_restored_query_pools(dev);
 
     for (auto& [_, evrec] : dev.events) {
         res = dev.dispatch.CreateEvent(new_dev, &evrec.create_info, nullptr, &evrec.real_handle);
         if (res != VK_SUCCESS) return SQR_STATUS_ERR_VULKAN;
+        if (evrec.signaled_at_freeze && dev.dispatch.SetEvent) {
+            dev.dispatch.SetEvent(new_dev, evrec.real_handle);
+        }
     }
 
     // 18. Recreate VkCommandPools & VkCommandBuffers + safely replay static recorded command streams
