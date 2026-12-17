@@ -54,6 +54,7 @@ HAND_WRITTEN_HOOKS: Set[str] = {
     "vkQueueSubmit",
     "vkQueueSubmit2",
     "vkQueueSubmit2KHR",
+    "vkQueueBindSparse",
     "vkAllocateMemory",
     "vkFreeMemory",
     "vkMapMemory",
@@ -135,8 +136,17 @@ HAND_WRITTEN_HOOKS: Set[str] = {
     "vkCmdSetScissor",
     "vkCmdDraw",
     "vkCmdPipelineBarrier",
+    "vkCmdPipelineBarrier2",
+    "vkCmdPipelineBarrier2KHR",
     "vkCmdCopyBuffer",
+    "vkCmdCopyBuffer2",
+    "vkCmdCopyBuffer2KHR",
     "vkCmdCopyBufferToImage",
+    "vkCmdCopyBufferToImage2",
+    "vkCmdCopyBufferToImage2KHR",
+    "vkCmdCopyImage",
+    "vkCmdCopyImage2",
+    "vkCmdCopyImage2KHR",
     "vkCmdBeginDebugUtilsLabelEXT",
     "vkCmdEndDebugUtilsLabelEXT",
     "vkSetDebugUtilsObjectNameEXT",
@@ -1581,6 +1591,21 @@ def emit_command(
     if cmd.ret_type == "void":
         lines.append(f"    fn({arg_str});")
         if cmd.name.startswith("vkCmd") and cmd.params[0].type_name == "VkCommandBuffer":
+            is_transfer_or_debug = (
+                "Debug" in cmd.name
+                or "Checkpoint" in cmd.name
+                or cmd.name.startswith((
+                    "vkCmdCopy",
+                    "vkCmdFillBuffer",
+                    "vkCmdUpdateBuffer",
+                    "vkCmdClearColorImage",
+                    "vkCmdClearDepthStencilImage",
+                    "vkCmdPipelineBarrier",
+                ))
+            )
+            if not is_transfer_or_debug:
+                lines.append("    wcb->transfer_only = false;")
+                lines.append("    if (dev.desc_buf_capture_replay_enabled && wcb->replayable) { wcb->invalidate_replay(); }")
             rec_lines = emit_cmd_replay_recorder(cmd, struct_defs, auto_dev_structs)
             if rec_lines is None:
                 lines.append("    if (wcb->replayable) { wcb->invalidate_replay(); }")

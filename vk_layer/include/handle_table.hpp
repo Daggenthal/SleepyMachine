@@ -194,6 +194,8 @@ struct WrappedCommandBuffer {
     bool is_executable = false;
     bool has_recorded_stream = false;
     bool replayable = false;
+    bool transfer_only = true;
+    bool submitted_since_begin = false;
     bool inside_render_pass = false;
     bool discard_until_reset = false;
     VkCommandBufferUsageFlags begin_flags = 0;
@@ -220,6 +222,7 @@ struct BufferRecord {
     bool bound = false;
     VkDeviceMemory bound_memory = VK_NULL_HANDLE;
     VkDeviceSize bound_offset = 0;
+    std::vector<VkSparseMemoryBind> sparse_binds;
 
     uint64_t opaque_capture_address = 0;
     std::vector<uint8_t> capture_descriptor_data;
@@ -256,6 +259,8 @@ struct ImageRecord {
     VkDeviceMemory bound_memory = VK_NULL_HANDLE;
     VkDeviceSize bound_offset = 0;
     VkImageLayout last_known_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    std::vector<VkSparseMemoryBind> sparse_opaque_binds;
+    std::vector<VkSparseImageMemoryBind> sparse_image_binds;
 
     std::vector<uint8_t> capture_descriptor_data;
 };

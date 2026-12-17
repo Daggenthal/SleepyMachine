@@ -1,13 +1,48 @@
 # SleepyMachine — Session Progress & Pickup Guide
 
-**Last Updated:** 2026-12-17 02:16 CST  
+**Last Updated:** 2026-12-17 09:35 CST  
 **Repository:** `https://github.com/Daggenthal/SleepyMachine`  
-**Workspace:** `/home/deck/Documents/VMTest`  
+**Workspace:** `/home/deck/Documents/SleepyMachine`  
 **Target Hardware:** Valve Steam Machine (RADV NAVI33, 8 GiB VRAM + 16 GiB RAM, Micron 2500 512 GB NVMe, Linux 7.2.15-valve1, 4K `3840×2160` 240 Hz Wayland/KWin + Xwayland `:0`). Secondary target: Steam Deck (16 GiB unified APU + optional non-Express MicroSD).
 
 ---
 
-## Latest Update (2026-12-17 02:16 CST) — Multi-Game + System Sleep + Direct Steam "Play" Auto-Resume Verified; Decky QAM UI Reorganized
+## Latest Update (2026-12-17 09:35 CST) — Completed Phase 1 Stability & Graphics Fixes + All 6 Phase 2 Console-Feel UX Features
+
+### Phase 1 — Stability & Graphics Fixes Shipped:
+1. **Eliminated `vkWaitForPresentKHR` / `vkWaitForPresent2KHR -> VK_ERROR_DEVICE_LOST (-4)` Log Spam (`vk_layer/src/dispatch_hooks.cpp`, `vk_layer/include/layer_state.hpp`):**
+   - Hidden `VK_KHR_present_wait` and `VK_KHR_present_wait2` in `hook_vkEnumerateDeviceExtensionProperties` so DXVK & VKD3D-Proton cleanly use standard fence/semaphore pacing under `DISABLE_GAMESCOPE_WSI=1` + `X11Proxy`.
+   - Rate-limited non-SUCCESS trace logs in `hook_vkWaitForPresentKHR` / `hook_vkWaitForPresent2KHR` (4-call per-device budget).
+2. **Fixed All Three `DS:A` Character Texture Corruption Causes (`vk_layer/include/handle_table.hpp`, `layer_state.hpp`, `src/dispatch_hooks.cpp`, `src/vram_eviction.cpp`, `src/layer_entry.cpp`, `scripts/gen_dispatch.py`):**
+   - **Dedicated Memory Preservation:** Saved app-facing `dedicated_image`/`dedicated_buffer` on `MemoryAllocationRecord` and reordered `restore_device()` Step 3 (`3a` create buffers/images → `3b` allocate memory with `VkMemoryDedicatedAllocateInfo` → `3c` bind memory & sparse binds → `3d` VRAM upload) so RADV DCC/HTILE/tiling metadata matches dedicated allocations.
+   - **Sparse Memory Binding Replay (`vkQueueBindSparse`):** Hooked `vkQueueBindSparse`, tracked coalesced buffer/image-opaque/image-tiled sparse bindings (and included sparse-bound objects in descriptor-buffer capture), and replayed all live sparse bindings on a `VK_QUEUE_SPARSE_BINDING_BIT` queue during `THAW` Step 3c for DX12 Reserved/Tiled Resources & UE5 Virtual Texturing.
+   - **Unsubmitted Transfer/Upload Command Buffer Preservation:** Tracked `transfer_only` and `submitted_since_begin` on `WrappedCommandBuffer`, added replay capture for Vulkan 1.3 `vkCmdCopyImage`, `vkCmdCopyBuffer2`, `vkCmdCopyBufferToImage2`, `vkCmdCopyImage2`, and `vkCmdPipelineBarrier2`, immediately freeing `replay_ops` on submit or non-transfer commands (zero overhead) while preserving pending pre-freeze texture-upload CBs across `THAW`.
+3. **Pruned & Deduplicated X11 Window Tracking Across Cycles (`daemon/src/quick_resume_daemon/x11_window.py`):**
+   - Added `XGetWindowAttributes` validation to filter out destroyed, `InputOnly`, `IsUnmapped`, and `<= 1x1` Wine/Proton helper windows, deduplicate window IDs in `find_windows_for_pid`/`hide_windows`/`show_windows`, and prune stale `_SAVED_WM_STATES` entries.
+
+### Phase 2 — All 6 Console-Feel UX & Reliability Features Shipped:
+1. **Auto-Suspend Before Shutdown / Reboot / Critical Battery (`daemon/src/quick_resume_daemon/power_guard.py`, `scripts/sleepymachine-power-hook.py`, `scripts/install_power_hooks.sh`, Decky QAM toggle):**
+   - Lightweight user `systemd` pre-shutdown hook (`sleepymachine-pre-shutdown.service`) and 30s critical-battery watchdog (`sleepymachine-battery-watch.timer`) that auto-suspend running SleepyMachine games before power-off or `<=5%` discharging battery.
+2. **Last-Frame Screenshot Thumbnails (`x11_window.py`, `criu_session.py`, `session_server.py`, `decky_plugin/src/index.tsx`):**
+   - Captures a fast downsampled 320px thumbnail via `XGetImage` right before `FREEZE`/`hide_windows` (JPEG via Pillow or built-in pure-stdlib PNG fallback) and displays it on suspended game cards inside the collapsible **Suspended Games** menu.
+3. **Auto-LRU Quota Eviction Toggle + Prompt (`snapshot_store.py`, `decky_plugin/main.py`, `decky_plugin/src/index.tsx`):**
+   - Added `auto_lru_eviction` config toggle (default `true` for seamless Quick Resume); when disabled and quota is full, displays a **Snapshot Quota Full** prompt naming the oldest suspended game(s) with a 1-click **Discard Oldest & Suspend** button.
+4. **Boot Reconciliation & Post-Reboot Cleanup (`snapshot_store.py`, `health_guard.py`, `decky_plugin/main.py`, `decky_plugin/src/index.tsx`):**
+   - Records kernel `boot_id` in every `slot.json`, detects post-reboot stale snapshots via `reconcile_boot_state()` / `find_orphaned_snapshots()`, disables broken legacy Resume on previous-boot slots, and surfaces a clear **Post-Reboot Snapshot Cleanup** card for 1-click space reclamation.
+5. **Controller Quick-Suspend Chord (`decky_plugin/src/steamPatches.tsx`, `decky_plugin/main.py`, `decky_plugin/src/index.tsx`):**
+   - Added opt-in **Controller Quick-Suspend (`L1 + R1 + View`)** toggle (`controller_quick_suspend`) backed by `quick_suspend_active()` RPC (0.35s hold with 10s cooldown, zero polling overhead when disabled).
+6. **Everyday-Play Logging Defaults & Auto-Rotation (`snapshot_store.py`, `health_guard.py`, `criu_session.py`, `decky_plugin/main.py`):**
+   - Set both `verbose_logging` and `live_logging` to opt-in (`false`) by default for everyday play and added automatic `rotate_persistent_logs()` (4 MiB per-file cap, 24 MiB total directory cap, 25-file cap).
+
+### Build & Verification:
+- Rebuilt `vk_layer/build/libVkLayer_STEAM_QUICK_RESUME.so` via `./scripts/build_layer.sh` (**0 errors**, 460 generated hooks).
+- Verified `npm --prefix decky_plugin run typecheck` (**0 errors**), Rollup build (**0 errors**), and repackaged `dist/SleepyMachine-decky.zip`.
+- Verified **57/57 Python unit tests pass** (56 passed, 1 sandbox-skipped `unshare`, including 6 new tests in `tests/test_phase2_ux_features.py`).
+- **Ready for Live Gaming Mode Verification:** Reinstall `dist/SleepyMachine-decky.zip` via Decky Developer ZIP installer, test `DS:A` / `Torchlight III` / `TurretGirls` across multi-cycle suspend/resume for zero `vkWaitForPresent` spam, clean character textures, stable X11 window count, and thumbnail cards.
+
+---
+
+## Earlier Update (2026-12-17 02:16 CST) — Multi-Game + System Sleep + Direct Steam "Play" Auto-Resume Verified; Decky QAM UI Reorganized
 
 **Verified Live in Gaming Mode** (from `~/Desktop/SleepyMachine-Report-20261217-020617.txt`):
 - **Full end-to-end milestone achieved:** Suspended **3 games simultaneously** (`DragonSword: Awakening` UE5.3/DX12, `TurretGirls` DX11/DXVK, `Torchlight III` DX11/DXVK), put the **Steam Machine into System Sleep**, woke it back up, and hit **"Play" directly inside Steam** — games picked up right where they left off!

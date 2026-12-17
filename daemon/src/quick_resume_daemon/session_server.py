@@ -108,6 +108,7 @@ class CriuSessionServer:
             "game_log_path": str(self.session.game_log) if self.session.game_log else "",
             "live_log_path": str(self.session.live_log_path) if self.session.live_log_path else "",
             "live_logging": bool(self.session.live_logging),
+            "thumbnail_data_url": self.session.last_thumbnail_data_url,
             "sentinel_pid": self.session.steam_proxy.sentinel_pid,
             "last_suspend": self._last_suspend,
             "last_resume": self._last_resume,

@@ -29,6 +29,7 @@ from .health_guard import (
     check_thermal_and_fan_health,
     get_persistent_log_dir,
     prune_old_logs,
+    rotate_persistent_logs,
 )
 from .ipc_client import IpcStatus, LayerIpcClient, LifecycleState
 from .snapshot_store import SnapshotSlot, SnapshotStore, StageTimingsMs, _dir_size_bytes
@@ -41,11 +42,13 @@ from .wayland_proxy import (
 )
 from .x11_window import (
     _collect_tree_pids,
+    capture_window_thumbnail,
     find_windows_for_pid,
     get_window_pid,
     hide_windows,
     list_client_windows,
     show_windows,
+    thumbnail_to_data_url,
 )
 
 
@@ -229,6 +232,12 @@ class CriuGameSession:
         self.used_tcp_close_fallback: bool = False
         self.bg_compressing: bool = False
         self.last_error: str = ""
+        self.last_thumbnail_path: Optional[Path] = None
+        self.last_thumbnail_data_url: str = ""
+        try:
+            rotate_persistent_logs()
+        except Exception:
+            pass
         self._bg_compress_cancel: Optional[threading.Event] = None
         self._bg_compress_thread: Optional[threading.Thread] = None
         self._bg_compress_started_at: float = 0.0
@@ -992,6 +1001,23 @@ class CriuGameSession:
             f"{[hex(w) for w in win_ids]} | live Vulkan processes={len(live_layers)}"
         )
 
+        # Capture a small last-frame thumbnail BEFORE FREEZE / hide_windows so suspended game cards
+        # show the exact moment the user paused! Never blocks or fails suspend.
+        staged_thumb: Optional[Path] = None
+        if os.environ.get("SQR_SKIP_THUMBNAIL") != "1":
+            try:
+                staged_thumb = capture_window_thumbnail(
+                    win_ids,
+                    self.work_dir / "last_frame_thumb.jpg",
+                    display=self.upstream_display,
+                    max_width=320,
+                )
+                if staged_thumb is not None:
+                    self._log(f"Captured last-frame thumbnail: {staged_thumb.name} ({staged_thumb.stat().st_size} B)")
+            except Exception as exc:
+                self._log(f"Thumbnail capture skipped: {exc}")
+                staged_thumb = None
+
         # Mark SUSPENDING BEFORE FREEZE so Desktop Tester / Decky / session_server / live monitor
         # stop polling `layer-*.sock` immediately — eliminating the CRIU "Runaway socket" dump race!
         self.state = "SUSPENDING"
@@ -1158,6 +1184,15 @@ class CriuGameSession:
             game_on_microsd=game_on_microsd,
         )
         slot.vram_evicted_bytes = vram_evicted
+        if staged_thumb is not None and staged_thumb.is_file():
+            try:
+                final_thumb = Path(slot.images_dir).parent / f"thumb{staged_thumb.suffix}"
+                shutil.copy2(staged_thumb, final_thumb)
+                slot.thumbnail_path = str(final_thumb)
+                self.last_thumbnail_path = final_thumb
+                self.last_thumbnail_data_url = thumbnail_to_data_url(final_thumb)
+            except OSError:
+                pass
         if all_external_inodes:
             slot.wayland_inode = all_external_inodes[0]
         images_dir = Path(slot.images_dir)
@@ -1750,6 +1785,8 @@ class CriuGameSession:
         self._active_images_dir = None
         self._active_slot_dir = None
         self._frozen_layer_sockets = []
+        self.last_thumbnail_path = None
+        self.last_thumbnail_data_url = ""
         client = LayerIpcClient(self.ipc_socket, timeout_seconds=45.0)
         assert th is not None and th.layer_status is not None
 

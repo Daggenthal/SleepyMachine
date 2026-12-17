@@ -45,7 +45,7 @@ def prune_old_logs(log_dir: Optional[Path] = None, keep_latest: int = 40) -> int
     if not d.is_dir():
         return 0
     files: List[Path] = []
-    for pat in ("session-*.log", "criu-*.log"):
+    for pat in ("session-*.log", "criu-*.log", "live-*.log", "wrap-*.log"):
         files.extend(d.glob(pat))
     files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
     removed = 0
@@ -56,6 +56,86 @@ def prune_old_logs(log_dir: Optional[Path] = None, keep_latest: int = 40) -> int
         except OSError:
             pass
     return removed
+
+
+def rotate_persistent_logs(
+    log_dir: Optional[Path] = None,
+    max_file_bytes: int = 4 * MIB,
+    max_total_bytes: int = 24 * MIB,
+    keep_latest: int = 25,
+) -> Dict[str, int]:
+    """Enforce per-file & total-directory size caps so everyday gameplay stays disk-friendly.
+
+    - Any single `.log` larger than `max_file_bytes` is trimmed in-place to its newest half
+      (preserving recent error context without losing the file handle or blowing up disk usage).
+    - Oldest rotated/historical logs are pruned beyond `keep_latest` or `max_total_bytes`.
+    """
+    d = log_dir or get_persistent_log_dir(create=False)
+    stats = {"truncated_files": 0, "removed_files": 0, "freed_bytes": 0}
+    if not d.is_dir():
+        return stats
+
+    all_logs: List[Path] = [p for p in d.glob("*.log") if p.is_file()]
+    keep_half = max(64 * 1024, max_file_bytes // 2)
+    for p in all_logs:
+        try:
+            sz = p.stat().st_size
+            if sz > max_file_bytes:
+                with p.open("rb") as f:
+                    f.seek(max(0, sz - keep_half))
+                    tail = f.read()
+                nl = tail.find(b"\n")
+                if nl >= 0 and nl + 1 < len(tail):
+                    tail = tail[nl + 1 :]
+                header = b"[SleepyMachine] --- Log auto-rotated to stay within size cap ---\n"
+                p.write_bytes(header + tail)
+                stats["truncated_files"] += 1
+                stats["freed_bytes"] += max(0, sz - (len(header) + len(tail)))
+        except OSError:
+            continue
+
+    # Prune oldest logs beyond keep_latest or max_total_bytes (protect decky-backend.log)
+    prunable = [p for p in d.glob("*.log") if p.is_file() and p.name != "decky-backend.log"]
+    prunable.sort(key=lambda p: p.stat().st_mtime if p.exists() else 0.0, reverse=True)
+
+    # First enforce file-count cap
+    for old in prunable[keep_latest:]:
+        try:
+            sz = old.stat().st_size
+            old.unlink(missing_ok=True)
+            stats["removed_files"] += 1
+            stats["freed_bytes"] += sz
+        except OSError:
+            pass
+
+    # Next enforce total directory byte cap (oldest first)
+    remaining = [p for p in d.glob("*.log") if p.is_file()]
+    total_sz = 0
+    sized: List[tuple[Path, int, float]] = []
+    for p in remaining:
+        try:
+            st = p.stat()
+            total_sz += st.st_size
+            sized.append((p, st.st_size, st.st_mtime))
+        except OSError:
+            continue
+
+    if total_sz > max_total_bytes:
+        sized.sort(key=lambda item: item[2])  # oldest first
+        for p, sz, _ in sized:
+            if total_sz <= max_total_bytes:
+                break
+            if p.name == "decky-backend.log":
+                continue
+            try:
+                p.unlink(missing_ok=True)
+                total_sz -= sz
+                stats["removed_files"] += 1
+                stats["freed_bytes"] += sz
+            except OSError:
+                pass
+
+    return stats
 
 
 def list_persistent_logs(
@@ -691,6 +771,8 @@ def check_same_app_conflict(
 class OrphanedSnapshotReport:
     orphaned_slot_ids: List[str] = field(default_factory=list)
     total_reclaimable_bytes: int = 0
+    reboot_stale_count: int = 0
+    orphaned_details: List[Dict[str, Any]] = field(default_factory=list)
 
 
 def _dir_size_bytes(path: Path) -> int:
@@ -706,11 +788,20 @@ def _dir_size_bytes(path: Path) -> int:
     return total
 
 
+def _read_current_boot_id() -> str:
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
 def find_orphaned_snapshots(
     store_dir: Path,
     active_slot_ids: Optional[Set[str]] = None,
 ) -> OrphanedSnapshotReport:
     """Identify snapshot directories on disk whose live session host no longer exists (e.g. after reboot)."""
+    import json
+
     report = OrphanedSnapshotReport()
     if not store_dir.is_dir():
         return report
@@ -724,13 +815,66 @@ def find_orphaned_snapshots(
             if sid:
                 live_slots.add(str(sid))
 
+    cur_boot_id = _read_current_boot_id()
     for d in sorted(store_dir.glob("app_*")):
         if not d.is_dir():
             continue
         if d.name not in live_slots:
+            sz = _dir_size_bytes(d)
+            meta: Dict[str, Any] = {}
+            meta_file = d / "slot.json"
+            if meta_file.is_file():
+                try:
+                    meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    meta = {}
+            slot_boot_id = str(meta.get("boot_id", "") or "")
+            from_previous_boot = bool(cur_boot_id and (not slot_boot_id or slot_boot_id != cur_boot_id))
+            if from_previous_boot:
+                report.reboot_stale_count += 1
             report.orphaned_slot_ids.append(d.name)
-            report.total_reclaimable_bytes += _dir_size_bytes(d)
+            report.total_reclaimable_bytes += sz
+            report.orphaned_details.append(
+                {
+                    "slot_id": d.name,
+                    "app_id": str(meta.get("app_id", "")),
+                    "title": str(meta.get("title") or d.name),
+                    "size_bytes": sz,
+                    "created_at_wall": float(meta.get("created_at_wall", 0.0) or 0.0),
+                    "from_previous_boot": from_previous_boot,
+                    "reason": "previous_boot" if from_previous_boot else "session_ended",
+                }
+            )
     return report
+
+
+def reconcile_boot_state(
+    store_dir: Path,
+    sock_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Reconcile `/tmp/sleepymachine-sessions` vs persistent NVMe snapshots (e.g. after a reboot).
+
+    Removes stale/dead session sockets and reports any unresumable snapshots left on disk
+    so the UI can surface a clear 1-click cleanup prompt.
+    """
+    from .session_server import SESSION_SOCK_DIR, discover_remote_sessions
+
+    sdir = sock_dir or SESSION_SOCK_DIR
+    live_sessions = discover_remote_sessions(sock_dir=sdir)
+    active_slots = {
+        str(s["suspended_slot_id"])
+        for s in live_sessions
+        if s.get("suspended_slot_id")
+    }
+    orph = find_orphaned_snapshots(store_dir, active_slot_ids=active_slots)
+    return {
+        "boot_id": _read_current_boot_id(),
+        "live_session_count": len(live_sessions),
+        "orphaned_slot_ids": orph.orphaned_slot_ids,
+        "orphaned_details": orph.orphaned_details,
+        "reboot_stale_count": orph.reboot_stale_count,
+        "total_reclaimable_bytes": orph.total_reclaimable_bytes,
+    }
 
 
 def cleanup_orphaned_snapshots(

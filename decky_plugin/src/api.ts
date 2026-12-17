@@ -19,6 +19,7 @@ import type {
   ManagedLaunchRecord,
   OperationResult,
   OrphanCleanupResult,
+  PowerHookStatusInfo,
   PrepareDisableGameResult,
   PrepareEnableGameResult,
   RemoteOperationResult,
@@ -52,6 +53,10 @@ export const setConfig = callable<
     auto_suspend_on_switch?: boolean | null,
     verbose_logging?: boolean | null,
     live_logging?: boolean | null,
+    auto_lru_eviction?: boolean | null,
+    auto_suspend_on_power_event?: boolean | null,
+    critical_battery_pct?: number | null,
+    controller_quick_suspend?: boolean | null,
   ],
   DaemonConfig
 >("set_config");
@@ -74,9 +79,25 @@ export const checkResumePreflight = callable<
 >("check_resume_preflight");
 
 export const suspendRemoteSession = callable<
-  [sock_path: string, codec?: string],
+  [sock_path: string, codec?: string, force_evict_lru?: boolean],
   RemoteOperationResult
 >("suspend_remote_session");
+
+export const quickSuspendActive = callable<
+  [force_evict_lru?: boolean],
+  RemoteOperationResult
+>("quick_suspend_active");
+
+export const suspendAllRunning = callable<
+  [],
+  { ok: boolean; suspended_games: string[]; failed_games: Array<{ title: string; error: string }>; message: string }
+>("suspend_all_running");
+
+export const getPowerHookStatus = callable<[], PowerHookStatusInfo>("get_power_hook_status");
+
+export const installPowerHooks = callable<[enable?: boolean], PowerHookStatusInfo>(
+  "install_power_hooks"
+);
 
 export const resumeRemoteSession = callable<[sock_path: string], RemoteOperationResult>(
   "resume_remote_session"

@@ -38,11 +38,19 @@ from quick_resume_daemon.health_guard import (
     get_persistent_log_dir,
     list_persistent_logs,
     read_log_tail,
+    reconcile_boot_state,
+    rotate_persistent_logs,
 )
 from quick_resume_daemon.ipc_client import LayerIpcClient
 from quick_resume_daemon.orchestrator import QuickResumeOrchestrator
+from quick_resume_daemon.power_guard import (
+    get_power_hook_status,
+    install_power_hooks,
+    read_battery_status,
+    suspend_all_running_sessions,
+)
 from quick_resume_daemon.session_server import RemoteCriuSessionClient, discover_remote_sessions
-from quick_resume_daemon.snapshot_store import SnapshotStore
+from quick_resume_daemon.snapshot_store import SnapshotStore, read_boot_id
 from quick_resume_daemon.steam_library import (
     LaunchOptionsManager,
     ManagedLaunchRecord,
@@ -51,6 +59,7 @@ from quick_resume_daemon.steam_library import (
 )
 from quick_resume_daemon.storage_manager import benchmark_directory, inspect_storage
 from quick_resume_daemon.vram_monitor import query_system_memory
+from quick_resume_daemon.x11_window import thumbnail_to_data_url
 
 
 def _read_proc_environ(pid: int) -> Dict[str, str]:
@@ -146,6 +155,11 @@ class Plugin:
         )
         self._log_dir = get_persistent_log_dir(create=True)
         self._backend_log = self._log_dir / "decky-backend.log"
+        self._dlog_writes = 0
+        try:
+            rotate_persistent_logs(self._log_dir)
+        except Exception:
+            pass
         self._dlog("SleepyMachine Decky backend initialized")
 
     def _dlog(self, msg: str) -> None:
@@ -155,6 +169,9 @@ class Plugin:
             with self._backend_log.open("a", encoding="utf-8") as lf:
                 lf.write(line)
                 lf.flush()
+            self._dlog_writes += 1
+            if self._dlog_writes % 200 == 0:
+                rotate_persistent_logs(self._log_dir)
             # Keep backend log readable by normal user when Decky runs as root
             if os.geteuid() == 0:
                 try:
@@ -250,10 +267,17 @@ class Plugin:
         return result
 
     def _build_slots_dict(self) -> Dict[str, Any]:
+        cur_boot_id = read_boot_id()
         slots_out: List[Dict[str, Any]] = []
         for slot in self._store.list_slots():
             item = asdict(slot)
             item["compression_ratio"] = slot.compression_ratio
+            item["from_previous_boot"] = bool(
+                cur_boot_id and (not slot.boot_id or slot.boot_id != cur_boot_id)
+            )
+            item["thumbnail_data_url"] = (
+                thumbnail_to_data_url(Path(slot.thumbnail_path)) if slot.thumbnail_path else ""
+            )
             slots_out.append(item)
         return {
             "total_usage_bytes": self._store.total_usage_bytes(),
@@ -272,10 +296,16 @@ class Plugin:
     def _build_health_dict(self) -> Dict[str, Any]:
         tf = check_thermal_and_fan_health()
         orph = find_orphaned_snapshots(self._store.root_dir)
+        bat = read_battery_status(critical_pct=self._store.config.critical_battery_pct)
+        hooks = get_power_hook_status(user_home=self._user_home)
         out = asdict(tf)
         out["orphaned_slots"] = orph.orphaned_slot_ids
+        out["orphaned_details"] = orph.orphaned_details
+        out["reboot_stale_count"] = orph.reboot_stale_count
         out["orphaned_reclaimable_bytes"] = orph.total_reclaimable_bytes
         out["persistent_log_dir"] = str(get_persistent_log_dir())
+        out["battery"] = asdict(bat)
+        out["power_hooks"] = hooks
         return out
 
     def _get_dashboard_sync(self) -> Dict[str, Any]:
@@ -327,6 +357,10 @@ class Plugin:
         auto_suspend_on_switch: Optional[bool] = None,
         verbose_logging: Optional[bool] = None,
         live_logging: Optional[bool] = None,
+        auto_lru_eviction: Optional[bool] = None,
+        auto_suspend_on_power_event: Optional[bool] = None,
+        critical_battery_pct: Optional[int] = None,
+        controller_quick_suspend: Optional[bool] = None,
     ) -> Dict[str, Any]:
         cfg = self._store.update_config(
             quota_bytes=quota_bytes,
@@ -334,6 +368,10 @@ class Plugin:
             developer_options_enabled=developer_options_enabled,
             background_compression=background_compression,
             auto_suspend_on_switch=auto_suspend_on_switch,
+            auto_lru_eviction=auto_lru_eviction,
+            auto_suspend_on_power_event=auto_suspend_on_power_event,
+            critical_battery_pct=critical_battery_pct,
+            controller_quick_suspend=controller_quick_suspend,
             verbose_logging=verbose_logging,
             live_logging=live_logging,
         )
@@ -348,8 +386,9 @@ class Plugin:
                     pass
         self._dlog(
             f"Config updated: compression={cfg.compression} bg_comp={cfg.background_compression} "
-            f"auto_switch={cfg.auto_suspend_on_switch} verbose={cfg.verbose_logging} "
-            f"live={cfg.live_logging} dev={cfg.developer_options_enabled}"
+            f"auto_switch={cfg.auto_suspend_on_switch} auto_lru={cfg.auto_lru_eviction} "
+            f"power_auto={cfg.auto_suspend_on_power_event} chord={cfg.controller_quick_suspend} "
+            f"verbose={cfg.verbose_logging} live={cfg.live_logging} dev={cfg.developer_options_enabled}"
         )
         return asdict(cfg)
 
@@ -450,17 +489,133 @@ class Plugin:
             "health": asdict(health),
         }
 
-    async def suspend_remote_session(self, sock_path: str, codec: str = "") -> Dict[str, Any]:
+    def _evict_lru_for_incoming(
+        self,
+        incoming_bytes: int,
+        force: bool = False,
+    ) -> Dict[str, Any]:
+        """Check NVMe quota and optionally discard oldest suspended game(s) (both live proxy + disk)."""
+        qcheck = self._store.check_quota_for_incoming(incoming_bytes=incoming_bytes)
+        if qcheck["within_quota"]:
+            return {"ok": True, "quota_full": False, "evicted_games": [], "quota_check": qcheck}
+
+        if not force and not self._store.config.auto_lru_eviction:
+            evict_names = [str(c.get("title") or c.get("slot_id")) for c in qcheck["evictable_slots"]]
+            return {
+                "ok": False,
+                "quota_full": True,
+                "evicted_games": [],
+                "evictable_games": qcheck["evictable_slots"],
+                "quota_check": qcheck,
+                "message": (
+                    f"NVMe snapshot quota is full ({qcheck['used_bytes'] / (1024**3):.1f} / "
+                    f"{qcheck['quota_bytes'] / (1024**3):.1f} GiB). "
+                    f"Discard oldest suspended game ({', '.join(evict_names[:2])}) or expand quota to continue."
+                ),
+            }
+
+        remote_by_slot = {
+            str(s["suspended_slot_id"]): s
+            for s in discover_remote_sessions()
+            if s.get("suspended_slot_id") and s.get("state") == "SUSPENDED"
+        }
+        evicted_games: List[str] = []
+        for cand in qcheck["evictable_slots"]:
+            sid = str(cand["slot_id"])
+            title = str(cand.get("title") or sid)
+            rsess = remote_by_slot.get(sid)
+            if rsess and rsess.get("sock_path"):
+                try:
+                    RemoteCriuSessionClient(Path(str(rsess["sock_path"])), timeout=15.0).discard()
+                    evicted_games.append(title)
+                    continue
+                except OSError:
+                    pass
+            if self._store.discard_slot(sid):
+                evicted_games.append(title)
+        if evicted_games:
+            self._dlog(f"Auto-LRU quota eviction discarded oldest snapshot(s): {', '.join(evicted_games)}")
+        return {"ok": True, "quota_full": False, "evicted_games": evicted_games, "quota_check": qcheck}
+
+    async def suspend_remote_session(
+        self,
+        sock_path: str,
+        codec: str = "",
+        force_evict_lru: bool = False,
+    ) -> Dict[str, Any]:
         chosen_codec = codec or self._store.config.compression or "zstd-fast"
-        self._dlog(f"SUSPEND request: sock={Path(sock_path).name} codec={chosen_codec}")
+        self._dlog(
+            f"SUSPEND request: sock={Path(sock_path).name} codec={chosen_codec} force_lru={force_evict_lru}"
+        )
+        # Estimate incoming snapshot size (~2 GiB conservative estimate if quota is near-full)
+        est_incoming = 0
+        try:
+            st = await asyncio.to_thread(lambda: RemoteCriuSessionClient(Path(sock_path), timeout=2.0).get_status())
+            est_incoming = max(int(st.get("slot_compressed_bytes") or 0), 512 * 1024 * 1024)
+        except OSError:
+            est_incoming = 512 * 1024 * 1024
+
+        lru_res = await asyncio.to_thread(self._evict_lru_for_incoming, est_incoming, bool(force_evict_lru))
+        if not lru_res["ok"]:
+            self._dlog(f"SUSPEND blocked (quota full): {lru_res['message']}")
+            return {
+                "ok": False,
+                "quota_full": True,
+                "evictable_games": lru_res.get("evictable_games", []),
+                "message": lru_res["message"],
+                "error_detail": lru_res["message"],
+            }
+
         res = await asyncio.to_thread(
             lambda: RemoteCriuSessionClient(Path(sock_path)).suspend(codec=chosen_codec)
         )
+        if lru_res.get("evicted_games"):
+            res["evicted_games"] = lru_res["evicted_games"]
         self._dlog(
             f"SUSPEND result ({Path(sock_path).name}): ok={res.get('ok')} msg={res.get('message')} "
-            f"err={str(res.get('error_detail', ''))[:300]}"
+            f"evicted={lru_res.get('evicted_games', [])} err={str(res.get('error_detail', ''))[:300]}"
         )
         return res
+
+    async def quick_suspend_active(self, force_evict_lru: bool = False) -> Dict[str, Any]:
+        """One-press / controller-chord action to suspend the currently running SleepyMachine game."""
+        sessions = await asyncio.to_thread(discover_remote_sessions)
+        running = [s for s in sessions if s.get("state") == "RUNNING" and s.get("sock_path")]
+        if not running:
+            return {"ok": False, "message": "No running SleepyMachine game to suspend."}
+        target = running[0]
+        res = await self.suspend_remote_session(
+            str(target["sock_path"]),
+            codec=self._store.config.compression or "zstd-fast",
+            force_evict_lru=force_evict_lru,
+        )
+        res["title"] = str(target.get("title") or "Game")
+        res["sock_path"] = str(target["sock_path"])
+        return res
+
+    async def suspend_all_running(self) -> Dict[str, Any]:
+        """Suspend every currently running SleepyMachine game (e.g. before shutdown/sleep)."""
+        chosen_codec = self._store.config.compression or "zstd-fast"
+        out = await asyncio.to_thread(suspend_all_running_sessions, chosen_codec)
+        self._dlog(f"SUSPEND_ALL result: ok={out.ok} msg={out.message}")
+        return asdict(out)
+
+    async def get_power_hook_status(self) -> Dict[str, Any]:
+        return await asyncio.to_thread(get_power_hook_status, self._user_home)
+
+    async def install_power_hooks(self, enable: bool = True) -> Dict[str, Any]:
+        hook_candidates = [
+            _PLUGIN_DIR.parent / "scripts" / "sleepymachine-power-hook.py",
+            Path(self._wrapper_path).resolve().parent / "sleepymachine-power-hook.py",
+        ]
+        hook_script = next((p for p in hook_candidates if p.is_file()), hook_candidates[0])
+        res = await asyncio.to_thread(install_power_hooks, hook_script, bool(enable), self._user_home)
+        self._store.update_config(auto_suspend_on_power_event=bool(enable))
+        self._dlog(f"Power hooks updated (enable={enable}): {res}")
+        return res
+
+    async def reconcile_boot(self) -> Dict[str, Any]:
+        return await asyncio.to_thread(reconcile_boot_state, self._store.root_dir)
 
     async def resume_remote_session(self, sock_path: str) -> Dict[str, Any]:
         self._dlog(f"RESUME request: sock={Path(sock_path).name}")

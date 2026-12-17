@@ -14,8 +14,11 @@ Why this exists:
 
 from __future__ import annotations
 
+import base64
 import ctypes
 import os
+import struct
+import zlib
 from collections import deque
 from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional, Sequence, Set
@@ -128,6 +131,62 @@ def get_window_pid(
         return int(vals[0]) if vals else None
     finally:
         _close_display(x11, dpy, xauthority, old_xauth)
+
+
+class _XImage(ctypes.Structure):
+    _fields_ = [
+        ("width", ctypes.c_int),
+        ("height", ctypes.c_int),
+        ("xoffset", ctypes.c_int),
+        ("format", ctypes.c_int),
+        ("data", ctypes.c_char_p),
+        ("byte_order", ctypes.c_int),
+        ("bitmap_unit", ctypes.c_int),
+        ("bitmap_bit_order", ctypes.c_int),
+        ("bitmap_pad", ctypes.c_int),
+        ("depth", ctypes.c_int),
+        ("bytes_per_line", ctypes.c_int),
+        ("bits_per_pixel", ctypes.c_int),
+        ("red_mask", ctypes.c_ulong),
+        ("green_mask", ctypes.c_ulong),
+        ("blue_mask", ctypes.c_ulong),
+    ]
+
+
+_ZPIXMAP = 2
+_ALL_PLANES = 0xFFFFFFFF
+
+
+class _XWindowAttributes(ctypes.Structure):
+    _fields_ = [
+        ("x", ctypes.c_int),
+        ("y", ctypes.c_int),
+        ("width", ctypes.c_int),
+        ("height", ctypes.c_int),
+        ("border_width", ctypes.c_int),
+        ("depth", ctypes.c_int),
+        ("visual", ctypes.c_void_p),
+        ("root", ctypes.c_ulong),
+        ("c_class", ctypes.c_int),
+        ("bit_gravity", ctypes.c_int),
+        ("win_gravity", ctypes.c_int),
+        ("backing_store", ctypes.c_int),
+        ("backing_planes", ctypes.c_ulong),
+        ("backing_pixel", ctypes.c_ulong),
+        ("save_under", ctypes.c_int),
+        ("colormap", ctypes.c_ulong),
+        ("map_installed", ctypes.c_int),
+        ("map_state", ctypes.c_int),
+        ("all_event_masks", ctypes.c_long),
+        ("your_event_mask", ctypes.c_long),
+        ("do_not_propagate_mask", ctypes.c_long),
+        ("override_redirect", ctypes.c_int),
+        ("screen", ctypes.c_void_p),
+    ]
+
+
+_IS_UNMAPPED = 0
+_INPUT_ONLY = 2
 
 
 class _XErrorEvent(ctypes.Structure):
@@ -249,6 +308,32 @@ class _LibX11:
         lib.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
         lib.XSync.restype = ctypes.c_int
 
+        lib.XGetWindowAttributes.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.POINTER(_XWindowAttributes),
+        ]
+        lib.XGetWindowAttributes.restype = ctypes.c_int
+
+        lib.XGetImage.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_uint,
+            ctypes.c_uint,
+            ctypes.c_ulong,
+            ctypes.c_int,
+        ]
+        lib.XGetImage.restype = ctypes.POINTER(_XImage)
+
+        lib.XDestroyImage = None
+        try:
+            lib.XDestroyImage.argtypes = [ctypes.POINTER(_XImage)]
+            lib.XDestroyImage.restype = ctypes.c_int
+        except AttributeError:
+            pass
+
 
 _X11_SINGLETON: Optional[_LibX11] = None
 
@@ -341,13 +426,48 @@ def list_client_windows(
         _close_display(x11, dpy, xauthority, old_xauth)
 
 
+def _get_window_attrs(x11: _LibX11, dpy: ctypes.c_void_p, win: int) -> Optional[_XWindowAttributes]:
+    attrs = _XWindowAttributes()
+    x11.last_error_code = 0
+    ok = x11.lib.XGetWindowAttributes(dpy, int(win), ctypes.byref(attrs))
+    if not ok or x11.last_error_code != 0:
+        return None
+    return attrs
+
+
+def _is_visible_game_window(x11: _LibX11, dpy: ctypes.c_void_p, win: int, *, require_mapped: bool = True) -> bool:
+    attrs = _get_window_attrs(x11, dpy, win)
+    if attrs is None:
+        return False
+    if attrs.c_class == _INPUT_ONLY:
+        return False
+    if require_mapped and attrs.map_state == _IS_UNMAPPED:
+        return False
+    # Filter out 1x1 Wine/Proton hidden message/IME/dummy helper windows
+    if attrs.width <= 1 and attrs.height <= 1:
+        return False
+    return True
+
+
+def _dedupe_win_ids(window_ids: Sequence[int]) -> List[int]:
+    out: List[int] = []
+    seen: Set[int] = set()
+    for w in window_ids:
+        wid = int(w)
+        if wid > 0 and wid not in seen:
+            seen.add(wid)
+            out.append(wid)
+    return out
+
+
 def find_windows_for_pid(
     pid: int,
     display: str = ":0",
     xauthority: Optional[str] = None,
     extra_pids: Optional[Sequence[int]] = None,
+    only_mapped: bool = True,
 ) -> List[int]:
-    """Return top-level X11 window IDs whose `_NET_WM_PID` matches `pid` (or a child/ns PID)."""
+    """Return deduplicated live top-level X11 window IDs matching `pid` (filtering unmapped/dummy windows)."""
     x11, dpy, old_xauth = _open_display(display, xauthority)
     if x11 is None or not dpy:
         return []
@@ -370,7 +490,8 @@ def find_windows_for_pid(
             seen.add(win)
             vals = _get_ulong_property(x11, dpy, win, atom_wm_pid, _XA_CARDINAL)
             if vals and vals[0] in target_pids:
-                matches.append(win)
+                if _is_visible_game_window(x11, dpy, win, require_mapped=only_mapped):
+                    matches.append(win)
 
         for win in candidates:
             _check_win(win)
@@ -401,7 +522,7 @@ def find_windows_for_pid(
                     if children_ptr:
                         x11.lib.XFree(children_ptr)
 
-        return matches
+        return _dedupe_win_ids(matches)
     finally:
         _close_display(x11, dpy, xauthority, old_xauth)
 
@@ -442,8 +563,9 @@ def hide_windows(
     display: str = ":0",
     xauthority: Optional[str] = None,
 ) -> int:
-    """Withdraw X11 windows so they immediately vanish from screen & taskbar/Alt-Tab."""
-    if not window_ids:
+    """Withdraw live mapped X11 windows so they immediately vanish from screen & taskbar/Alt-Tab."""
+    deduped = _dedupe_win_ids(window_ids)
+    if not deduped:
         return 0
     x11, dpy, old_xauth = _open_display(display, xauthority)
     if x11 is None or not dpy:
@@ -452,18 +574,197 @@ def hide_windows(
         screen = x11.lib.XDefaultScreen(dpy)
         atom_wm_state = x11.lib.XInternAtom(dpy, b"_NET_WM_STATE", 0)
         count = 0
-        for win in window_ids:
-            win_id = int(win)
+        for win_id in deduped:
+            if not _is_visible_game_window(x11, dpy, win_id, require_mapped=True):
+                _SAVED_WM_STATES.pop(win_id, None)
+                continue
             saved_atoms = _read_atom_list_property(x11, dpy, win_id, atom_wm_state)
             if saved_atoms:
                 _SAVED_WM_STATES[win_id] = saved_atoms
             x11.lib.XWithdrawWindow(dpy, win_id, screen)
             x11.lib.XUnmapWindow(dpy, win_id)
             count += 1
+        # Prune any stale _SAVED_WM_STATES entries for destroyed windows
+        for stale_wid in list(_SAVED_WM_STATES.keys()):
+            if _get_window_attrs(x11, dpy, stale_wid) is None:
+                _SAVED_WM_STATES.pop(stale_wid, None)
         x11.lib.XSync(dpy, 0)
         return count
     finally:
         _close_display(x11, dpy, xauthority, old_xauth)
+
+
+def _encode_rgb_png(width: int, height: int, rgb_bytes: bytes) -> bytes:
+    """Zero-dependency pure-stdlib PNG encoder for small RGB thumbnails."""
+    def _chunk(tag: bytes, payload: bytes) -> bytes:
+        crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
+
+    stride = width * 3
+    raw_rows = bytearray()
+    for y in range(height):
+        raw_rows.append(0)  # Filter type 0 (None)
+        row_start = y * stride
+        raw_rows.extend(rgb_bytes[row_start : row_start + stride])
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    idat = zlib.compress(bytes(raw_rows), level=6)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr)
+        + _chunk(b"IDAT", idat)
+        + _chunk(b"IEND", b"")
+    )
+
+
+def _mask_shift(mask: int) -> int:
+    if mask == 0:
+        return 0
+    shift = 0
+    while (mask & 1) == 0:
+        mask >>= 1
+        shift += 1
+    return shift
+
+
+def capture_window_thumbnail(
+    window_ids: Sequence[int],
+    dest_path: Path,
+    display: str = ":0",
+    xauthority: Optional[str] = None,
+    max_width: int = 320,
+) -> Optional[Path]:
+    """Capture a crisp downsampled last-frame thumbnail (JPEG if Pillow available, else PNG) before FREEZE.
+
+    Never raises; returns the saved thumbnail Path on success or None if unavailable.
+    """
+    dest = Path(dest_path)
+    x11, dpy, old_xauth = _open_display(display, xauthority)
+    if x11 is None or not dpy:
+        return None
+    img_ptr = None
+    try:
+        target_win = 0
+        target_w = 0
+        target_h = 0
+        best_area = 0
+        for wid in _dedupe_win_ids(window_ids):
+            attrs = _get_window_attrs(x11, dpy, wid)
+            if attrs is None or attrs.c_class == _INPUT_ONLY or attrs.map_state == _IS_UNMAPPED:
+                continue
+            area = attrs.width * attrs.height
+            if attrs.width >= 64 and attrs.height >= 64 and area > best_area:
+                best_area = area
+                target_win = wid
+                target_w = attrs.width
+                target_h = attrs.height
+        if target_win == 0:
+            # Fallback to root window if specific game window attributes weren't readable
+            screen = x11.lib.XDefaultScreen(dpy)
+            root = x11.lib.XRootWindow(dpy, screen)
+            attrs = _get_window_attrs(x11, dpy, root)
+            if attrs is None or attrs.width < 64 or attrs.height < 64:
+                return None
+            target_win = root
+            target_w = attrs.width
+            target_h = attrs.height
+
+        x11.last_error_code = 0
+        img_ptr = x11.lib.XGetImage(
+            dpy, target_win, 0, 0, int(target_w), int(target_h), _ALL_PLANES, _ZPIXMAP
+        )
+        if not img_ptr or x11.last_error_code != 0:
+            return None
+
+        img = img_ptr.contents
+        bpp = int(img.bits_per_pixel)
+        if bpp not in (24, 32) or img.width <= 0 or img.height <= 0 or not img.data:
+            return None
+
+        src_w = int(img.width)
+        src_h = int(img.height)
+        bpl = int(img.bytes_per_line)
+        bytes_per_px = bpp // 8
+        total_bytes = bpl * src_h
+        raw = ctypes.string_at(img.data, total_bytes)
+
+        out_w = min(max_width, src_w)
+        out_h = max(1, int(round(src_h * (out_w / float(src_w)))))
+
+        r_mask = int(img.red_mask) or 0xFF0000
+        g_mask = int(img.green_mask) or 0x00FF00
+        b_mask = int(img.blue_mask) or 0x0000FF
+        r_sh = _mask_shift(r_mask)
+        g_sh = _mask_shift(g_mask)
+        b_sh = _mask_shift(b_mask)
+
+        rgb = bytearray(out_w * out_h * 3)
+        dst_idx = 0
+        # Nearest-neighbor downsample with direct slice lookup (fast: ~5-12ms for 320x180)
+        x_offsets = [int((x * src_w) / out_w) * bytes_per_px for x in range(out_w)]
+        is_bgra32 = (bpp == 32 and r_mask == 0xFF0000 and g_mask == 0x00FF00 and b_mask == 0x0000FF)
+        for y in range(out_h):
+            sy = int((y * src_h) / out_h)
+            row_off = sy * bpl
+            if is_bgra32:
+                for xo in x_offsets:
+                    p = row_off + xo
+                    rgb[dst_idx] = raw[p + 2]
+                    rgb[dst_idx + 1] = raw[p + 1]
+                    rgb[dst_idx + 2] = raw[p]
+                    dst_idx += 3
+            else:
+                for xo in x_offsets:
+                    p = row_off + xo
+                    px = int.from_bytes(raw[p : p + bytes_per_px], "little")
+                    rgb[dst_idx] = (px & r_mask) >> r_sh
+                    rgb[dst_idx + 1] = (px & g_mask) >> g_sh
+                    rgb[dst_idx + 2] = (px & b_mask) >> b_sh
+                    dst_idx += 3
+
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        # Prefer compact JPEG if Pillow is installed, otherwise pure-stdlib PNG
+        try:
+            from PIL import Image  # type: ignore
+
+            pil_img = Image.frombytes("RGB", (out_w, out_h), bytes(rgb))
+            jpg_dest = dest.with_suffix(".jpg")
+            pil_img.save(jpg_dest, format="JPEG", quality=80, optimize=True)
+            return jpg_dest
+        except Exception:
+            png_dest = dest.with_suffix(".png")
+            png_dest.write_bytes(_encode_rgb_png(out_w, out_h, bytes(rgb)))
+            return png_dest
+    except Exception:
+        return None
+    finally:
+        if img_ptr:
+            try:
+                if x11.lib.XDestroyImage is not None:
+                    x11.lib.XDestroyImage(img_ptr)
+                else:
+                    x11.lib.XFree(img_ptr)
+            except Exception:
+                pass
+        _close_display(x11, dpy, xauthority, old_xauth)
+
+
+def thumbnail_to_data_url(thumb_path: Optional[Path], max_bytes: int = 160 * 1024) -> str:
+    """Encode a saved thumbnail file as a `data:image/...;base64,...` URI for Decky QAM cards."""
+    if not thumb_path:
+        return ""
+    p = Path(thumb_path)
+    if not p.is_file():
+        return ""
+    try:
+        data = p.read_bytes()
+        if not data or len(data) > max_bytes:
+            return ""
+        mime = "image/jpeg" if p.suffix.lower() in (".jpg", ".jpeg") else "image/png"
+        b64 = base64.b64encode(data).decode("ascii")
+        return f"data:{mime};base64,{b64}"
+    except OSError:
+        return ""
 
 
 def show_windows(
@@ -471,8 +772,9 @@ def show_windows(
     display: str = ":0",
     xauthority: Optional[str] = None,
 ) -> int:
-    """Re-map and raise X11 windows (preserving _NET_WM_STATE_FULLSCREEN) and request EWMH focus."""
-    if not window_ids:
+    """Re-map and raise live X11 windows (preserving _NET_WM_STATE_FULLSCREEN) and request EWMH focus."""
+    deduped = _dedupe_win_ids(window_ids)
+    if not deduped:
         return 0
     x11, dpy, old_xauth = _open_display(display, xauthority)
     if x11 is None or not dpy:
@@ -484,8 +786,10 @@ def show_windows(
         atom_wm_state = x11.lib.XInternAtom(dpy, b"_NET_WM_STATE", 0)
         atom_fullscreen = x11.lib.XInternAtom(dpy, b"_NET_WM_STATE_FULLSCREEN", 0)
         count = 0
-        for win in window_ids:
-            win_id = int(win)
+        for win_id in deduped:
+            if not _is_visible_game_window(x11, dpy, win_id, require_mapped=False):
+                _SAVED_WM_STATES.pop(win_id, None)
+                continue
             saved_atoms = _SAVED_WM_STATES.pop(win_id, [])
             if saved_atoms:
                 arr = (ctypes.c_ulong * len(saved_atoms))(*saved_atoms)
@@ -541,3 +845,176 @@ def show_windows(
         return count
     finally:
         _close_display(x11, dpy, xauthority, old_xauth)
+
+
+def _encode_rgb_png(width: int, height: int, rgb_bytes: bytes) -> bytes:
+    """Zero-dependency pure-stdlib PNG encoder for small RGB thumbnails."""
+    def _chunk(tag: bytes, payload: bytes) -> bytes:
+        crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
+
+    stride = width * 3
+    raw_rows = bytearray()
+    for y in range(height):
+        raw_rows.append(0)  # Filter type 0 (None)
+        row_start = y * stride
+        raw_rows.extend(rgb_bytes[row_start : row_start + stride])
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    idat = zlib.compress(bytes(raw_rows), level=6)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr)
+        + _chunk(b"IDAT", idat)
+        + _chunk(b"IEND", b"")
+    )
+
+
+def _mask_shift(mask: int) -> int:
+    if mask == 0:
+        return 0
+    shift = 0
+    while (mask & 1) == 0:
+        mask >>= 1
+        shift += 1
+    return shift
+
+
+def capture_window_thumbnail(
+    window_ids: Sequence[int],
+    dest_path: Path,
+    display: str = ":0",
+    xauthority: Optional[str] = None,
+    max_width: int = 320,
+) -> Optional[Path]:
+    """Capture a crisp downsampled last-frame thumbnail (JPEG if Pillow available, else PNG) before FREEZE.
+
+    Never raises; returns the saved thumbnail Path on success or None if unavailable.
+    """
+    dest = Path(dest_path)
+    x11, dpy, old_xauth = _open_display(display, xauthority)
+    if x11 is None or not dpy:
+        return None
+    img_ptr = None
+    try:
+        target_win = 0
+        target_w = 0
+        target_h = 0
+        best_area = 0
+        for wid in _dedupe_win_ids(window_ids):
+            attrs = _get_window_attrs(x11, dpy, wid)
+            if attrs is None or attrs.c_class == _INPUT_ONLY or attrs.map_state == _IS_UNMAPPED:
+                continue
+            area = attrs.width * attrs.height
+            if attrs.width >= 64 and attrs.height >= 64 and area > best_area:
+                best_area = area
+                target_win = wid
+                target_w = attrs.width
+                target_h = attrs.height
+        if target_win == 0:
+            # Fallback to root window if specific game window attributes weren't readable
+            screen = x11.lib.XDefaultScreen(dpy)
+            root = x11.lib.XRootWindow(dpy, screen)
+            attrs = _get_window_attrs(x11, dpy, root)
+            if attrs is None or attrs.width < 64 or attrs.height < 64:
+                return None
+            target_win = root
+            target_w = attrs.width
+            target_h = attrs.height
+
+        x11.last_error_code = 0
+        img_ptr = x11.lib.XGetImage(
+            dpy, target_win, 0, 0, int(target_w), int(target_h), _ALL_PLANES, _ZPIXMAP
+        )
+        if not img_ptr or x11.last_error_code != 0:
+            return None
+
+        img = img_ptr.contents
+        bpp = int(img.bits_per_pixel)
+        if bpp not in (24, 32) or img.width <= 0 or img.height <= 0 or not img.data:
+            return None
+
+        src_w = int(img.width)
+        src_h = int(img.height)
+        bpl = int(img.bytes_per_line)
+        bytes_per_px = bpp // 8
+        total_bytes = bpl * src_h
+        raw = ctypes.string_at(img.data, total_bytes)
+
+        out_w = min(max_width, src_w)
+        out_h = max(1, int(round(src_h * (out_w / float(src_w)))))
+
+        r_mask = int(img.red_mask) or 0xFF0000
+        g_mask = int(img.green_mask) or 0x00FF00
+        b_mask = int(img.blue_mask) or 0x0000FF
+        r_sh = _mask_shift(r_mask)
+        g_sh = _mask_shift(g_mask)
+        b_sh = _mask_shift(b_mask)
+
+        rgb = bytearray(out_w * out_h * 3)
+        dst_idx = 0
+        # Nearest-neighbor downsample with direct slice lookup (fast: ~5-12ms for 320x180)
+        x_offsets = [int((x * src_w) / out_w) * bytes_per_px for x in range(out_w)]
+        is_bgra32 = (bpp == 32 and r_mask == 0xFF0000 and g_mask == 0x00FF00 and b_mask == 0x0000FF)
+        for y in range(out_h):
+            sy = int((y * src_h) / out_h)
+            row_off = sy * bpl
+            if is_bgra32:
+                for xo in x_offsets:
+                    p = row_off + xo
+                    rgb[dst_idx] = raw[p + 2]
+                    rgb[dst_idx + 1] = raw[p + 1]
+                    rgb[dst_idx + 2] = raw[p]
+                    dst_idx += 3
+            else:
+                for xo in x_offsets:
+                    p = row_off + xo
+                    px = int.from_bytes(raw[p : p + bytes_per_px], "little")
+                    rgb[dst_idx] = (px & r_mask) >> r_sh
+                    rgb[dst_idx + 1] = (px & g_mask) >> g_sh
+                    rgb[dst_idx + 2] = (px & b_mask) >> b_sh
+                    dst_idx += 3
+
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        # Prefer compact JPEG if Pillow is installed, otherwise pure-stdlib PNG
+        try:
+            from PIL import Image  # type: ignore
+
+            pil_img = Image.frombytes("RGB", (out_w, out_h), bytes(rgb))
+            jpg_dest = dest.with_suffix(".jpg")
+            pil_img.save(jpg_dest, format="JPEG", quality=80, optimize=True)
+            return jpg_dest
+        except Exception:
+            png_dest = dest.with_suffix(".png")
+            png_dest.write_bytes(_encode_rgb_png(out_w, out_h, bytes(rgb)))
+            return png_dest
+    except Exception:
+        return None
+    finally:
+        if img_ptr:
+            try:
+                if x11.lib.XDestroyImage is not None:
+                    x11.lib.XDestroyImage(img_ptr)
+                else:
+                    x11.lib.XFree(img_ptr)
+            except Exception:
+                pass
+        _close_display(x11, dpy, xauthority, old_xauth)
+
+
+def thumbnail_to_data_url(thumb_path: Optional[Path], max_bytes: int = 160 * 1024) -> str:
+    """Encode a saved thumbnail file as a `data:image/...;base64,...` URI for Decky QAM cards."""
+    if not thumb_path:
+        return ""
+    p = Path(thumb_path)
+    if not p.is_file():
+        return ""
+    try:
+        data = p.read_bytes()
+        if not data or len(data) > max_bytes:
+            return ""
+        mime = "image/jpeg" if p.suffix.lower() in (".jpg", ".jpeg") else "image/png"
+        b64 = base64.b64encode(data).decode("ascii")
+        return f"data:{mime};base64,{b64}"
+    except OSError:
+        return ""

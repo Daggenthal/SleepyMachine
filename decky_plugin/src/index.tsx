@@ -50,6 +50,7 @@ import {
   discardSlot,
   getDashboard,
   getDiagnostics,
+  installPowerHooks,
   resumeRemoteSession,
   resumeSlot,
   runDiskBenchmark,
@@ -63,6 +64,7 @@ import {
   DashboardState,
   DiagnosticsInfo,
   DiskBenchmarkResult,
+  EvictableSlotInfo,
   OperationProgress,
   RemoteOperationResult,
   RemoteSessionInfo,
@@ -245,12 +247,20 @@ const QuickResumeContent: FC = () => {
   } | null>(null);
   const [quotaSliderGiB, setQuotaSliderGiB] = useState<number>(32);
   const [suspendedExpanded, setSuspendedExpanded] = useState<boolean>(false);
+  const [quotaFullPrompt, setQuotaFullPrompt] = useState<{
+    sess: RemoteSessionInfo;
+    message: string;
+    evictable: EvictableSlotInfo[];
+  } | null>(null);
 
   const refresh = useCallback(async (includeDiagnostics = false) => {
     try {
       const dash = await getDashboard();
       setDashboard(dash);
-      suspendedStore.updateFromRemoteSessions(dash.remote_sessions);
+      suspendedStore.updateFromRemoteSessions(
+        dash.remote_sessions,
+        Boolean(dash.config.controller_quick_suspend)
+      );
       setQuotaSliderGiB(bytesToGiB(dash.config.quota_bytes));
       if (includeDiagnostics || dash.config.developer_options_enabled) {
         const diag = await getDiagnostics();
@@ -285,8 +295,9 @@ const QuickResumeContent: FC = () => {
     return () => window.clearInterval(id);
   }, [needsFastPoll, refresh]);
 
-  const handleSuspendRemote = async (sess: RemoteSessionInfo) => {
+  const handleSuspendRemote = async (sess: RemoteSessionInfo, forceEvictLru = false) => {
     setBusyAction(`suspend:${sess.sock_path}`);
+    setQuotaFullPrompt(null);
     toaster.toast({
       title: "🌙 Suspending to Disk",
       body: `Saving ${sess.title} to disk — please wait, do not force-close.`,
@@ -295,7 +306,23 @@ const QuickResumeContent: FC = () => {
     window.setTimeout(() => void refresh(false), 250);
     try {
       const codec = dashboard?.config.compression ?? "zstd-fast";
-      const res: RemoteOperationResult = await suspendRemoteSession(sess.sock_path, codec);
+      const res: RemoteOperationResult = await suspendRemoteSession(
+        sess.sock_path,
+        codec,
+        forceEvictLru
+      );
+      if (res.quota_full) {
+        setQuotaFullPrompt({
+          sess,
+          message: res.message,
+          evictable: res.evictable_games ?? [],
+        });
+        toaster.toast({
+          title: "Snapshot Quota Full",
+          body: res.message,
+        });
+        return;
+      }
       setLastTimings({ ok: res.ok, timings: res.timings });
       if (!res.ok) {
         setLastErrorMsg(res.error_detail || res.message || "Suspend failed");
@@ -306,10 +333,13 @@ const QuickResumeContent: FC = () => {
         res.raw_bytes && res.timings?.compress_ms
           ? ` • ${Math.round(res.raw_bytes / 1048576 / (res.timings.compress_ms / 1000))} MB/s`
           : "";
+      const evictedNote = res.evicted_games?.length
+        ? ` (auto-discarded oldest: ${res.evicted_games.join(", ")})`
+        : "";
       toaster.toast({
         title: res.ok ? "🌙 Suspended to Disk" : "Suspend Failed (See Logs)",
         body: res.ok
-          ? `${sess.title} saved (${formatBytes(res.compressed_bytes ?? 0)}${mbps}). Safe to launch or sleep another game!`
+          ? `${sess.title} saved (${formatBytes(res.compressed_bytes ?? 0)}${mbps})${evictedNote}. Safe to launch or sleep another game!`
           : res.message,
       });
     } catch (err) {
@@ -521,6 +551,49 @@ const QuickResumeContent: FC = () => {
     }
   };
 
+  const handleAutoLruToggle = async (enabled: boolean) => {
+    try {
+      await setConfig(null, null, null, null, null, null, null, enabled, null, null, null);
+      setQuotaFullPrompt(null);
+      await refresh(false);
+    } catch (err) {
+      toaster.toast({ title: "Setting Update Failed", body: String(err) });
+    }
+  };
+
+  const handlePowerAutoSuspendToggle = async (enabled: boolean) => {
+    try {
+      const hookRes = await installPowerHooks(enabled);
+      await setConfig(null, null, null, null, null, null, null, null, enabled, null, null);
+      toaster.toast({
+        title: enabled ? "Power Auto-Suspend Enabled" : "Power Auto-Suspend Disabled",
+        body: enabled
+          ? hookRes.installed
+            ? "Running games will auto-suspend before shutdown, reboot, or critical battery."
+            : "Enabled in config (run scripts/install_power_hooks.sh if user systemd units need manual activation)."
+          : "Power-event auto-suspend hooks disabled.",
+      });
+      await refresh(false);
+    } catch (err) {
+      toaster.toast({ title: "Power Hook Error", body: String(err) });
+    }
+  };
+
+  const handleControllerChordToggle = async (enabled: boolean) => {
+    try {
+      await setConfig(null, null, null, null, null, null, null, null, null, null, enabled);
+      toaster.toast({
+        title: enabled ? "Controller Quick-Suspend Enabled" : "Controller Quick-Suspend Disabled",
+        body: enabled
+          ? "Hold L1 + R1 + View (Select) for 0.4s in-game to suspend immediately."
+          : "Controller quick-suspend chord disabled.",
+      });
+      await refresh(false);
+    } catch (err) {
+      toaster.toast({ title: "Setting Update Failed", body: String(err) });
+    }
+  };
+
   const handleVerboseLogToggle = async (enabled: boolean) => {
     try {
       await setConfig(null, null, null, null, null, enabled, null);
@@ -610,8 +683,11 @@ const QuickResumeContent: FC = () => {
   const suspendedSessions = remoteSessions.filter((s) => s.state === "SUSPENDED" || s.state === "RESUMING");
   const unmanagedRunning = dashboard.unmanaged_running_games ?? [];
   const autoSwitchEnabled = config.auto_suspend_on_switch !== false;
+  const autoLruEnabled = config.auto_lru_eviction !== false;
+  const powerAutoSuspendEnabled = config.auto_suspend_on_power_event !== false;
+  const controllerChordEnabled = config.controller_quick_suspend === true;
   const bgCompressEnabled = config.background_compression !== false;
-  const verboseLogEnabled = config.verbose_logging !== false;
+  const verboseLogEnabled = config.verbose_logging === true;
   const liveLogEnabled = config.live_logging === true;
 
   // Deduplicate legacy running_games / slots already represented by a live remote_session
@@ -700,19 +776,94 @@ const QuickResumeContent: FC = () => {
             </PanelSectionRow>
           )}
           {health.orphaned_slots.length > 0 && (
-            <PanelSectionRow>
-              <ButtonItem
-                layout="below"
-                disabled={busyAction !== null}
-                onClick={() => void handleCleanupOrphans()}
-              >
-                <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-                  <FaTrash /> Clean {health.orphaned_slots.length} Stale Snapshot(s) (
-                  {formatBytes(health.orphaned_reclaimable_bytes)})
-                </div>
-              </ButtonItem>
-            </PanelSectionRow>
+            <>
+              {(health.reboot_stale_count ?? 0) > 0 && (
+                <PanelSectionRow>
+                  <div
+                    style={{
+                      width: "100%",
+                      padding: "7px 9px",
+                      borderRadius: "6px",
+                      background: "rgba(245, 158, 11, 0.14)",
+                      border: "1px solid rgba(251, 191, 36, 0.45)",
+                      fontSize: "11px",
+                      color: "#fde68a",
+                    }}
+                  >
+                    <div style={{ fontWeight: 700 }}>
+                      Post-Reboot Snapshot Cleanup
+                    </div>
+                    <div style={{ marginTop: "3px", color: "#e5e7eb" }}>
+                      {health.reboot_stale_count} snapshot(s) from a previous boot cannot be resumed
+                      after a full reboot ({formatBytes(health.orphaned_reclaimable_bytes)} reclaimable).
+                    </div>
+                  </div>
+                </PanelSectionRow>
+              )}
+              <PanelSectionRow>
+                <ButtonItem
+                  layout="below"
+                  disabled={busyAction !== null}
+                  onClick={() => void handleCleanupOrphans()}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                    <FaTrash /> Clean {health.orphaned_slots.length} Stale Snapshot(s) (
+                    {formatBytes(health.orphaned_reclaimable_bytes)})
+                  </div>
+                </ButtonItem>
+              </PanelSectionRow>
+            </>
           )}
+        </PanelSection>
+      )}
+
+      {/* 0b2. Quota-Full Prompt (when Auto-LRU Eviction is off) */}
+      {quotaFullPrompt && (
+        <PanelSection title="Snapshot Quota Full">
+          <PanelSectionRow>
+            <div
+              style={{
+                width: "100%",
+                padding: "8px 10px",
+                borderRadius: "6px",
+                background: "rgba(245, 158, 11, 0.16)",
+                border: "1px solid rgba(251, 191, 36, 0.55)",
+                fontSize: "11px",
+                color: "#fde68a",
+              }}
+            >
+              <div style={{ fontWeight: 700, display: "flex", alignItems: "center", gap: "6px" }}>
+                <FaExclamationTriangle /> NVMe Quota Reached
+              </div>
+              <div style={{ marginTop: "4px", color: "#f3f4f6" }}>
+                {quotaFullPrompt.message}
+              </div>
+              {quotaFullPrompt.evictable.length > 0 && (
+                <div style={{ marginTop: "4px", fontSize: "10.5px", color: "#d1d5db" }}>
+                  Oldest to discard:{" "}
+                  {quotaFullPrompt.evictable
+                    .map((e) => `${e.title} (${formatBytes(e.size_bytes)})`)
+                    .join(", ")}
+                </div>
+              )}
+            </div>
+          </PanelSectionRow>
+          <PanelSectionRow>
+            <ButtonItem
+              layout="below"
+              disabled={busyAction !== null}
+              onClick={() => void handleSuspendRemote(quotaFullPrompt.sess, true)}
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                <FaTrash /> Discard Oldest &amp; Suspend {quotaFullPrompt.sess.title}
+              </div>
+            </ButtonItem>
+          </PanelSectionRow>
+          <PanelSectionRow>
+            <ButtonItem layout="below" onClick={() => setQuotaFullPrompt(null)}>
+              Cancel
+            </ButtonItem>
+          </PanelSectionRow>
         </PanelSection>
       )}
 
@@ -1021,6 +1172,21 @@ const QuickResumeContent: FC = () => {
                             border: "1px solid rgba(103, 193, 245, 0.30)",
                           }}
                         >
+                          {sess.thumbnail_data_url && (
+                            <img
+                              src={sess.thumbnail_data_url}
+                              alt={`${sess.title} paused frame`}
+                              style={{
+                                width: "100%",
+                                maxHeight: "128px",
+                                objectFit: "cover",
+                                borderRadius: "4px",
+                                marginBottom: "6px",
+                                border: "1px solid rgba(255, 255, 255, 0.14)",
+                                display: "block",
+                              }}
+                            />
+                          )}
                           <div
                             style={{
                               display: "flex",
@@ -1149,10 +1315,28 @@ const QuickResumeContent: FC = () => {
                   );
                 })}
 
-                {standaloneSlots.map((slot) => (
+                {standaloneSlots.map((slot) => {
+                  const isStaleReboot = Boolean(slot.from_previous_boot);
+                  return (
                   <div key={slot.slot_id} style={{ width: "100%", marginBottom: "8px" }}>
                     <PanelSectionRow>
                       <div style={{ width: "100%" }}>
+                        {slot.thumbnail_data_url && (
+                          <img
+                            src={slot.thumbnail_data_url}
+                            alt={`${slot.title} paused frame`}
+                            style={{
+                              width: "100%",
+                              maxHeight: "110px",
+                              objectFit: "cover",
+                              borderRadius: "4px",
+                              marginBottom: "5px",
+                              opacity: isStaleReboot ? 0.55 : 1,
+                              border: "1px solid rgba(255, 255, 255, 0.14)",
+                              display: "block",
+                            }}
+                          />
+                        )}
                         <div
                           style={{
                             display: "flex",
@@ -1160,31 +1344,37 @@ const QuickResumeContent: FC = () => {
                             alignItems: "center",
                           }}
                         >
-                          <span style={{ fontSize: "13px", fontWeight: 600 }}>{slot.title}</span>
-                          <span style={{ fontSize: "11px", color: "#67c1f5" }}>
+                          <span style={{ fontSize: "13px", fontWeight: 600 }}>
+                            {slot.title}
+                            {isStaleReboot ? " (Previous Boot)" : ""}
+                          </span>
+                          <span style={{ fontSize: "11px", color: isStaleReboot ? "#fbbf24" : "#67c1f5" }}>
                             {formatBytes(slot.size_bytes)}
                           </span>
                         </div>
                         <div style={{ fontSize: "11px", color: "#8f98a0" }}>
-                          Suspended {formatSuspendedTimestamp(slot.created_at_wall)} •{" "}
-                          {slot.compression} ({slot.compression_ratio}x)
+                          {isStaleReboot
+                            ? "Stale after reboot — safe to discard & reclaim space"
+                            : `Suspended ${formatSuspendedTimestamp(slot.created_at_wall)} • ${slot.compression} (${slot.compression_ratio}x)`}
                           {slot.game_on_microsd ? " • MicroSD install" : ""}
                         </div>
                         {devEnabled && <StageTimingsCard timings={slot.timings} />}
                       </div>
                     </PanelSectionRow>
-                    <PanelSectionRow>
-                      <ButtonItem
-                        layout="below"
-                        disabled={busyAction !== null}
-                        onClick={() => void handleResumeLegacy(slot)}
-                      >
-                        <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-                          <FaPlay />{" "}
-                          {busyAction === `resume:${slot.slot_id}` ? "Resuming…" : "Resume Game"}
-                        </div>
-                      </ButtonItem>
-                    </PanelSectionRow>
+                    {!isStaleReboot && (
+                      <PanelSectionRow>
+                        <ButtonItem
+                          layout="below"
+                          disabled={busyAction !== null}
+                          onClick={() => void handleResumeLegacy(slot)}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                            <FaPlay />{" "}
+                            {busyAction === `resume:${slot.slot_id}` ? "Resuming…" : "Resume Game"}
+                          </div>
+                        </ButtonItem>
+                      </PanelSectionRow>
+                    )}
                     <PanelSectionRow>
                       <ButtonItem
                         layout="below"
@@ -1197,7 +1387,8 @@ const QuickResumeContent: FC = () => {
                       </ButtonItem>
                     </PanelSectionRow>
                   </div>
-                ))}
+                  );
+                })}
               </>
             )}
           </>
@@ -1311,6 +1502,37 @@ const QuickResumeContent: FC = () => {
         </PanelSectionRow>
 
         <PanelSectionRow>
+          <ToggleField
+            label="Auto-Discard Oldest When Full (LRU)"
+            description="Automatically evict the oldest suspended game when NVMe quota is full (off = prompt first)"
+            checked={autoLruEnabled}
+            onChange={(v) => void handleAutoLruToggle(v)}
+          />
+        </PanelSectionRow>
+
+        <PanelSectionRow>
+          <ToggleField
+            label="Auto-Suspend on Shutdown & Critical Battery"
+            description={
+              health?.battery?.has_battery
+                ? `Auto-sleep active games before power-off or <=${config.critical_battery_pct ?? 5}% battery (now ${health.battery.capacity_pct}% ${health.battery.status})`
+                : "Install systemd user hook to auto-sleep active games before shutdown or reboot"
+            }
+            checked={powerAutoSuspendEnabled}
+            onChange={(v) => void handlePowerAutoSuspendToggle(v)}
+          />
+        </PanelSectionRow>
+
+        <PanelSectionRow>
+          <ToggleField
+            label="Controller Quick-Suspend (L1 + R1 + View)"
+            description="Hold L1 + R1 + View (Select) for 0.4s in-game to suspend without opening Decky QAM"
+            checked={controllerChordEnabled}
+            onChange={(v) => void handleControllerChordToggle(v)}
+          />
+        </PanelSectionRow>
+
+        <PanelSectionRow>
           <ButtonItem
             layout="below"
             disabled={benchmarking}
@@ -1357,8 +1579,8 @@ const QuickResumeContent: FC = () => {
 
         <PanelSectionRow>
           <ToggleField
-            label="Verbose Crash & CRIU Logging"
-            description="Save full CRIU dump/restore, Vulkan layer & Decky logs for instant troubleshooting"
+            label="Verbose Crash & CRIU Logging (Opt-In)"
+            description="Off by default for everyday play; auto-rotated at 24 MiB cap when enabled for troubleshooting"
             checked={verboseLogEnabled}
             onChange={(v) => void handleVerboseLogToggle(v)}
           />
@@ -1366,8 +1588,8 @@ const QuickResumeContent: FC = () => {
 
         <PanelSectionRow>
           <ToggleField
-            label="Live Game-State Logging (Catch Hangs)"
-            description="Continuously log FPS, Vulkan waits/semaphores, X11/audio traffic & thread wchan snapshots during play, freeze & resume"
+            label="Live Game-State Logging (Opt-In Diagnostics)"
+            description="Off by default for zero overhead; enable to capture live FPS, Vulkan waits & hang snapshots"
             checked={liveLogEnabled}
             onChange={(v) => void handleLiveLogToggle(v)}
           />

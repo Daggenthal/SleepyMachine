@@ -19,11 +19,11 @@
  *     - Overlays `🌙 Suspended` (or `⏳ Suspending…`) pills on matching game tiles inside `SP`.
  */
 
-import { routerHook } from "@decky/api";
+import { routerHook, toaster } from "@decky/api";
 import { afterPatch, findInReactTree } from "@decky/ui";
 import { FC, ReactElement, useEffect, useState } from "react";
 
-import { getDashboard } from "./api";
+import { getDashboard, quickSuspendActive } from "./api";
 import { RemoteSessionInfo, formatBytes, formatSuspendedTimestamp } from "./types";
 
 type StoreListener = (sessions: Map<string, RemoteSessionInfo>) => void;
@@ -33,6 +33,8 @@ class SuspendedSessionStore {
   private listeners = new Set<StoreListener>();
   private pollTimer: number | null = null;
   private fetching = false;
+  public controllerChordEnabled = false;
+  public hasRunningGame = false;
 
   public start(): void {
     if (this.pollTimer !== null) return;
@@ -76,9 +78,16 @@ class SuspendedSessionStore {
     };
   }
 
-  public updateFromRemoteSessions(list: RemoteSessionInfo[] | undefined): void {
+  public updateFromRemoteSessions(
+    list: RemoteSessionInfo[] | undefined,
+    controllerChordEnabled?: boolean
+  ): void {
     const next = new Map<string, RemoteSessionInfo>();
+    let running = false;
     for (const s of list ?? []) {
+      if (s.state === "RUNNING") {
+        running = true;
+      }
       if (
         s.app_id &&
         s.app_id !== "0" &&
@@ -86,6 +95,10 @@ class SuspendedSessionStore {
       ) {
         next.set(String(s.app_id), s);
       }
+    }
+    this.hasRunningGame = running;
+    if (typeof controllerChordEnabled === "boolean") {
+      this.controllerChordEnabled = controllerChordEnabled;
     }
     this.sessions = next;
     this.notify();
@@ -96,7 +109,10 @@ class SuspendedSessionStore {
     this.fetching = true;
     try {
       const dash = await getDashboard();
-      this.updateFromRemoteSessions(dash.remote_sessions);
+      this.updateFromRemoteSessions(
+        dash.remote_sessions,
+        Boolean(dash.config?.controller_quick_suspend)
+      );
     } catch {
       // Backend temporarily unavailable during reload; keep last known state
     } finally {
@@ -548,6 +564,77 @@ let observedDocs = new Set<Document>();
 let storeUnsub: (() => void) | null = null;
 let syncDebounce: number | null = null;
 let periodicSyncTimer: number | null = null;
+let chordPollTimer: number | null = null;
+let chordHeldSinceMs = 0;
+let chordCooldownUntilMs = 0;
+
+async function triggerControllerQuickSuspend(): Promise<void> {
+  chordCooldownUntilMs = Date.now() + 10_000;
+  toaster.toast({
+    title: "🌙 Quick-Suspend Chord",
+    body: "Suspending active game to disk…",
+  });
+  try {
+    const res = await quickSuspendActive(false);
+    toaster.toast({
+      title: res.ok ? "🌙 Game Suspended" : "Quick-Suspend Notice",
+      body: res.message,
+    });
+    void suspendedStore.refresh();
+  } catch (err) {
+    toaster.toast({
+      title: "Quick-Suspend Error",
+      body: String(err),
+    });
+  }
+}
+
+function pollGamepadQuickSuspendChord(): void {
+  if (!suspendedStore.controllerChordEnabled || !suspendedStore.hasRunningGame) {
+    chordHeldSinceMs = 0;
+    return;
+  }
+  const now = Date.now();
+  if (now < chordCooldownUntilMs) {
+    chordHeldSinceMs = 0;
+    return;
+  }
+  // Standard W3C Gamepad mapping: L1=4, R1=5, View/Select=8 (works across Steam Deck, Xbox, DualSense)
+  let chordActive = false;
+  try {
+    const docs = getSteamUIDocuments();
+    const navs: Navigator[] = [navigator];
+    for (const d of docs) {
+      if (d.defaultView?.navigator && !navs.includes(d.defaultView.navigator)) {
+        navs.push(d.defaultView.navigator);
+      }
+    }
+    for (const nav of navs) {
+      const pads = nav.getGamepads ? nav.getGamepads() : [];
+      for (const pad of pads) {
+        if (!pad || !pad.connected || pad.buttons.length < 9) continue;
+        if (pad.buttons[4]?.pressed && pad.buttons[5]?.pressed && pad.buttons[8]?.pressed) {
+          chordActive = true;
+          break;
+        }
+      }
+      if (chordActive) break;
+    }
+  } catch {
+    chordActive = false;
+  }
+
+  if (chordActive) {
+    if (chordHeldSinceMs === 0) {
+      chordHeldSinceMs = now;
+    } else if (now - chordHeldSinceMs >= 350) {
+      chordHeldSinceMs = 0;
+      void triggerControllerQuickSuspend();
+    }
+  } else {
+    chordHeldSinceMs = 0;
+  }
+}
 
 function ensureObserversAttached(scheduleSync: () => void): void {
   if (typeof MutationObserver === "undefined") return;
@@ -643,6 +730,7 @@ export function installSteamPatches(): void {
     ensureObserversAttached(scheduleSync);
     syncAllSteamUI(suspendedStore.getAll());
   }, 650);
+  chordPollTimer = window.setInterval(pollGamepadQuickSuspendChord, 120);
 }
 
 export function uninstallSteamPatches(): void {
@@ -675,6 +763,11 @@ export function uninstallSteamPatches(): void {
     window.clearInterval(periodicSyncTimer);
     periodicSyncTimer = null;
   }
+  if (chordPollTimer !== null) {
+    window.clearInterval(chordPollTimer);
+    chordPollTimer = null;
+  }
+  chordHeldSinceMs = 0;
   suspendedStore.stop();
   for (const doc of getSteamUIDocuments()) {
     syncPlayButtonLabelInDoc(doc, null);

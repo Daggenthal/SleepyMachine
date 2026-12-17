@@ -1,0 +1,234 @@
+"""Power-event & critical-battery auto-suspend guard for SleepyMachine.
+
+Provides:
+  - `read_battery_status()`: inspects `/sys/class/power_supply/BAT*` (Steam Deck / laptops).
+  - `suspend_all_running_sessions()`: gracefully suspends every active SleepyMachine game
+    before system shutdown, reboot, or critical-battery power-off so progress is never lost.
+  - `get_power_hook_status()` / `install_power_hooks()`: manages lightweight user systemd
+    units in `~/.config/systemd/user/` (works cleanly on SteamOS immutable rootfs).
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from .session_server import SESSION_SOCK_DIR, RemoteCriuSessionClient, discover_remote_sessions
+
+PRE_SHUTDOWN_UNIT = "sleepymachine-pre-shutdown.service"
+BATTERY_WATCH_SERVICE = "sleepymachine-battery-watch.service"
+BATTERY_WATCH_TIMER = "sleepymachine-battery-watch.timer"
+
+
+@dataclass
+class BatteryStatus:
+    has_battery: bool = False
+    capacity_pct: Optional[int] = None
+    status: str = "Unknown"  # "Charging", "Discharging", "Full", "Not charging", "Unknown"
+    discharging: bool = False
+    critical: bool = False
+    threshold_pct: int = 5
+    device_name: str = ""
+
+
+def read_battery_status(
+    critical_pct: int = 5,
+    power_supply_root: Path = Path("/sys/class/power_supply"),
+) -> BatteryStatus:
+    """Read battery percentage & charging status from Linux sysfs."""
+    threshold = max(2, min(25, int(critical_pct)))
+    st = BatteryStatus(threshold_pct=threshold)
+    if not power_supply_root.is_dir():
+        return st
+
+    candidates = sorted(
+        p for p in power_supply_root.iterdir()
+        if p.is_dir() and (p.name.startswith("BAT") or p.name.lower().startswith("battery"))
+    )
+    for bat in candidates:
+        cap_file = bat / "capacity"
+        stat_file = bat / "status"
+        if not cap_file.is_file():
+            continue
+        try:
+            cap = int(cap_file.read_text(encoding="utf-8", errors="ignore").strip())
+        except (OSError, ValueError):
+            continue
+        status_txt = "Unknown"
+        if stat_file.is_file():
+            try:
+                status_txt = stat_file.read_text(encoding="utf-8", errors="ignore").strip() or "Unknown"
+            except OSError:
+                pass
+        discharging = status_txt.lower() == "discharging"
+        st.has_battery = True
+        st.capacity_pct = max(0, min(100, cap))
+        st.status = status_txt
+        st.discharging = discharging
+        st.critical = discharging and (st.capacity_pct <= threshold)
+        st.device_name = bat.name
+        break
+    return st
+
+
+@dataclass
+class AutoSuspendAllResult:
+    ok: bool = True
+    suspended_games: List[str] = field(default_factory=list)
+    failed_games: List[Dict[str, str]] = field(default_factory=list)
+    skipped_count: int = 0
+    message: str = ""
+
+
+def suspend_all_running_sessions(
+    codec: str = "",
+    timeout: float = 90.0,
+    sock_dir: Path = SESSION_SOCK_DIR,
+) -> AutoSuspendAllResult:
+    """Suspend every currently RUNNING SleepyMachine session cleanly to NVMe."""
+    res = AutoSuspendAllResult()
+    sessions = discover_remote_sessions(sock_dir=sock_dir)
+    running = [s for s in sessions if s.get("state") == "RUNNING" and s.get("sock_path")]
+    if not running:
+        res.message = "No running SleepyMachine games to suspend."
+        return res
+
+    for sess in running:
+        title = str(sess.get("title") or sess.get("app_id") or "Game")
+        sp = Path(str(sess["sock_path"]))
+        try:
+            out = RemoteCriuSessionClient(sp, timeout=timeout).suspend(codec=codec or "zstd-fast")
+            if out.get("ok"):
+                res.suspended_games.append(title)
+            else:
+                res.ok = False
+                res.failed_games.append({"title": title, "error": str(out.get("message") or "Suspend failed")})
+        except OSError as exc:
+            res.ok = False
+            res.failed_games.append({"title": title, "error": str(exc)})
+
+    if res.suspended_games and not res.failed_games:
+        res.message = f"Auto-suspended {len(res.suspended_games)} game(s): {', '.join(res.suspended_games)}"
+    elif res.suspended_games and res.failed_games:
+        res.message = (
+            f"Suspended {', '.join(res.suspended_games)}; failed on "
+            f"{', '.join(f['title'] for f in res.failed_games)}"
+        )
+    else:
+        res.message = f"Failed to suspend: {', '.join(f['title'] for f in res.failed_games)}"
+    return res
+
+
+def _user_systemd_dir(user_home: Optional[Path] = None) -> Path:
+    home = user_home or Path(os.environ.get("DECKY_USER_HOME") or str(Path.home()))
+    return home / ".config" / "systemd" / "user"
+
+
+def get_power_hook_status(user_home: Optional[Path] = None) -> Dict[str, Any]:
+    """Check whether the user systemd shutdown & critical-battery auto-suspend hooks are installed."""
+    unit_dir = _user_systemd_dir(user_home)
+    shutdown_unit = unit_dir / PRE_SHUTDOWN_UNIT
+    battery_timer = unit_dir / BATTERY_WATCH_TIMER
+    installed = shutdown_unit.is_file() and battery_timer.is_file()
+
+    def _is_enabled(unit_name: str) -> bool:
+        try:
+            proc = subprocess.run(
+                ["systemctl", "--user", "is-enabled", unit_name],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+            )
+            return proc.returncode == 0 and proc.stdout.strip() == "enabled"
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    return {
+        "installed": installed,
+        "shutdown_hook_installed": shutdown_unit.is_file(),
+        "battery_watch_installed": battery_timer.is_file(),
+        "shutdown_hook_enabled": _is_enabled(PRE_SHUTDOWN_UNIT) if shutdown_unit.is_file() else False,
+        "battery_watch_enabled": _is_enabled(BATTERY_WATCH_TIMER) if battery_timer.is_file() else False,
+        "unit_dir": str(unit_dir),
+    }
+
+
+def install_power_hooks(
+    hook_script: Path,
+    enable: bool = True,
+    user_home: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Install (or disable) user systemd pre-shutdown & critical-battery auto-suspend hooks."""
+    unit_dir = _user_systemd_dir(user_home)
+    unit_dir.mkdir(parents=True, exist_ok=True)
+    py = sys.executable or "/usr/bin/python3"
+    script_abs = str(Path(hook_script).resolve())
+
+    pre_shutdown_content = f"""[Unit]
+Description=SleepyMachine Auto-Suspend Running Games Before Shutdown/Reboot
+DefaultDependencies=no
+Before=shutdown.target reboot.target halt.target poweroff.target exit.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/true
+ExecStop={py} {script_abs} --action suspend-all
+TimeoutStopSec=95
+
+[Install]
+WantedBy=default.target
+"""
+
+    battery_service_content = f"""[Unit]
+Description=SleepyMachine Critical Battery Auto-Suspend Check
+
+[Service]
+Type=oneshot
+ExecStart={py} {script_abs} --action check-battery
+"""
+
+    battery_timer_content = """[Unit]
+Description=SleepyMachine Critical Battery Watchdog (every 30s)
+
+[Timer]
+OnBootSec=60s
+OnUnitActiveSec=30s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target
+"""
+
+    (unit_dir / PRE_SHUTDOWN_UNIT).write_text(pre_shutdown_content, encoding="utf-8")
+    (unit_dir / BATTERY_WATCH_SERVICE).write_text(battery_service_content, encoding="utf-8")
+    (unit_dir / BATTERY_WATCH_TIMER).write_text(battery_timer_content, encoding="utf-8")
+
+    # Best-effort systemctl --user enable/disable (handles Decky root context gracefully)
+    systemctl_ok = False
+    systemctl_err = ""
+    try:
+        subprocess.run(["systemctl", "--user", "daemon-reload"], capture_output=True, timeout=4.0)
+        action = "enable" if enable else "disable"
+        p1 = subprocess.run(
+            ["systemctl", "--user", action, "--now", PRE_SHUTDOWN_UNIT, BATTERY_WATCH_TIMER],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+        )
+        systemctl_ok = p1.returncode == 0
+        if not systemctl_ok:
+            systemctl_err = (p1.stderr or p1.stdout or "").strip()
+    except (OSError, subprocess.SubprocessError) as exc:
+        systemctl_err = str(exc)
+
+    status = get_power_hook_status(user_home=user_home)
+    status["ok"] = True
+    status["systemctl_applied"] = systemctl_ok
+    if systemctl_err:
+        status["systemctl_note"] = systemctl_err
+    return status

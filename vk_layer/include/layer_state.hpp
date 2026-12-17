@@ -63,6 +63,7 @@ struct DeviceDispatchTable {
     PFN_vkInvalidateMappedMemoryRanges InvalidateMappedMemoryRanges = nullptr;
     PFN_vkQueueSubmit QueueSubmit = nullptr;
     PFN_vkQueueSubmit2 QueueSubmit2 = nullptr;
+    PFN_vkQueueBindSparse QueueBindSparse = nullptr;
     PFN_vkQueueWaitIdle QueueWaitIdle = nullptr;
 
     // Resource lifecycle & binding
@@ -261,6 +262,8 @@ struct MemoryAllocationRecord {
     VkMemoryPropertyFlags property_flags = 0;
     VkMemoryAllocateFlags allocate_flags = 0;
     uint64_t opaque_capture_address = 0;
+    VkImage dedicated_image = VK_NULL_HANDLE;
+    VkBuffer dedicated_buffer = VK_NULL_HANDLE;
     bool is_device_local = false;
     bool is_host_visible = false;
     bool is_host_coherent = false;
@@ -393,6 +396,7 @@ struct DeviceData {
     // (preserving all wait/signal semaphores & fences) until the torn frame ends at vkQueuePresentKHR.
     bool dropping_torn_frame = false;
     uint32_t torn_frame_submits_dropped = 0;
+    std::atomic<uint32_t> wait_present_err_log_budget{4};
 };
 
 struct LiveTelemetry {
@@ -645,6 +649,8 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueueSubmit(
     VkQueue queue, uint32_t submitCount, const VkSubmitInfo* pSubmits, VkFence fence);
 VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueueSubmit2(
     VkQueue queue, uint32_t submitCount, const VkSubmitInfo2* pSubmits, VkFence fence);
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueueBindSparse(
+    VkQueue queue, uint32_t bindInfoCount, const VkBindSparseInfo* pBindInfo, VkFence fence);
 
 // Memory Hooks
 VKAPI_ATTR VkResult VKAPI_CALL hook_vkAllocateMemory(
@@ -838,6 +844,17 @@ VKAPI_ATTR void VKAPI_CALL hook_vkCmdCopyBuffer(
 VKAPI_ATTR void VKAPI_CALL hook_vkCmdCopyBufferToImage(
     VkCommandBuffer commandBuffer, VkBuffer srcBuffer, VkImage dstImage,
     VkImageLayout dstImageLayout, uint32_t regionCount, const VkBufferImageCopy* pRegions);
+VKAPI_ATTR void VKAPI_CALL hook_vkCmdCopyImage(
+    VkCommandBuffer commandBuffer, VkImage srcImage, VkImageLayout srcImageLayout,
+    VkImage dstImage, VkImageLayout dstImageLayout, uint32_t regionCount, const VkImageCopy* pRegions);
+VKAPI_ATTR void VKAPI_CALL hook_vkCmdCopyBuffer2(
+    VkCommandBuffer commandBuffer, const VkCopyBufferInfo2* pCopyBufferInfo);
+VKAPI_ATTR void VKAPI_CALL hook_vkCmdCopyBufferToImage2(
+    VkCommandBuffer commandBuffer, const VkCopyBufferToImageInfo2* pCopyBufferToImageInfo);
+VKAPI_ATTR void VKAPI_CALL hook_vkCmdCopyImage2(
+    VkCommandBuffer commandBuffer, const VkCopyImageInfo2* pCopyImageInfo);
+VKAPI_ATTR void VKAPI_CALL hook_vkCmdPipelineBarrier2(
+    VkCommandBuffer commandBuffer, const VkDependencyInfo* pDependencyInfo);
 VKAPI_ATTR void VKAPI_CALL hook_vkCmdBeginDebugUtilsLabelEXT(
     VkCommandBuffer commandBuffer, const VkDebugUtilsLabelEXT* pLabelInfo);
 VKAPI_ATTR void VKAPI_CALL hook_vkCmdEndDebugUtilsLabelEXT(VkCommandBuffer commandBuffer);

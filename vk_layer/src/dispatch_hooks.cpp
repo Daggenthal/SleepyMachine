@@ -481,6 +481,7 @@ void LayerRuntime::populate_device_dispatch(
     if (!dt.QueueSubmit2) {
         dt.QueueSubmit2 = reinterpret_cast<PFN_vkQueueSubmit2>(load("vkQueueSubmit2KHR"));
     }
+    dt.QueueBindSparse = reinterpret_cast<PFN_vkQueueBindSparse>(load("vkQueueBindSparse"));
     dt.QueueWaitIdle = reinterpret_cast<PFN_vkQueueWaitIdle>(load("vkQueueWaitIdle"));
 
     dt.CreateBuffer = reinterpret_cast<PFN_vkCreateBuffer>(load("vkCreateBuffer"));
@@ -829,11 +830,14 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkEnumerateDeviceExtensionProperties(
     }
 
     // Filter out opaque binary/shader-object/DGC extensions not reconstructible across FREEZE/THAW
-    // so VKD3D-Proton / DXVK cleanly use tracked VkPipeline + VkPipelineCache + shader_module_identifier.
+    // and VK_KHR_present_wait(2) which triggers Mesa X11 WSI VK_ERROR_DEVICE_LOST (-4) spam under
+    // DISABLE_GAMESCOPE_WSI=1 + X11Proxy (DXVK & VKD3D-Proton cleanly fall back to fence/semaphore pacing).
     auto is_hidden_ext = [](const char* name) -> bool {
         return std::strcmp(name, "VK_KHR_pipeline_binary") == 0 ||
                std::strcmp(name, "VK_EXT_shader_object") == 0 ||
-               std::strcmp(name, "VK_EXT_device_generated_commands") == 0;
+               std::strcmp(name, "VK_EXT_device_generated_commands") == 0 ||
+               std::strcmp(name, "VK_KHR_present_wait") == 0 ||
+               std::strcmp(name, "VK_KHR_present_wait2") == 0;
     };
 
     uint32_t raw_count = 0;
@@ -1460,7 +1464,9 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueueSubmit(
                 if (!drop_entire_batch) {
                     cmd_bufs[i].push_back(wcb->real);
                 }
-                if (wcb->begin_flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) {
+                wcb->submitted_since_begin = true;
+                if ((wcb->begin_flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) ||
+                    dev.desc_buf_capture_replay_enabled) {
                     wcb->is_executable = false;
                     wcb->has_recorded_stream = false;
                     wcb->replayable = false;
@@ -1584,7 +1590,9 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueueSubmit2(
                     ci.commandBuffer = wcb->real;
                     cb_infos[i].push_back(ci);
                 }
-                if (wcb->begin_flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) {
+                wcb->submitted_since_begin = true;
+                if ((wcb->begin_flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) ||
+                    dev.desc_buf_capture_replay_enabled) {
                     wcb->is_executable = false;
                     wcb->has_recorded_stream = false;
                     wcb->replayable = false;
@@ -1626,6 +1634,167 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueueSubmit2(
     return res;
 }
 
+static void record_sparse_memory_bind(std::vector<VkSparseMemoryBind>& list, const VkSparseMemoryBind& bind) {
+    // Coalesce exact-matching offset+size entries so repeated tile streaming stays bounded
+    for (auto& existing : list) {
+        if (existing.resourceOffset == bind.resourceOffset &&
+            existing.size == bind.size &&
+            existing.flags == bind.flags) {
+            existing = bind;
+            return;
+        }
+    }
+    list.push_back(bind);
+}
+
+static void record_sparse_image_bind(std::vector<VkSparseImageMemoryBind>& list, const VkSparseImageMemoryBind& bind) {
+    for (auto& existing : list) {
+        if (existing.subresource.aspectMask == bind.subresource.aspectMask &&
+            existing.subresource.mipLevel == bind.subresource.mipLevel &&
+            existing.subresource.arrayLayer == bind.subresource.arrayLayer &&
+            existing.offset.x == bind.offset.x &&
+            existing.offset.y == bind.offset.y &&
+            existing.offset.z == bind.offset.z &&
+            existing.extent.width == bind.extent.width &&
+            existing.extent.height == bind.extent.height &&
+            existing.extent.depth == bind.extent.depth &&
+            existing.flags == bind.flags) {
+            existing = bind;
+            return;
+        }
+    }
+    list.push_back(bind);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueueBindSparse(
+    VkQueue queue, uint32_t bindInfoCount, const VkBindSparseInfo* pBindInfo, VkFence fence) {
+    auto* wq = unwrap_queue(queue);
+    auto& dev = *wq->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    if (!dev.dispatch.QueueBindSparse) {
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+
+    std::vector<VkBindSparseInfo> translated(bindInfoCount);
+    std::vector<std::vector<VkSemaphore>> wait_sems(bindInfoCount);
+    std::vector<std::vector<VkSemaphore>> sig_sems(bindInfoCount);
+    std::vector<std::vector<VkSparseBufferMemoryBindInfo>> buf_infos(bindInfoCount);
+    std::vector<std::vector<std::vector<VkSparseMemoryBind>>> buf_binds(bindInfoCount);
+    std::vector<std::vector<VkSparseImageOpaqueMemoryBindInfo>> img_opaque_infos(bindInfoCount);
+    std::vector<std::vector<std::vector<VkSparseMemoryBind>>> img_opaque_binds(bindInfoCount);
+    std::vector<std::vector<VkSparseImageMemoryBindInfo>> img_infos(bindInfoCount);
+    std::vector<std::vector<std::vector<VkSparseImageMemoryBind>>> img_binds(bindInfoCount);
+    VkFence real_fence = VK_NULL_HANDLE;
+
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        real_fence = translate_handle(dev.fences, fence);
+        for (uint32_t i = 0; i < bindInfoCount; ++i) {
+            const auto& src = pBindInfo[i];
+            translated[i] = src;
+
+            // Wait semaphores
+            for (uint32_t j = 0; j < src.waitSemaphoreCount; ++j) {
+                VkSemaphore app_sem = src.pWaitSemaphores[j];
+                auto sit = dev.semaphores.find(app_sem);
+                if (sit != dev.semaphores.end()) {
+                    if (sit->second.semaphore_type == VK_SEMAPHORE_TYPE_BINARY) {
+                        sit->second.binary_signaled = false;
+                    }
+                    if (sit->second.acquired_pending) {
+                        sit->second.acquired_pending = false;
+                        continue;
+                    }
+                }
+                wait_sems[i].push_back(translate_handle(dev.semaphores, app_sem));
+            }
+            translated[i].waitSemaphoreCount = static_cast<uint32_t>(wait_sems[i].size());
+            translated[i].pWaitSemaphores = wait_sems[i].empty() ? nullptr : wait_sems[i].data();
+
+            // Buffer sparse binds
+            buf_infos[i].resize(src.bufferBindCount);
+            buf_binds[i].resize(src.bufferBindCount);
+            for (uint32_t j = 0; j < src.bufferBindCount; ++j) {
+                const auto& sb = src.pBufferBinds[j];
+                auto bit = dev.buffers.find(sb.buffer);
+                buf_infos[i][j].buffer = translate_handle(dev.buffers, sb.buffer);
+                buf_binds[i][j].resize(sb.bindCount);
+                for (uint32_t k = 0; k < sb.bindCount; ++k) {
+                    VkSparseMemoryBind app_bind = sb.pBinds[k];
+                    if (bit != dev.buffers.end()) {
+                        record_sparse_memory_bind(bit->second.sparse_binds, app_bind);
+                    }
+                    VkSparseMemoryBind real_bind = app_bind;
+                    real_bind.memory = translate_handle(dev.allocations, app_bind.memory);
+                    buf_binds[i][j][k] = real_bind;
+                }
+                buf_infos[i][j].bindCount = sb.bindCount;
+                buf_infos[i][j].pBinds = buf_binds[i][j].empty() ? nullptr : buf_binds[i][j].data();
+            }
+            translated[i].pBufferBinds = buf_infos[i].empty() ? nullptr : buf_infos[i].data();
+
+            // Image opaque sparse binds
+            img_opaque_infos[i].resize(src.imageOpaqueBindCount);
+            img_opaque_binds[i].resize(src.imageOpaqueBindCount);
+            for (uint32_t j = 0; j < src.imageOpaqueBindCount; ++j) {
+                const auto& io = src.pImageOpaqueBinds[j];
+                auto iit = dev.images.find(io.image);
+                img_opaque_infos[i][j].image = translate_handle(dev.images, io.image);
+                img_opaque_binds[i][j].resize(io.bindCount);
+                for (uint32_t k = 0; k < io.bindCount; ++k) {
+                    VkSparseMemoryBind app_bind = io.pBinds[k];
+                    if (iit != dev.images.end()) {
+                        record_sparse_memory_bind(iit->second.sparse_opaque_binds, app_bind);
+                    }
+                    VkSparseMemoryBind real_bind = app_bind;
+                    real_bind.memory = translate_handle(dev.allocations, app_bind.memory);
+                    img_opaque_binds[i][j][k] = real_bind;
+                }
+                img_opaque_infos[i][j].bindCount = io.bindCount;
+                img_opaque_infos[i][j].pBinds = img_opaque_binds[i][j].empty() ? nullptr : img_opaque_binds[i][j].data();
+            }
+            translated[i].pImageOpaqueBinds = img_opaque_infos[i].empty() ? nullptr : img_opaque_infos[i].data();
+
+            // Image tiled sparse binds
+            img_infos[i].resize(src.imageBindCount);
+            img_binds[i].resize(src.imageBindCount);
+            for (uint32_t j = 0; j < src.imageBindCount; ++j) {
+                const auto& im = src.pImageBinds[j];
+                auto iit = dev.images.find(im.image);
+                img_infos[i][j].image = translate_handle(dev.images, im.image);
+                img_binds[i][j].resize(im.bindCount);
+                for (uint32_t k = 0; k < im.bindCount; ++k) {
+                    VkSparseImageMemoryBind app_bind = im.pBinds[k];
+                    if (iit != dev.images.end()) {
+                        record_sparse_image_bind(iit->second.sparse_image_binds, app_bind);
+                    }
+                    VkSparseImageMemoryBind real_bind = app_bind;
+                    real_bind.memory = translate_handle(dev.allocations, app_bind.memory);
+                    img_binds[i][j][k] = real_bind;
+                }
+                img_infos[i][j].bindCount = im.bindCount;
+                img_infos[i][j].pBinds = img_binds[i][j].empty() ? nullptr : img_binds[i][j].data();
+            }
+            translated[i].pImageBinds = img_infos[i].empty() ? nullptr : img_infos[i].data();
+
+            // Signal semaphores
+            sig_sems[i].resize(src.signalSemaphoreCount);
+            for (uint32_t j = 0; j < src.signalSemaphoreCount; ++j) {
+                VkSemaphore app_sig = src.pSignalSemaphores[j];
+                auto sit = dev.semaphores.find(app_sig);
+                if (sit != dev.semaphores.end() && sit->second.semaphore_type == VK_SEMAPHORE_TYPE_BINARY) {
+                    sit->second.binary_signaled = true;
+                }
+                sig_sems[i][j] = translate_handle(dev.semaphores, app_sig);
+            }
+            translated[i].pSignalSemaphores = sig_sems[i].empty() ? nullptr : sig_sems[i].data();
+        }
+    }
+
+    return dev.dispatch.QueueBindSparse(wq->real, bindInfoCount, translated.data(), real_fence);
+}
+
 // ---------------------------------------------------------------------------
 // Memory Hooks (with Persistent Shadow Mapping)
 // ---------------------------------------------------------------------------
@@ -1640,6 +1809,8 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkAllocateMemory(
     // Translate any VkMemoryDedicatedAllocateInfo in pAllocateInfo->pNext without mutating caller memory
     VkMemoryAllocateInfo alloc_copy = *pAllocateInfo;
     VkMemoryDedicatedAllocateInfo dedicated_copy{};
+    VkImage app_dedicated_image = VK_NULL_HANDLE;
+    VkBuffer app_dedicated_buffer = VK_NULL_HANDLE;
     bool has_dedicated = false;
     std::vector<VkBaseOutStructure*> cloned_chain;
     // If pNext contains a VkMemoryDedicatedAllocateInfo, shallow-clone just the pNext nodes up to and including it
@@ -1649,6 +1820,8 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkAllocateMemory(
             if (cur->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO) {
                 has_dedicated = true;
                 dedicated_copy = *reinterpret_cast<const VkMemoryDedicatedAllocateInfo*>(cur);
+                app_dedicated_image = dedicated_copy.image;
+                app_dedicated_buffer = dedicated_copy.buffer;
                 break;
             }
             cur = cur->pNext;
@@ -1768,6 +1941,8 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkAllocateMemory(
     rec.size = pAllocateInfo->allocationSize;
     rec.memory_type_index = pAllocateInfo->memoryTypeIndex;
     rec.allocate_flags = effective_alloc_flags;
+    rec.dedicated_image = app_dedicated_image;
+    rec.dedicated_buffer = app_dedicated_buffer;
     if (rec.memory_type_index < dev.memory_properties.memoryTypeCount) {
         rec.property_flags = dev.memory_properties.memoryTypes[rec.memory_type_index].propertyFlags;
     }
@@ -3994,6 +4169,8 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkResetCommandBuffer(
     wcb->is_executable = false;
     wcb->has_recorded_stream = false;
     wcb->replayable = false;
+    wcb->transfer_only = true;
+    wcb->submitted_since_begin = false;
     wcb->inside_render_pass = false;
     wcb->discard_until_reset = false;
     wcb->recorded_cmds.clear();
@@ -4008,18 +4185,23 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkBeginCommandBuffer(
     wcb->is_recording = true;
     wcb->is_executable = false;
     wcb->has_recorded_stream = false;
+    wcb->transfer_only = true;
+    wcb->submitted_since_begin = false;
     wcb->inside_render_pass = false;
     wcb->discard_until_reset = false;
     wcb->recorded_cmds.clear();
     wcb->replay_ops.clear();
     wcb->begin_flags = pBeginInfo ? pBeginInfo->flags : 0;
-    // Only record replayable streams for static/reusable primary command buffers (e.g. vkcube).
-    // ONE_TIME_SUBMIT frame command buffers and VK_EXT_descriptor_buffer engines (VKD3D-Proton/DX12/UE5)
-    // record dynamic per-frame command lists that are never statically re-submitted across frames.
+    // Record replayable streams for:
+    //  1) static/reusable primary command buffers on non-descriptor-buffer devices (e.g. vkcube)
+    //  2) pure transfer/copy primary command buffers on VK_EXT_descriptor_buffer devices (VKD3D-Proton/UE5),
+    //     so unsubmitted texture-upload CBs queued right before FREEZE replay intact on THAW instead of
+    //     dropping texture uploads! Any non-transfer cmd immediately invalidates replay with zero overhead.
+    const bool is_primary = (wcb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY);
     wcb->replayable =
-        !wcb->device_data->desc_buf_capture_replay_enabled &&
-        (wcb->begin_flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) == 0 &&
-        wcb->level == VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        is_primary &&
+        (wcb->device_data->desc_buf_capture_replay_enabled ||
+         (wcb->begin_flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) == 0);
     return wcb->device_data->dispatch.BeginCommandBuffer(wcb->real, pBeginInfo);
 }
 
@@ -4052,6 +4234,10 @@ VKAPI_ATTR void VKAPI_CALL hook_vkCmdBeginRenderPass(
     if (wcb->discard_until_reset) return;
 
     wcb->inside_render_pass = true;
+    wcb->transfer_only = false;
+    if (dev.desc_buf_capture_replay_enabled && wcb->replayable) {
+        wcb->invalidate_replay();
+    }
     if (wcb->replayable) {
         if (wcb->replay_ops.size() >= WrappedCommandBuffer::kMaxReplayOps) {
             wcb->invalidate_replay();
@@ -4121,6 +4307,10 @@ VKAPI_ATTR void VKAPI_CALL hook_vkCmdBindPipeline(
     std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
     if (wcb->discard_until_reset) return;
 
+    wcb->transfer_only = false;
+    if (dev.desc_buf_capture_replay_enabled && wcb->replayable) {
+        wcb->invalidate_replay();
+    }
     if (wcb->replayable) {
         if (wcb->replay_ops.size() >= WrappedCommandBuffer::kMaxReplayOps) {
             wcb->invalidate_replay();
@@ -4151,6 +4341,10 @@ VKAPI_ATTR void VKAPI_CALL hook_vkCmdBindDescriptorSets(
     std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
     if (wcb->discard_until_reset) return;
 
+    wcb->transfer_only = false;
+    if (dev.desc_buf_capture_replay_enabled && wcb->replayable) {
+        wcb->invalidate_replay();
+    }
     if (wcb->replayable) {
         if (wcb->replay_ops.size() >= WrappedCommandBuffer::kMaxReplayOps) {
             wcb->invalidate_replay();
@@ -4201,6 +4395,10 @@ VKAPI_ATTR void VKAPI_CALL hook_vkCmdSetViewport(
     std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
     if (wcb->discard_until_reset) return;
 
+    wcb->transfer_only = false;
+    if (wcb->device_data->desc_buf_capture_replay_enabled && wcb->replayable) {
+        wcb->invalidate_replay();
+    }
     if (wcb->replayable) {
         if (wcb->replay_ops.size() >= WrappedCommandBuffer::kMaxReplayOps) {
             wcb->invalidate_replay();
@@ -4225,6 +4423,10 @@ VKAPI_ATTR void VKAPI_CALL hook_vkCmdSetScissor(
     std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
     if (wcb->discard_until_reset) return;
 
+    wcb->transfer_only = false;
+    if (wcb->device_data->desc_buf_capture_replay_enabled && wcb->replayable) {
+        wcb->invalidate_replay();
+    }
     if (wcb->replayable) {
         if (wcb->replay_ops.size() >= WrappedCommandBuffer::kMaxReplayOps) {
             wcb->invalidate_replay();
@@ -4250,6 +4452,10 @@ VKAPI_ATTR void VKAPI_CALL hook_vkCmdDraw(
     std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
     if (wcb->discard_until_reset) return;
 
+    wcb->transfer_only = false;
+    if (wcb->device_data->desc_buf_capture_replay_enabled && wcb->replayable) {
+        wcb->invalidate_replay();
+    }
     if (wcb->replayable) {
         if (!wcb->inside_render_pass || wcb->replay_ops.size() >= WrappedCommandBuffer::kMaxReplayOps) {
             wcb->invalidate_replay();
@@ -4422,6 +4628,318 @@ VKAPI_ATTR void VKAPI_CALL hook_vkCmdCopyBufferToImage(
         real_dst = translate_handle(dev.images, dstImage);
     }
     dev.dispatch.CmdCopyBufferToImage(wcb->real, real_src, real_dst, dstImageLayout, regionCount, pRegions);
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkCmdCopyImage(
+    VkCommandBuffer commandBuffer, VkImage srcImage, VkImageLayout srcImageLayout,
+    VkImage dstImage, VkImageLayout dstImageLayout, uint32_t regionCount, const VkImageCopy* pRegions) {
+    auto* wcb = unwrap_cmd(commandBuffer);
+    auto& dev = *wcb->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+    if (wcb->discard_until_reset) return;
+
+    auto fn = resolve_device_fn<PFN_vkCmdCopyImage>(dev, "vkCmdCopyImage");
+    if (!fn) return;
+
+    if (wcb->replayable) {
+        if (wcb->replay_ops.size() >= WrappedCommandBuffer::kMaxReplayOps) {
+            wcb->invalidate_replay();
+        } else {
+            std::vector<VkImageCopy> regions;
+            if (pRegions && regionCount > 0) {
+                regions.assign(pRegions, pRegions + regionCount);
+            }
+            wcb->replay_ops.push_back(
+                [srcImage, srcImageLayout, dstImage, dstImageLayout, regions = std::move(regions)](
+                    DeviceData& d, VkCommandBuffer cb) -> bool {
+                    auto rfn = resolve_device_fn<PFN_vkCmdCopyImage>(d, "vkCmdCopyImage");
+                    if (!rfn) return false;
+                    VkImage rsrc = VK_NULL_HANDLE, rdst = VK_NULL_HANDLE;
+                    if (!try_translate_handle(d.images, srcImage, rsrc) ||
+                        !try_translate_handle(d.images, dstImage, rdst)) {
+                        return false;
+                    }
+                    rfn(cb, rsrc, srcImageLayout, rdst, dstImageLayout,
+                        static_cast<uint32_t>(regions.size()), regions.empty() ? nullptr : regions.data());
+                    return true;
+                });
+        }
+    }
+
+    VkImage real_src = srcImage, real_dst = dstImage;
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        real_src = translate_handle(dev.images, srcImage);
+        real_dst = translate_handle(dev.images, dstImage);
+    }
+    fn(wcb->real, real_src, srcImageLayout, real_dst, dstImageLayout, regionCount, pRegions);
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkCmdCopyBuffer2(
+    VkCommandBuffer commandBuffer, const VkCopyBufferInfo2* pCopyBufferInfo) {
+    auto* wcb = unwrap_cmd(commandBuffer);
+    auto& dev = *wcb->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+    if (wcb->discard_until_reset || !pCopyBufferInfo) return;
+
+    auto fn = resolve_device_fn<PFN_vkCmdCopyBuffer2>(dev, "vkCmdCopyBuffer2");
+    if (!fn) fn = resolve_device_fn<PFN_vkCmdCopyBuffer2>(dev, "vkCmdCopyBuffer2KHR");
+    if (!fn) return;
+
+    if (wcb->replayable) {
+        if (wcb->replay_ops.size() >= WrappedCommandBuffer::kMaxReplayOps) {
+            wcb->invalidate_replay();
+        } else {
+            VkBuffer app_src = pCopyBufferInfo->srcBuffer;
+            VkBuffer app_dst = pCopyBufferInfo->dstBuffer;
+            std::vector<VkBufferCopy2> regions;
+            if (pCopyBufferInfo->pRegions && pCopyBufferInfo->regionCount > 0) {
+                regions.assign(pCopyBufferInfo->pRegions, pCopyBufferInfo->pRegions + pCopyBufferInfo->regionCount);
+                for (auto& r : regions) r.pNext = nullptr;
+            }
+            wcb->replay_ops.push_back(
+                [app_src, app_dst, regions = std::move(regions)](DeviceData& d, VkCommandBuffer cb) -> bool {
+                    auto rfn = resolve_device_fn<PFN_vkCmdCopyBuffer2>(d, "vkCmdCopyBuffer2");
+                    if (!rfn) rfn = resolve_device_fn<PFN_vkCmdCopyBuffer2>(d, "vkCmdCopyBuffer2KHR");
+                    if (!rfn) return false;
+                    VkBuffer rsrc = VK_NULL_HANDLE, rdst = VK_NULL_HANDLE;
+                    if (!try_translate_handle(d.buffers, app_src, rsrc) ||
+                        !try_translate_handle(d.buffers, app_dst, rdst)) {
+                        return false;
+                    }
+                    VkCopyBufferInfo2 info{};
+                    info.sType = VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2;
+                    info.srcBuffer = rsrc;
+                    info.dstBuffer = rdst;
+                    info.regionCount = static_cast<uint32_t>(regions.size());
+                    info.pRegions = regions.empty() ? nullptr : regions.data();
+                    rfn(cb, &info);
+                    return true;
+                });
+        }
+    }
+
+    VkCopyBufferInfo2 translated = *pCopyBufferInfo;
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        translated.srcBuffer = translate_handle(dev.buffers, pCopyBufferInfo->srcBuffer);
+        translated.dstBuffer = translate_handle(dev.buffers, pCopyBufferInfo->dstBuffer);
+    }
+    fn(wcb->real, &translated);
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkCmdCopyBufferToImage2(
+    VkCommandBuffer commandBuffer, const VkCopyBufferToImageInfo2* pCopyBufferToImageInfo) {
+    auto* wcb = unwrap_cmd(commandBuffer);
+    auto& dev = *wcb->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+    if (wcb->discard_until_reset || !pCopyBufferToImageInfo) return;
+
+    auto fn = resolve_device_fn<PFN_vkCmdCopyBufferToImage2>(dev, "vkCmdCopyBufferToImage2");
+    if (!fn) fn = resolve_device_fn<PFN_vkCmdCopyBufferToImage2>(dev, "vkCmdCopyBufferToImage2KHR");
+    if (!fn) return;
+
+    if (wcb->replayable) {
+        if (wcb->replay_ops.size() >= WrappedCommandBuffer::kMaxReplayOps) {
+            wcb->invalidate_replay();
+        } else {
+            VkBuffer app_src = pCopyBufferToImageInfo->srcBuffer;
+            VkImage app_dst = pCopyBufferToImageInfo->dstImage;
+            VkImageLayout dst_layout = pCopyBufferToImageInfo->dstImageLayout;
+            std::vector<VkBufferImageCopy2> regions;
+            if (pCopyBufferToImageInfo->pRegions && pCopyBufferToImageInfo->regionCount > 0) {
+                regions.assign(
+                    pCopyBufferToImageInfo->pRegions,
+                    pCopyBufferToImageInfo->pRegions + pCopyBufferToImageInfo->regionCount);
+                for (auto& r : regions) r.pNext = nullptr;
+            }
+            wcb->replay_ops.push_back(
+                [app_src, app_dst, dst_layout, regions = std::move(regions)](
+                    DeviceData& d, VkCommandBuffer cb) -> bool {
+                    auto rfn = resolve_device_fn<PFN_vkCmdCopyBufferToImage2>(d, "vkCmdCopyBufferToImage2");
+                    if (!rfn) rfn = resolve_device_fn<PFN_vkCmdCopyBufferToImage2>(d, "vkCmdCopyBufferToImage2KHR");
+                    if (!rfn) return false;
+                    VkBuffer rsrc = VK_NULL_HANDLE;
+                    VkImage rdst = VK_NULL_HANDLE;
+                    if (!try_translate_handle(d.buffers, app_src, rsrc) ||
+                        !try_translate_handle(d.images, app_dst, rdst)) {
+                        return false;
+                    }
+                    VkCopyBufferToImageInfo2 info{};
+                    info.sType = VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2;
+                    info.srcBuffer = rsrc;
+                    info.dstImage = rdst;
+                    info.dstImageLayout = dst_layout;
+                    info.regionCount = static_cast<uint32_t>(regions.size());
+                    info.pRegions = regions.empty() ? nullptr : regions.data();
+                    rfn(cb, &info);
+                    return true;
+                });
+        }
+    }
+
+    VkCopyBufferToImageInfo2 translated = *pCopyBufferToImageInfo;
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        translated.srcBuffer = translate_handle(dev.buffers, pCopyBufferToImageInfo->srcBuffer);
+        translated.dstImage = translate_handle(dev.images, pCopyBufferToImageInfo->dstImage);
+    }
+    fn(wcb->real, &translated);
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkCmdCopyImage2(
+    VkCommandBuffer commandBuffer, const VkCopyImageInfo2* pCopyImageInfo) {
+    auto* wcb = unwrap_cmd(commandBuffer);
+    auto& dev = *wcb->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+    if (wcb->discard_until_reset || !pCopyImageInfo) return;
+
+    auto fn = resolve_device_fn<PFN_vkCmdCopyImage2>(dev, "vkCmdCopyImage2");
+    if (!fn) fn = resolve_device_fn<PFN_vkCmdCopyImage2>(dev, "vkCmdCopyImage2KHR");
+    if (!fn) return;
+
+    if (wcb->replayable) {
+        if (wcb->replay_ops.size() >= WrappedCommandBuffer::kMaxReplayOps) {
+            wcb->invalidate_replay();
+        } else {
+            VkImage app_src = pCopyImageInfo->srcImage;
+            VkImageLayout src_layout = pCopyImageInfo->srcImageLayout;
+            VkImage app_dst = pCopyImageInfo->dstImage;
+            VkImageLayout dst_layout = pCopyImageInfo->dstImageLayout;
+            std::vector<VkImageCopy2> regions;
+            if (pCopyImageInfo->pRegions && pCopyImageInfo->regionCount > 0) {
+                regions.assign(pCopyImageInfo->pRegions, pCopyImageInfo->pRegions + pCopyImageInfo->regionCount);
+                for (auto& r : regions) r.pNext = nullptr;
+            }
+            wcb->replay_ops.push_back(
+                [app_src, src_layout, app_dst, dst_layout, regions = std::move(regions)](
+                    DeviceData& d, VkCommandBuffer cb) -> bool {
+                    auto rfn = resolve_device_fn<PFN_vkCmdCopyImage2>(d, "vkCmdCopyImage2");
+                    if (!rfn) rfn = resolve_device_fn<PFN_vkCmdCopyImage2>(d, "vkCmdCopyImage2KHR");
+                    if (!rfn) return false;
+                    VkImage rsrc = VK_NULL_HANDLE, rdst = VK_NULL_HANDLE;
+                    if (!try_translate_handle(d.images, app_src, rsrc) ||
+                        !try_translate_handle(d.images, app_dst, rdst)) {
+                        return false;
+                    }
+                    VkCopyImageInfo2 info{};
+                    info.sType = VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2;
+                    info.srcImage = rsrc;
+                    info.srcImageLayout = src_layout;
+                    info.dstImage = rdst;
+                    info.dstImageLayout = dst_layout;
+                    info.regionCount = static_cast<uint32_t>(regions.size());
+                    info.pRegions = regions.empty() ? nullptr : regions.data();
+                    rfn(cb, &info);
+                    return true;
+                });
+        }
+    }
+
+    VkCopyImageInfo2 translated = *pCopyImageInfo;
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        translated.srcImage = translate_handle(dev.images, pCopyImageInfo->srcImage);
+        translated.dstImage = translate_handle(dev.images, pCopyImageInfo->dstImage);
+    }
+    fn(wcb->real, &translated);
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkCmdPipelineBarrier2(
+    VkCommandBuffer commandBuffer, const VkDependencyInfo* pDependencyInfo) {
+    auto* wcb = unwrap_cmd(commandBuffer);
+    auto& dev = *wcb->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+    if (wcb->discard_until_reset || !pDependencyInfo) return;
+
+    auto fn = resolve_device_fn<PFN_vkCmdPipelineBarrier2>(dev, "vkCmdPipelineBarrier2");
+    if (!fn) fn = resolve_device_fn<PFN_vkCmdPipelineBarrier2>(dev, "vkCmdPipelineBarrier2KHR");
+    if (!fn) return;
+
+    if (wcb->replayable) {
+        if (wcb->replay_ops.size() >= WrappedCommandBuffer::kMaxReplayOps) {
+            wcb->invalidate_replay();
+        } else {
+            VkDependencyFlags dep_flags = pDependencyInfo->dependencyFlags;
+            std::vector<VkMemoryBarrier2> mbs;
+            if (pDependencyInfo->pMemoryBarriers && pDependencyInfo->memoryBarrierCount > 0) {
+                mbs.assign(
+                    pDependencyInfo->pMemoryBarriers,
+                    pDependencyInfo->pMemoryBarriers + pDependencyInfo->memoryBarrierCount);
+                for (auto& m : mbs) m.pNext = nullptr;
+            }
+            std::vector<VkBufferMemoryBarrier2> bbs;
+            if (pDependencyInfo->pBufferMemoryBarriers && pDependencyInfo->bufferMemoryBarrierCount > 0) {
+                bbs.assign(
+                    pDependencyInfo->pBufferMemoryBarriers,
+                    pDependencyInfo->pBufferMemoryBarriers + pDependencyInfo->bufferMemoryBarrierCount);
+                for (auto& b : bbs) b.pNext = nullptr;
+            }
+            std::vector<VkImageMemoryBarrier2> ibs;
+            if (pDependencyInfo->pImageMemoryBarriers && pDependencyInfo->imageMemoryBarrierCount > 0) {
+                ibs.assign(
+                    pDependencyInfo->pImageMemoryBarriers,
+                    pDependencyInfo->pImageMemoryBarriers + pDependencyInfo->imageMemoryBarrierCount);
+                for (auto& im : ibs) im.pNext = nullptr;
+            }
+            wcb->replay_ops.push_back(
+                [dep_flags, mbs = std::move(mbs), bbs = std::move(bbs), ibs = std::move(ibs)](
+                    DeviceData& d, VkCommandBuffer cb) -> bool {
+                    auto rfn = resolve_device_fn<PFN_vkCmdPipelineBarrier2>(d, "vkCmdPipelineBarrier2");
+                    if (!rfn) rfn = resolve_device_fn<PFN_vkCmdPipelineBarrier2>(d, "vkCmdPipelineBarrier2KHR");
+                    if (!rfn) return false;
+                    std::vector<VkBufferMemoryBarrier2> rbbs = bbs;
+                    for (auto& b : rbbs) {
+                        if (!try_translate_handle(d.buffers, b.buffer, b.buffer)) return false;
+                    }
+                    std::vector<VkImageMemoryBarrier2> ribs = ibs;
+                    for (auto& im : ribs) {
+                        if (!try_translate_handle(d.images, im.image, im.image)) return false;
+                    }
+                    VkDependencyInfo dep{};
+                    dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                    dep.dependencyFlags = dep_flags;
+                    dep.memoryBarrierCount = static_cast<uint32_t>(mbs.size());
+                    dep.pMemoryBarriers = mbs.empty() ? nullptr : mbs.data();
+                    dep.bufferMemoryBarrierCount = static_cast<uint32_t>(rbbs.size());
+                    dep.pBufferMemoryBarriers = rbbs.empty() ? nullptr : rbbs.data();
+                    dep.imageMemoryBarrierCount = static_cast<uint32_t>(ribs.size());
+                    dep.pImageMemoryBarriers = ribs.empty() ? nullptr : ribs.data();
+                    rfn(cb, &dep);
+                    return true;
+                });
+        }
+    }
+
+    VkDependencyInfo translated = *pDependencyInfo;
+    std::vector<VkBufferMemoryBarrier2> tbbs;
+    std::vector<VkImageMemoryBarrier2> tibs;
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        if (pDependencyInfo->pBufferMemoryBarriers && pDependencyInfo->bufferMemoryBarrierCount > 0) {
+            tbbs.assign(
+                pDependencyInfo->pBufferMemoryBarriers,
+                pDependencyInfo->pBufferMemoryBarriers + pDependencyInfo->bufferMemoryBarrierCount);
+            for (auto& b : tbbs) {
+                b.buffer = translate_handle(dev.buffers, b.buffer);
+            }
+            translated.pBufferMemoryBarriers = tbbs.data();
+        }
+        if (pDependencyInfo->pImageMemoryBarriers && pDependencyInfo->imageMemoryBarrierCount > 0) {
+            tibs.assign(
+                pDependencyInfo->pImageMemoryBarriers,
+                pDependencyInfo->pImageMemoryBarriers + pDependencyInfo->imageMemoryBarrierCount);
+            for (auto& im : tibs) {
+                auto it = dev.images.find(im.image);
+                if (it != dev.images.end()) {
+                    it->second.last_known_layout = im.newLayout;
+                }
+                im.image = translate_handle(dev.images, im.image);
+            }
+            translated.pImageMemoryBarriers = tibs.data();
+        }
+    }
+    fn(wcb->real, &translated);
 }
 
 VKAPI_ATTR void VKAPI_CALL hook_vkCmdBeginDebugUtilsLabelEXT(
@@ -5477,7 +5995,13 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkWaitForPresentKHR(
         }
     }
 
-    if (res != VK_SUCCESS || runtime.consume_post_thaw_trace()) {
+    bool should_log = runtime.consume_post_thaw_trace();
+    if (!should_log && res != VK_SUCCESS && res != VK_TIMEOUT) {
+        uint32_t cur = dev.wait_present_err_log_budget.load(std::memory_order_relaxed);
+        while (cur > 0 && !dev.wait_present_err_log_budget.compare_exchange_weak(cur, cur - 1, std::memory_order_relaxed)) {}
+        should_log = (cur > 0);
+    }
+    if (should_log) {
         SQR_LOG_INFO("[TRACE] vkWaitForPresentKHR(sc=%p, presentId=%llu) -> VkResult=%d",
                      static_cast<void*>(swapchain), static_cast<unsigned long long>(presentId),
                      static_cast<int>(res));
@@ -5558,7 +6082,13 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkWaitForPresent2KHR(
         }
     }
 
-    if (res != VK_SUCCESS || runtime.consume_post_thaw_trace()) {
+    bool should_log = runtime.consume_post_thaw_trace();
+    if (!should_log && res != VK_SUCCESS && res != VK_TIMEOUT) {
+        uint32_t cur = dev.wait_present_err_log_budget.load(std::memory_order_relaxed);
+        while (cur > 0 && !dev.wait_present_err_log_budget.compare_exchange_weak(cur, cur - 1, std::memory_order_relaxed)) {}
+        should_log = (cur > 0);
+    }
+    if (should_log) {
         SQR_LOG_INFO("[TRACE] vkWaitForPresent2KHR(sc=%p, presentId=%llu) -> VkResult=%d",
                      static_cast<void*>(swapchain), static_cast<unsigned long long>(orig_info->presentId),
                      static_cast<int>(res));

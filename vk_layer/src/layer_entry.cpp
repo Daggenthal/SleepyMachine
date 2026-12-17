@@ -54,6 +54,7 @@ PFN_vkVoidFunction lookup_device_hook(const char* pName) {
     SQR_MATCH_DEV(vkQueueSubmit2);
     if (std::strcmp(pName, "vkQueueSubmit2KHR") == 0)
         return reinterpret_cast<PFN_vkVoidFunction>(sqr::hook_vkQueueSubmit2);
+    SQR_MATCH_DEV(vkQueueBindSparse);
 
     SQR_MATCH_DEV(vkAllocateMemory);
     SQR_MATCH_DEV(vkFreeMemory);
@@ -153,8 +154,21 @@ PFN_vkVoidFunction lookup_device_hook(const char* pName) {
     SQR_MATCH_DEV(vkCmdSetScissor);
     SQR_MATCH_DEV(vkCmdDraw);
     SQR_MATCH_DEV(vkCmdPipelineBarrier);
+    SQR_MATCH_DEV(vkCmdPipelineBarrier2);
+    if (std::strcmp(pName, "vkCmdPipelineBarrier2KHR") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(sqr::hook_vkCmdPipelineBarrier2);
     SQR_MATCH_DEV(vkCmdCopyBuffer);
+    SQR_MATCH_DEV(vkCmdCopyBuffer2);
+    if (std::strcmp(pName, "vkCmdCopyBuffer2KHR") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(sqr::hook_vkCmdCopyBuffer2);
     SQR_MATCH_DEV(vkCmdCopyBufferToImage);
+    SQR_MATCH_DEV(vkCmdCopyBufferToImage2);
+    if (std::strcmp(pName, "vkCmdCopyBufferToImage2KHR") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(sqr::hook_vkCmdCopyBufferToImage2);
+    SQR_MATCH_DEV(vkCmdCopyImage);
+    SQR_MATCH_DEV(vkCmdCopyImage2);
+    if (std::strcmp(pName, "vkCmdCopyImage2KHR") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(sqr::hook_vkCmdCopyImage2);
     SQR_MATCH_DEV(vkCmdBeginDebugUtilsLabelEXT);
     SQR_MATCH_DEV(vkCmdEndDebugUtilsLabelEXT);
     SQR_MATCH_DEV(vkSetDebugUtilsObjectNameEXT);

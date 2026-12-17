@@ -118,15 +118,26 @@ export interface RemoteSessionInfo {
   game_log_path?: string;
   live_log_path?: string;
   live_logging?: boolean;
+  thumbnail_data_url?: string;
   sentinel_pid: number;
   last_suspend: RemoteOperationResult | null;
   last_resume: RemoteOperationResult | null;
+}
+
+export interface EvictableSlotInfo {
+  slot_id: string;
+  app_id: string;
+  title: string;
+  size_bytes: number;
+  created_at_wall: number;
 }
 
 export interface RemoteOperationResult {
   ok: boolean;
   message: string;
   pid?: number;
+  title?: string;
+  sock_path?: string;
   process_exited?: boolean;
   first_frame_ms?: number;
   vram_evicted_bytes?: number;
@@ -136,6 +147,41 @@ export interface RemoteOperationResult {
   timings?: StageTimingsMs;
   error_detail?: string;
   auto_suspended_games?: string[];
+  quota_full?: boolean;
+  evicted_games?: string[];
+  evictable_games?: EvictableSlotInfo[];
+}
+
+export interface OrphanedSlotDetail {
+  slot_id: string;
+  app_id: string;
+  title: string;
+  size_bytes: number;
+  created_at_wall: number;
+  from_previous_boot: boolean;
+  reason: "previous_boot" | "session_ended" | string;
+}
+
+export interface BatteryStatusInfo {
+  has_battery: boolean;
+  capacity_pct: number | null;
+  status: string;
+  discharging: boolean;
+  critical: boolean;
+  threshold_pct: number;
+  device_name: string;
+}
+
+export interface PowerHookStatusInfo {
+  installed: boolean;
+  shutdown_hook_installed: boolean;
+  battery_watch_installed: boolean;
+  shutdown_hook_enabled: boolean;
+  battery_watch_enabled: boolean;
+  unit_dir: string;
+  ok?: boolean;
+  systemctl_applied?: boolean;
+  systemctl_note?: string;
 }
 
 export interface SystemHealthInfo {
@@ -149,8 +195,12 @@ export interface SystemHealthInfo {
   warnings: string[];
   critical: boolean;
   orphaned_slots: string[];
+  orphaned_details?: OrphanedSlotDetail[];
+  reboot_stale_count?: number;
   orphaned_reclaimable_bytes: number;
   persistent_log_dir: string;
+  battery?: BatteryStatusInfo;
+  power_hooks?: PowerHookStatusInfo;
 }
 
 export interface UnmanagedRunningGame {
@@ -206,6 +256,10 @@ export interface SnapshotSlot {
   wayland_inode: number | null;
   game_on_microsd: boolean;
   vram_evicted_bytes: number;
+  boot_id?: string;
+  from_previous_boot?: boolean;
+  thumbnail_path?: string | null;
+  thumbnail_data_url?: string;
   timings: StageTimingsMs;
 }
 
@@ -223,6 +277,10 @@ export interface DaemonConfig {
   developer_options_enabled: boolean;
   background_compression?: boolean;
   auto_suspend_on_switch?: boolean;
+  auto_lru_eviction?: boolean;
+  auto_suspend_on_power_event?: boolean;
+  critical_battery_pct?: number;
+  controller_quick_suspend?: boolean;
   verbose_logging?: boolean;
   live_logging?: boolean;
   last_benchmark: DiskBenchmarkResult | null;

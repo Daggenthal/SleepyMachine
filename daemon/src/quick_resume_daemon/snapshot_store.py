@@ -25,6 +25,14 @@ SUPPORTED_CODECS = ("zstd-fast", "zstd-1", "lz4", "none")
 DIRECT_COMPRESS_THRESHOLD_BYTES = 2 * 1024 * 1024  # Compress >=2 MiB files directly (skips tar pipe bottleneck!)
 
 
+def read_boot_id() -> str:
+    """Return the Linux kernel's unique per-boot UUID (changes on every reboot)."""
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
 @dataclass
 class StageTimingsMs:
     """Per-stage latency telemetry surfaced when Developer Options is enabled."""
@@ -55,6 +63,8 @@ class SnapshotSlot:
     wayland_inode: Optional[int] = None
     game_on_microsd: bool = False
     vram_evicted_bytes: int = 0
+    boot_id: str = ""
+    thumbnail_path: Optional[str] = None
     timings: StageTimingsMs = field(default_factory=StageTimingsMs)
 
     @property
@@ -72,7 +82,11 @@ class DaemonConfig:
     developer_options_enabled: bool = False
     background_compression: bool = True
     auto_suspend_on_switch: bool = True
-    verbose_logging: bool = True
+    auto_lru_eviction: bool = True
+    auto_suspend_on_power_event: bool = True
+    critical_battery_pct: int = 5
+    controller_quick_suspend: bool = False
+    verbose_logging: bool = False
     live_logging: bool = False
     last_benchmark: Optional[Dict[str, object]] = None
 
@@ -432,7 +446,11 @@ class SnapshotStore:
                     developer_options_enabled=bool(raw.get("developer_options_enabled", False)),
                     background_compression=bool(raw.get("background_compression", True)),
                     auto_suspend_on_switch=bool(raw.get("auto_suspend_on_switch", True)),
-                    verbose_logging=bool(raw.get("verbose_logging", True)),
+                    auto_lru_eviction=bool(raw.get("auto_lru_eviction", True)),
+                    auto_suspend_on_power_event=bool(raw.get("auto_suspend_on_power_event", True)),
+                    critical_battery_pct=max(2, min(25, int(raw.get("critical_battery_pct", 5)))),
+                    controller_quick_suspend=bool(raw.get("controller_quick_suspend", False)),
+                    verbose_logging=bool(raw.get("verbose_logging", False)),
                     live_logging=bool(raw.get("live_logging", False)),
                     last_benchmark=raw.get("last_benchmark"),
                 )
@@ -465,6 +483,10 @@ class SnapshotStore:
         developer_options_enabled: Optional[bool] = None,
         background_compression: Optional[bool] = None,
         auto_suspend_on_switch: Optional[bool] = None,
+        auto_lru_eviction: Optional[bool] = None,
+        auto_suspend_on_power_event: Optional[bool] = None,
+        critical_battery_pct: Optional[int] = None,
+        controller_quick_suspend: Optional[bool] = None,
         verbose_logging: Optional[bool] = None,
         live_logging: Optional[bool] = None,
         last_benchmark: Optional[DiskBenchmarkResult] = None,
@@ -482,6 +504,14 @@ class SnapshotStore:
             self._config.background_compression = bool(background_compression)
         if auto_suspend_on_switch is not None:
             self._config.auto_suspend_on_switch = bool(auto_suspend_on_switch)
+        if auto_lru_eviction is not None:
+            self._config.auto_lru_eviction = bool(auto_lru_eviction)
+        if auto_suspend_on_power_event is not None:
+            self._config.auto_suspend_on_power_event = bool(auto_suspend_on_power_event)
+        if critical_battery_pct is not None:
+            self._config.critical_battery_pct = max(2, min(25, int(critical_battery_pct)))
+        if controller_quick_suspend is not None:
+            self._config.controller_quick_suspend = bool(controller_quick_suspend)
         if verbose_logging is not None:
             self._config.verbose_logging = bool(verbose_logging)
         if live_logging is not None:
@@ -512,6 +542,8 @@ class SnapshotStore:
             wayland_inode=data.get("wayland_inode"),
             game_on_microsd=bool(data.get("game_on_microsd", False)),
             vram_evicted_bytes=int(data.get("vram_evicted_bytes", 0)),
+            boot_id=str(data.get("boot_id", "")),
+            thumbnail_path=data.get("thumbnail_path"),
             timings=timings,
         )
 
@@ -541,6 +573,7 @@ class SnapshotStore:
         wayland_inode: Optional[int] = None,
         game_on_microsd: bool = False,
         vram_evicted_bytes: int = 0,
+        thumbnail_path: Optional[str] = None,
         timings: Optional[StageTimingsMs] = None,
     ) -> SnapshotSlot:
         slot_dir = self.root_dir / slot_id
@@ -562,6 +595,8 @@ class SnapshotStore:
             wayland_inode=wayland_inode,
             game_on_microsd=game_on_microsd,
             vram_evicted_bytes=vram_evicted_bytes,
+            boot_id=read_boot_id(),
+            thumbnail_path=thumbnail_path,
             timings=timings or StageTimingsMs(),
         )
         self.save_slot(slot)
@@ -659,8 +694,56 @@ class SnapshotStore:
         shutil.rmtree(slot_dir)
         return True
 
-    def enforce_quota(self, incoming_bytes: int = 0, protect_slot_id: Optional[str] = None) -> List[str]:
-        """Evict oldest slots until total_usage_bytes + incoming_bytes <= max_quota_bytes."""
+    def check_quota_for_incoming(
+        self,
+        incoming_bytes: int = 0,
+        exclude_slot_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Return quota headroom and the oldest LRU slot(s) that would need eviction."""
+        slots_oldest_first = list(reversed(self.list_slots()))
+        current_usage = sum(s.size_bytes for s in slots_oldest_first)
+        quota = self.max_quota_bytes
+        overflow = max(0, (current_usage + max(0, int(incoming_bytes))) - quota)
+        evict_candidates: List[Dict[str, Any]] = []
+        if overflow > 0:
+            freed = 0
+            for slot in slots_oldest_first:
+                if exclude_slot_id and slot.slot_id == exclude_slot_id:
+                    continue
+                evict_candidates.append(
+                    {
+                        "slot_id": slot.slot_id,
+                        "app_id": slot.app_id,
+                        "title": slot.title,
+                        "size_bytes": slot.size_bytes,
+                        "created_at_wall": slot.created_at_wall,
+                    }
+                )
+                freed += slot.size_bytes
+                if freed >= overflow:
+                    break
+        return {
+            "within_quota": overflow == 0,
+            "used_bytes": current_usage,
+            "quota_bytes": quota,
+            "incoming_bytes": max(0, int(incoming_bytes)),
+            "overflow_bytes": overflow,
+            "auto_lru_eviction": bool(self._config.auto_lru_eviction),
+            "evictable_slots": evict_candidates,
+        }
+
+    def enforce_quota(
+        self,
+        incoming_bytes: int = 0,
+        protect_slot_id: Optional[str] = None,
+        force: bool = False,
+    ) -> List[str]:
+        """Evict oldest slots until total_usage_bytes + incoming_bytes <= max_quota_bytes.
+
+        Respects `config.auto_lru_eviction` unless `force=True`.
+        """
+        if not force and not self._config.auto_lru_eviction:
+            return []
         evicted: List[str] = []
         slots_oldest_first = list(reversed(self.list_slots()))
         current_usage = sum(s.size_bytes for s in slots_oldest_first)
