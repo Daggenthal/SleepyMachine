@@ -89,3 +89,21 @@ After diagnosing the first real-world **Unreal Engine 5.3 + DirectX 12 (`DragonS
 1. **Test full Suspend → Resume on `DragonSword Awakening`** with the rebuilt `libVkLayer_STEAM_QUICK_RESUME.so` (verifying Step 16–18 completion and live post-resume rendering, both via Desktop Tester and Steam Play Auto-Resume).
 2. **Install `dist/SleepyMachine-decky.zip` in Gaming Mode** via **Decky → Settings → Developer → Install Plugin from ZIP** (no `sudo`) and test `Play` → `Resume`, suspended badges, and live progress in Gamescope.
 3. **Verify `TurretGirls` (DX11/DXVK) & `Stardew Valley` (Native/Zink) regression** plus MicroSD vs Internal NVMe benchmarks.
+
+---
+
+## Gaming Mode Test Pickup Notes (Where to Check Next Session)
+
+- **Install bundle (zero `sudo`):** `/home/deck/Documents/VMTest/dist/SleepyMachine-decky.zip`
+  - Gaming Mode → `...` (QAM) → **Decky** → **Settings** (gear) → **Developer** → **Install Plugin from ZIP**
+- **Steam Launch Options for tested games:** `/home/deck/Documents/VMTest/scripts/sleepymachine-wrap %command%`
+- **Persistent logs to inspect after Gaming Mode test:**
+  - Session & game logs: `~/.local/share/steam-quick-resume/logs/` (`wrap-<appid>.log`, `session-<appid>-*-*.log`, `session-<appid>-*-game.log`)
+  - Decky Loader backend/frontend logs: `~/homebrew/logs/SleepyMachine/` (or `journalctl -u plugin_loader --since today`)
+  - Snapshots store: `~/.local/share/steam-quick-resume/snapshots/`
+- **Things to verify in Gaming Mode (Gamescope):**
+  1. **QAM plugin loads cleanly** with System Health bar, Active Games, and Storage/Quota card.
+  2. **Suspend in-game** shows the live **In Progress** progress bar, stage label, ETA countdown, and compression speed (`MB/s`), and closes the game cleanly back to Steam.
+  3. **Game detail page & Library tiles** relabel `Play` → `Resume`, show the suspended timestamp/size pill, and display `🌙 Suspended` on library tiles.
+  4. **Clicking `Resume` (Steam Play button or QAM)** decompresses and restores `DragonSword Awakening` (and/or `Stardew Valley` / `TurretGirls`) directly into Gamescope with live audio, controller input, and FPS parity.
+  5. **Watch Gamescope Wayland/XWayland surface & window focus** after resume (check `session-*-*.log` + `game.log` if window visibility or focus needs a Gamescope-specific tweak).
