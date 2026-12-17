@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import platform
@@ -176,7 +177,7 @@ class Plugin:
         # (connecting mid-`criu dump` creates an external runaway Unix socket).
         suspending_socks: set[str] = set()
         for rst in discover_remote_sessions():
-            if rst.get("state") == "SUSPENDING" and rst.get("ipc_socket"):
+            if rst.get("state") in ("SUSPENDING", "RESUMING") and rst.get("ipc_socket"):
                 suspending_socks.add(str(rst["ipc_socket"]))
 
         for sock in _iter_layer_sockets():
@@ -277,8 +278,7 @@ class Plugin:
         out["persistent_log_dir"] = str(get_persistent_log_dir())
         return out
 
-    async def get_dashboard(self) -> Dict[str, Any]:
-        """Single-shot state load for the Decky QAM panel."""
+    def _get_dashboard_sync(self) -> Dict[str, Any]:
         managed_records = self._launch_manager.list_records()
         enabled_managed = sum(1 for r in managed_records.values() if r.enabled)
         remote_sessions = discover_remote_sessions()
@@ -300,14 +300,18 @@ class Plugin:
             },
         }
 
+    async def get_dashboard(self) -> Dict[str, Any]:
+        """Single-shot state load for the Decky QAM panel (offloaded so polls never stall)."""
+        return await asyncio.to_thread(self._get_dashboard_sync)
+
     async def get_system_memory(self) -> Dict[str, Any]:
-        return self._build_memory_dict()
+        return await asyncio.to_thread(self._build_memory_dict)
 
     async def get_storage_info(self, path: str = "") -> Dict[str, Any]:
-        return self._build_storage_dict(path)
+        return await asyncio.to_thread(self._build_storage_dict, path)
 
     async def run_disk_benchmark(self, sample_mb: int = 64) -> Dict[str, Any]:
-        bench = benchmark_directory(self._store.root_dir, sample_mb=sample_mb)
+        bench = await asyncio.to_thread(benchmark_directory, self._store.root_dir, sample_mb)
         self._store.update_config(last_benchmark=bench)
         return asdict(bench)
 
@@ -449,7 +453,9 @@ class Plugin:
     async def suspend_remote_session(self, sock_path: str, codec: str = "") -> Dict[str, Any]:
         chosen_codec = codec or self._store.config.compression or "zstd-fast"
         self._dlog(f"SUSPEND request: sock={Path(sock_path).name} codec={chosen_codec}")
-        res = RemoteCriuSessionClient(Path(sock_path)).suspend(codec=chosen_codec)
+        res = await asyncio.to_thread(
+            lambda: RemoteCriuSessionClient(Path(sock_path)).suspend(codec=chosen_codec)
+        )
         self._dlog(
             f"SUSPEND result ({Path(sock_path).name}): ok={res.get('ok')} msg={res.get('message')} "
             f"err={str(res.get('error_detail', ''))[:300]}"
@@ -458,7 +464,9 @@ class Plugin:
 
     async def resume_remote_session(self, sock_path: str) -> Dict[str, Any]:
         self._dlog(f"RESUME request: sock={Path(sock_path).name}")
-        res = RemoteCriuSessionClient(Path(sock_path)).resume()
+        res = await asyncio.to_thread(
+            lambda: RemoteCriuSessionClient(Path(sock_path)).resume()
+        )
         self._dlog(
             f"RESUME result ({Path(sock_path).name}): ok={res.get('ok')} msg={res.get('message')} "
             f"err={str(res.get('error_detail', ''))[:300]}"
@@ -472,12 +480,14 @@ class Plugin:
     ) -> Dict[str, Any]:
         """Auto-suspend any other active SleepyMachine game(s) first, then resume `sock_path`."""
         target = Path(sock_path)
-        remote_sessions = discover_remote_sessions()
+        remote_sessions = await asyncio.to_thread(discover_remote_sessions)
         target_sess = next((s for s in remote_sessions if str(s.get("sock_path")) == str(target)), None)
         target_app = str(target_sess.get("app_id", "")) if target_sess else ""
         target_title = str(target_sess.get("title", target.name)) if target_sess else target.name
 
-        other = find_running_steam_games(remote_sessions=remote_sessions, exclude_app_id=target_app)
+        other = await asyncio.to_thread(
+            find_running_steam_games, remote_sessions, target_app
+        )
         if other["unmanaged_running"]:
             titles = ", ".join(g["title"] for g in other["unmanaged_running"][:2])
             msg = f"Cannot resume {target_title} while unmanaged game {titles} is running. Close {titles} first."
@@ -491,7 +501,9 @@ class Plugin:
                 asock = Path(str(active["sock_path"]))
                 atitle = str(active.get("title", asock.name))
                 self._dlog(f"QUICK SWITCH: auto-suspending {atitle} before resuming {target_title}…")
-                sres = RemoteCriuSessionClient(asock, timeout=120.0).suspend(codec=chosen_codec)
+                sres = await asyncio.to_thread(
+                    lambda s=asock, c=chosen_codec: RemoteCriuSessionClient(s, timeout=120.0).suspend(codec=c)
+                )
                 if not sres.get("ok"):
                     msg = f"Quick Switch failed while suspending {atitle}: {sres.get('message')}"
                     self._dlog(f"QUICK SWITCH ERROR: {msg} | {str(sres.get('error_detail', ''))[:300]}")
@@ -503,7 +515,9 @@ class Plugin:
                 suspended_games.append(atitle)
 
         self._dlog(f"QUICK SWITCH: resuming {target_title} (auto-suspended={suspended_games})…")
-        rres = RemoteCriuSessionClient(target, timeout=120.0).resume()
+        rres = await asyncio.to_thread(
+            lambda: RemoteCriuSessionClient(target, timeout=120.0).resume()
+        )
         self._dlog(
             f"QUICK SWITCH resume result ({target_title}): ok={rres.get('ok')} msg={rres.get('message')}"
         )
@@ -512,7 +526,9 @@ class Plugin:
 
     async def discard_remote_session(self, sock_path: str) -> Dict[str, Any]:
         self._dlog(f"DISCARD request: sock={Path(sock_path).name}")
-        res = RemoteCriuSessionClient(Path(sock_path)).discard()
+        res = await asyncio.to_thread(
+            lambda: RemoteCriuSessionClient(Path(sock_path)).discard()
+        )
         self._dlog(f"DISCARD result ({Path(sock_path).name}): ok={res.get('ok')} msg={res.get('message')}")
         return res
 

@@ -1397,16 +1397,27 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueueSubmit(
             translated_submits[i].pWaitSemaphores = wait_sems[i].empty() ? nullptr : wait_sems[i].data();
             translated_submits[i].pWaitDstStageMask = wait_stages[i].empty() ? nullptr : wait_stages[i].data();
 
-            cmd_bufs[i].resize(pSubmits[i].commandBufferCount);
+            cmd_bufs[i].reserve(pSubmits[i].commandBufferCount);
+            uint32_t skipped_cbs = 0;
             for (uint32_t j = 0; j < pSubmits[i].commandBufferCount; ++j) {
                 auto* wcb = unwrap_cmd(pSubmits[i].pCommandBuffers[j]);
-                cmd_bufs[i][j] = wcb->real;
+                if (wcb->discard_until_reset) {
+                    ++skipped_cbs;
+                } else {
+                    cmd_bufs[i].push_back(wcb->real);
+                }
                 if (wcb->begin_flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) {
+                    wcb->is_executable = false;
                     wcb->has_recorded_stream = false;
                     wcb->replayable = false;
                     wcb->replay_ops.clear();
                 }
             }
+            if (skipped_cbs > 0) {
+                SQR_LOG_INFO("[POST-THAW] vkQueueSubmit skipped %u/%u stale pre-freeze command buffer(s) (preserving sync)",
+                             skipped_cbs, pSubmits[i].commandBufferCount);
+            }
+            translated_submits[i].commandBufferCount = static_cast<uint32_t>(cmd_bufs[i].size());
             translated_submits[i].pCommandBuffers = cmd_bufs[i].empty() ? nullptr : cmd_bufs[i].data();
 
             sig_sems[i].resize(pSubmits[i].signalSemaphoreCount);
@@ -1470,19 +1481,30 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueueSubmit2(
             translated_submits[i].waitSemaphoreInfoCount = static_cast<uint32_t>(wait_infos[i].size());
             translated_submits[i].pWaitSemaphoreInfos = wait_infos[i].empty() ? nullptr : wait_infos[i].data();
 
-            cb_infos[i].assign(
-                pSubmits[i].pCommandBufferInfos,
-                pSubmits[i].pCommandBufferInfos + pSubmits[i].commandBufferInfoCount);
-            for (auto& ci : cb_infos[i]) {
+            cb_infos[i].reserve(pSubmits[i].commandBufferInfoCount);
+            uint32_t skipped_cbs = 0;
+            for (uint32_t j = 0; j < pSubmits[i].commandBufferInfoCount; ++j) {
+                auto ci = pSubmits[i].pCommandBufferInfos[j];
                 auto* wcb = unwrap_cmd(ci.commandBuffer);
-                ci.commandBuffer = wcb->real;
+                if (wcb->discard_until_reset) {
+                    ++skipped_cbs;
+                } else {
+                    ci.commandBuffer = wcb->real;
+                    cb_infos[i].push_back(ci);
+                }
                 if (wcb->begin_flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) {
+                    wcb->is_executable = false;
                     wcb->has_recorded_stream = false;
                     wcb->replayable = false;
                     wcb->replay_ops.clear();
                 }
             }
-            translated_submits[i].pCommandBufferInfos = cb_infos[i].data();
+            if (skipped_cbs > 0) {
+                SQR_LOG_INFO("[POST-THAW] vkQueueSubmit2 skipped %u/%u stale pre-freeze command buffer(s) (preserving sync)",
+                             skipped_cbs, pSubmits[i].commandBufferInfoCount);
+            }
+            translated_submits[i].commandBufferInfoCount = static_cast<uint32_t>(cb_infos[i].size());
+            translated_submits[i].pCommandBufferInfos = cb_infos[i].empty() ? nullptr : cb_infos[i].data();
 
             sig_infos[i].assign(
                 pSubmits[i].pSignalSemaphoreInfos,
@@ -3796,9 +3818,11 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkResetCommandPool(
         for (auto& cb : dev.command_buffers) {
             if (cb->app_pool == commandPool) {
                 cb->is_recording = false;
+                cb->is_executable = false;
                 cb->has_recorded_stream = false;
                 cb->replayable = false;
                 cb->inside_render_pass = false;
+                cb->discard_until_reset = false;
                 cb->recorded_cmds.clear();
                 cb->replay_ops.clear();
             }
@@ -3876,9 +3900,11 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkResetCommandBuffer(
     auto* wcb = unwrap_cmd(commandBuffer);
     std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
     wcb->is_recording = false;
+    wcb->is_executable = false;
     wcb->has_recorded_stream = false;
     wcb->replayable = false;
     wcb->inside_render_pass = false;
+    wcb->discard_until_reset = false;
     wcb->recorded_cmds.clear();
     wcb->replay_ops.clear();
     return wcb->device_data->dispatch.ResetCommandBuffer(wcb->real, flags);
@@ -3889,8 +3915,10 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkBeginCommandBuffer(
     auto* wcb = unwrap_cmd(commandBuffer);
     std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
     wcb->is_recording = true;
+    wcb->is_executable = false;
     wcb->has_recorded_stream = false;
     wcb->inside_render_pass = false;
+    wcb->discard_until_reset = false;
     wcb->recorded_cmds.clear();
     wcb->replay_ops.clear();
     wcb->begin_flags = pBeginInfo ? pBeginInfo->flags : 0;
@@ -3906,11 +3934,20 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkBeginCommandBuffer(
 VKAPI_ATTR VkResult VKAPI_CALL hook_vkEndCommandBuffer(VkCommandBuffer commandBuffer) {
     auto* wcb = unwrap_cmd(commandBuffer);
     std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+    if (wcb->discard_until_reset) {
+        wcb->is_recording = false;
+        wcb->inside_render_pass = false;
+        wcb->is_executable = true;
+        return VK_SUCCESS;
+    }
     wcb->is_recording = false;
     wcb->inside_render_pass = false;
     VkResult res = wcb->device_data->dispatch.EndCommandBuffer(wcb->real);
-    if (res == VK_SUCCESS && wcb->replayable && !wcb->replay_ops.empty()) {
-        wcb->has_recorded_stream = true;
+    if (res == VK_SUCCESS) {
+        wcb->is_executable = true;
+        if (wcb->replayable && !wcb->replay_ops.empty()) {
+            wcb->has_recorded_stream = true;
+        }
     }
     return res;
 }
@@ -3920,6 +3957,7 @@ VKAPI_ATTR void VKAPI_CALL hook_vkCmdBeginRenderPass(
     auto* wcb = unwrap_cmd(commandBuffer);
     auto& dev = *wcb->device_data;
     std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+    if (wcb->discard_until_reset) return;
 
     wcb->inside_render_pass = true;
     if (wcb->replayable) {
@@ -3959,6 +3997,7 @@ VKAPI_ATTR void VKAPI_CALL hook_vkCmdBeginRenderPass(
 VKAPI_ATTR void VKAPI_CALL hook_vkCmdEndRenderPass(VkCommandBuffer commandBuffer) {
     auto* wcb = unwrap_cmd(commandBuffer);
     std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+    if (wcb->discard_until_reset) return;
 
     wcb->inside_render_pass = false;
     if (wcb->replayable) {
@@ -3975,6 +4014,7 @@ VKAPI_ATTR void VKAPI_CALL hook_vkCmdBindPipeline(
     auto* wcb = unwrap_cmd(commandBuffer);
     auto& dev = *wcb->device_data;
     std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+    if (wcb->discard_until_reset) return;
 
     if (wcb->replayable) {
         wcb->replay_ops.push_back([pipelineBindPoint, pipeline](DeviceData& d, VkCommandBuffer cb) {
@@ -3999,6 +4039,7 @@ VKAPI_ATTR void VKAPI_CALL hook_vkCmdBindDescriptorSets(
     auto* wcb = unwrap_cmd(commandBuffer);
     auto& dev = *wcb->device_data;
     std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+    if (wcb->discard_until_reset) return;
 
     if (wcb->replayable) {
         std::vector<VkDescriptorSet> saved_sets;
@@ -4045,6 +4086,7 @@ VKAPI_ATTR void VKAPI_CALL hook_vkCmdSetViewport(
     VkCommandBuffer commandBuffer, uint32_t firstViewport, uint32_t viewportCount, const VkViewport* pViewports) {
     auto* wcb = unwrap_cmd(commandBuffer);
     std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+    if (wcb->discard_until_reset) return;
 
     if (wcb->replayable) {
         std::vector<VkViewport> vps;
@@ -4063,6 +4105,7 @@ VKAPI_ATTR void VKAPI_CALL hook_vkCmdSetScissor(
     VkCommandBuffer commandBuffer, uint32_t firstScissor, uint32_t scissorCount, const VkRect2D* pScissors) {
     auto* wcb = unwrap_cmd(commandBuffer);
     std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+    if (wcb->discard_until_reset) return;
 
     if (wcb->replayable) {
         std::vector<VkRect2D> scs;
@@ -4082,6 +4125,7 @@ VKAPI_ATTR void VKAPI_CALL hook_vkCmdDraw(
     uint32_t firstVertex, uint32_t firstInstance) {
     auto* wcb = unwrap_cmd(commandBuffer);
     std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+    if (wcb->discard_until_reset) return;
 
     if (wcb->replayable) {
         if (!wcb->inside_render_pass) {
@@ -4106,6 +4150,7 @@ VKAPI_ATTR void VKAPI_CALL hook_vkCmdPipelineBarrier(
     auto* wcb = unwrap_cmd(commandBuffer);
     auto& dev = *wcb->device_data;
     std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+    if (wcb->discard_until_reset) return;
 
     if (wcb->replayable) {
         std::vector<VkMemoryBarrier> saved_mb;
@@ -4178,6 +4223,7 @@ VKAPI_ATTR void VKAPI_CALL hook_vkCmdCopyBuffer(
     auto* wcb = unwrap_cmd(commandBuffer);
     auto& dev = *wcb->device_data;
     std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+    if (wcb->discard_until_reset) return;
 
     if (wcb->replayable) {
         std::vector<VkBufferCopy> regions;
@@ -4211,6 +4257,7 @@ VKAPI_ATTR void VKAPI_CALL hook_vkCmdCopyBufferToImage(
     auto* wcb = unwrap_cmd(commandBuffer);
     auto& dev = *wcb->device_data;
     std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+    if (wcb->discard_until_reset) return;
 
     if (wcb->replayable) {
         std::vector<VkBufferImageCopy> regions;
@@ -4242,6 +4289,7 @@ VKAPI_ATTR void VKAPI_CALL hook_vkCmdBeginDebugUtilsLabelEXT(
     VkCommandBuffer commandBuffer, const VkDebugUtilsLabelEXT* pLabelInfo) {
     auto* wcb = unwrap_cmd(commandBuffer);
     std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+    if (wcb->discard_until_reset) return;
     if (wcb->device_data->dispatch.CmdBeginDebugUtilsLabelEXT) {
         wcb->device_data->dispatch.CmdBeginDebugUtilsLabelEXT(wcb->real, pLabelInfo);
     }
@@ -4250,6 +4298,7 @@ VKAPI_ATTR void VKAPI_CALL hook_vkCmdBeginDebugUtilsLabelEXT(
 VKAPI_ATTR void VKAPI_CALL hook_vkCmdEndDebugUtilsLabelEXT(VkCommandBuffer commandBuffer) {
     auto* wcb = unwrap_cmd(commandBuffer);
     std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+    if (wcb->discard_until_reset) return;
     if (wcb->device_data->dispatch.CmdEndDebugUtilsLabelEXT) {
         wcb->device_data->dispatch.CmdEndDebugUtilsLabelEXT(wcb->real);
     }
@@ -4583,6 +4632,7 @@ VKAPI_ATTR void VKAPI_CALL hook_vkCmdEndRendering2KHR(
     auto* wcb = unwrap_cmd(commandBuffer);
     auto& dev = *wcb->device_data;
     std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+    if (wcb->discard_until_reset) return;
     using PfnCmdEndRendering2KHR = void (VKAPI_CALL*)(VkCommandBuffer, const void*);
     auto fn = resolve_device_fn<PfnCmdEndRendering2KHR>(dev, "vkCmdEndRendering2KHR");
     if (fn) {

@@ -189,9 +189,11 @@ struct WrappedCommandBuffer {
     std::shared_ptr<DeviceData> device_data;
 
     bool is_recording = false;
+    bool is_executable = false;
     bool has_recorded_stream = false;
     bool replayable = false;
     bool inside_render_pass = false;
+    bool discard_until_reset = false;
     VkCommandBufferUsageFlags begin_flags = 0;
     std::vector<RecordedCmd> recorded_cmds;
     std::vector<std::function<void(DeviceData&, VkCommandBuffer)>> replay_ops;

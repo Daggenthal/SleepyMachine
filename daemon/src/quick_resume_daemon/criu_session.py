@@ -183,6 +183,7 @@ class CriuGameSession:
         self.ipc_socket = self.session_dir / "layer.sock"
         self.layer_socks_dir = self.session_dir / "layer_socks"
         self.game_log = self.session_dir / "game.log"
+        self.vk_progress_file = self.session_dir / "vk_progress.json"
 
         self.bundle = GameProxyBundle(
             session_dir=self.session_dir / "proxies",
@@ -229,6 +230,12 @@ class CriuGameSession:
         self.last_error: str = ""
         self._bg_compress_cancel: Optional[threading.Event] = None
         self._bg_compress_thread: Optional[threading.Thread] = None
+        self._bg_compress_started_at: float = 0.0
+        self._bg_compress_raw_bytes: int = 0
+        self._bg_compress_codec: str = ""
+        self._bg_compress_slot_dir: Optional[Path] = None
+        self._active_images_dir: Optional[Path] = None
+        self._active_slot_dir: Optional[Path] = None
         self._op_progress: Dict[str, Any] = {
             "active": False,
             "operation": "",
@@ -237,12 +244,54 @@ class CriuGameSession:
             "stage_index": 0,
             "stage_total": 3,
             "started_at": 0.0,
+            "stage_started_at": 0.0,
             "est_total_sec": 0.0,
+            "est_stage_sec": 0.0,
+            "est_remaining_after_sec": 0.0,
             "vram_bytes": 0,
             "raw_bytes": 0,
             "compressed_bytes": 0,
+            "bytes_done": 0,
+            "bytes_total": 0,
+            "speed_mb_per_sec": 0.0,
             "compression_mb_per_sec": 0.0,
+            "compression_codec": "",
+            "compression_ratio": 1.0,
         }
+
+    def _clear_vk_progress_file(self) -> None:
+        try:
+            self.vk_progress_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    def _read_vk_progress_file(self, expected_op: str) -> Optional[Dict[str, Any]]:
+        try:
+            if not self.vk_progress_file.is_file():
+                return None
+            data = json.loads(self.vk_progress_file.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(data, dict) and data.get("op") == expected_op:
+                return data
+        except (OSError, json.JSONDecodeError, ValueError):
+            pass
+        return None
+
+    def _measure_tree_rss_bytes(self) -> int:
+        """Sum VmRSS across all live processes in the session's process tree."""
+        if self.pid <= 0:
+            return 0
+        total_kb = 0
+        for p in _collect_tree_pids(self.pid, include_ns_pids=False):
+            try:
+                for line in Path(f"/proc/{p}/status").read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if line.startswith("VmRSS:"):
+                        parts = line.split()
+                        if len(parts) >= 2 and parts[1].isdigit():
+                            total_kb += int(parts[1])
+                        break
+            except OSError:
+                continue
+        return total_kb * 1024
 
     def _set_progress(
         self,
@@ -254,13 +303,22 @@ class CriuGameSession:
         stage_index: int = 0,
         stage_total: int = 3,
         started_at: Optional[float] = None,
+        stage_started_at: Optional[float] = None,
         est_total_sec: Optional[float] = None,
+        est_stage_sec: Optional[float] = None,
+        est_remaining_after_sec: Optional[float] = None,
         vram_bytes: Optional[int] = None,
         raw_bytes: Optional[int] = None,
         compressed_bytes: Optional[int] = None,
+        bytes_done: Optional[int] = None,
+        bytes_total: Optional[int] = None,
+        speed_mb_per_sec: Optional[float] = None,
         compression_mb_per_sec: Optional[float] = None,
+        compression_codec: Optional[str] = None,
+        compression_ratio: Optional[float] = None,
     ) -> None:
         cur = dict(self._op_progress)
+        prev_stage = cur.get("stage")
         cur["active"] = active
         if operation or not active:
             cur["operation"] = operation
@@ -270,39 +328,193 @@ class CriuGameSession:
         cur["stage_total"] = stage_total
         if started_at is not None:
             cur["started_at"] = started_at
+        if stage_started_at is not None:
+            cur["stage_started_at"] = stage_started_at
+        elif active and stage != prev_stage:
+            cur["stage_started_at"] = time.monotonic()
         if est_total_sec is not None:
             cur["est_total_sec"] = max(0.5, float(est_total_sec))
+        if est_stage_sec is not None:
+            cur["est_stage_sec"] = max(0.2, float(est_stage_sec))
+        if est_remaining_after_sec is not None:
+            cur["est_remaining_after_sec"] = max(0.0, float(est_remaining_after_sec))
         if vram_bytes is not None:
             cur["vram_bytes"] = int(vram_bytes)
         if raw_bytes is not None:
             cur["raw_bytes"] = int(raw_bytes)
         if compressed_bytes is not None:
             cur["compressed_bytes"] = int(compressed_bytes)
+        if bytes_done is not None:
+            cur["bytes_done"] = int(bytes_done)
+        if bytes_total is not None:
+            cur["bytes_total"] = int(bytes_total)
+        if speed_mb_per_sec is not None:
+            cur["speed_mb_per_sec"] = round(float(speed_mb_per_sec), 1)
         if compression_mb_per_sec is not None:
             cur["compression_mb_per_sec"] = round(float(compression_mb_per_sec), 1)
+        if compression_codec is not None:
+            cur["compression_codec"] = str(compression_codec)
+        if compression_ratio is not None:
+            cur["compression_ratio"] = round(float(compression_ratio), 2)
         self._op_progress = cur
 
+    def get_bg_compress_progress(self) -> Optional[Dict[str, Any]]:
+        """Live progress, MB/s speed, and ETA for active zero-wait background compression."""
+        if not self.bg_compressing or self._bg_compress_started_at <= 0:
+            return None
+        now = time.monotonic()
+        elapsed = max(0.05, now - self._bg_compress_started_at)
+        raw_b = max(1, self._bg_compress_raw_bytes)
+        codec = self._bg_compress_codec or "zstd-fast"
+        out_b = 0
+        if self._bg_compress_slot_dir is not None:
+            tmp_bundle = self._bg_compress_slot_dir / "criu_images.bundle.tmp"
+            if tmp_bundle.is_dir():
+                out_b = _dir_size_bytes(tmp_bundle)
+        est_ratio = 2.6 if codec in ("zstd-fast", "zstd-1") else 1.8
+        est_done = min(int(raw_b * 0.98), int(out_b * est_ratio))
+        speed_mbps = (est_done / (1024 * 1024)) / elapsed if est_done > 0 else 0.0
+        pct = (
+            max(2, min(98, int((est_done / raw_b) * 100.0)))
+            if est_done > 0
+            else min(90, max(5, int((elapsed / max(1.0, raw_b / (1100 * 1024 * 1024))) * 100.0)))
+        )
+        if speed_mbps >= 20.0:
+            eta = max(0.2, ((raw_b - est_done) / (1024 * 1024)) / speed_mbps)
+        else:
+            est_tot = max(0.8, (raw_b / (1024 * 1024)) / 1100.0)
+            eta = max(0.2, est_tot - elapsed)
+        return {
+            "active": True,
+            "codec": codec,
+            "raw_bytes": raw_b,
+            "compressed_bytes": out_b,
+            "progress_pct": pct,
+            "speed_mb_per_sec": round(speed_mbps, 1),
+            "elapsed_sec": round(elapsed, 1),
+            "eta_sec": round(eta, 1),
+        }
+
     def get_progress_snapshot(self) -> Dict[str, Any]:
-        """Return a JSON-serializable snapshot of live Suspend/Resume progress & ETA."""
+        """Return a JSON-serializable snapshot of live Suspend/Resume progress, speed (MB/s), & ETA."""
         snap = dict(self._op_progress)
         if snap.get("active") and snap.get("started_at", 0.0) > 0:
-            elapsed = max(0.0, time.monotonic() - float(snap["started_at"]))
-            est = max(1.0, float(snap.get("est_total_sec") or 1.0))
-            stage_idx = int(snap.get("stage_index") or 1)
+            now = time.monotonic()
+            elapsed = max(0.0, now - float(snap["started_at"]))
+            stage_started = float(snap.get("stage_started_at") or snap["started_at"])
+            stage_elapsed = max(0.05, now - stage_started)
+            stage = str(snap.get("stage") or "")
+            stage_idx = max(1, int(snap.get("stage_index") or 1))
             stage_tot = max(1, int(snap.get("stage_total") or 3))
-            # Blend time-based progress with stage floor so the bar advances smoothly without stalling at 100%
-            time_pct = min(96.0, (elapsed / est) * 100.0)
-            stage_floor = ((stage_idx - 1) / stage_tot) * 90.0
-            stage_ceil = min(97.0, (stage_idx / stage_tot) * 96.0)
-            pct = int(max(stage_floor + 3.0, min(stage_ceil, time_pct)))
-            eta = max(0.0, est - elapsed)
+            est_stage = max(0.3, float(snap.get("est_stage_sec") or (float(snap.get("est_total_sec") or 3.0) / stage_tot)))
+            rem_after = max(0.0, float(snap.get("est_remaining_after_sec") or 0.0))
+
+            stage_frac: Optional[float] = None
+            live_speed = float(snap.get("speed_mb_per_sec") or snap.get("compression_mb_per_sec") or 0.0)
+            bytes_done = int(snap.get("bytes_done") or 0)
+            bytes_total = int(snap.get("bytes_total") or 0)
+            stage_eta: Optional[float] = None
+
+            def _fmt_sz(b: int) -> str:
+                if b >= 1024 ** 3:
+                    return f"{b / (1024 ** 3):.2f} GiB"
+                return f"{b / (1024 ** 2):.0f} MiB"
+
+            if stage == "gpu_freeze":
+                vkp = self._read_vk_progress_file("evict")
+                if vkp and int(vkp.get("total_bytes", 0)) > 0:
+                    bytes_done = int(vkp["done_bytes"])
+                    bytes_total = int(vkp["total_bytes"])
+                    live_speed = float(vkp.get("mb_per_sec") or 0.0)
+                    stage_frac = max(0.0, min(0.99, bytes_done / bytes_total))
+                    if live_speed >= 5.0 and bytes_done < bytes_total:
+                        stage_eta = ((bytes_total - bytes_done) / (1024 * 1024)) / live_speed
+                    snap["stage_label"] = f"Saving GPU VRAM ({_fmt_sz(bytes_done)} / {_fmt_sz(bytes_total)})"
+            elif stage == "criu_dump":
+                if self._active_images_dir is not None and self._active_images_dir.is_dir():
+                    bytes_done = _dir_size_bytes(self._active_images_dir)
+                    est_raw = max(int(snap.get("raw_bytes") or 0), int(bytes_done * 1.04), 64 * 1024 * 1024)
+                    bytes_total = est_raw
+                    if bytes_done > 0:
+                        live_speed = (bytes_done / (1024 * 1024)) / stage_elapsed
+                        stage_frac = max(0.02, min(0.98, bytes_done / est_raw))
+                        if live_speed >= 10.0:
+                            stage_eta = max(0.1, ((est_raw - bytes_done) / (1024 * 1024)) / live_speed)
+                        snap["stage_label"] = f"Writing memory to disk ({_fmt_sz(bytes_done)} / ~{_fmt_sz(est_raw)})"
+            elif stage == "compress":
+                raw_b = max(1, int(snap.get("raw_bytes") or 0))
+                codec = str(snap.get("compression_codec") or "zstd-fast")
+                out_b = 0
+                if self._active_slot_dir is not None:
+                    tmp_b = self._active_slot_dir / "criu_images.bundle.tmp"
+                    if tmp_b.is_dir():
+                        out_b = _dir_size_bytes(tmp_b)
+                est_ratio = 2.6 if codec in ("zstd-fast", "zstd-1") else 1.8
+                est_done = min(int(raw_b * 0.98), int(out_b * est_ratio))
+                bytes_done = est_done
+                bytes_total = raw_b
+                if est_done > 0:
+                    live_speed = (est_done / (1024 * 1024)) / stage_elapsed
+                    stage_frac = max(0.02, min(0.98, est_done / raw_b))
+                    if live_speed >= 15.0:
+                        stage_eta = max(0.1, ((raw_b - est_done) / (1024 * 1024)) / live_speed)
+                    snap["compressed_bytes"] = out_b
+                    snap["stage_label"] = f"Compressing ({codec}: {_fmt_sz(est_done)} / {_fmt_sz(raw_b)})"
+            elif stage == "decompress":
+                raw_b = max(1, int(snap.get("raw_bytes") or 0))
+                if self._active_images_dir is not None and self._active_images_dir.is_dir():
+                    bytes_done = _dir_size_bytes(self._active_images_dir)
+                    bytes_total = raw_b
+                    if bytes_done > 0:
+                        live_speed = (bytes_done / (1024 * 1024)) / stage_elapsed
+                        stage_frac = max(0.02, min(0.99, bytes_done / raw_b))
+                        if live_speed >= 15.0:
+                            stage_eta = max(0.1, ((raw_b - bytes_done) / (1024 * 1024)) / live_speed)
+                        codec = str(snap.get("compression_codec") or "")
+                        c_part = f"{codec}: " if codec and codec != "none" else ""
+                        snap["stage_label"] = f"Decompressing from disk ({c_part}{_fmt_sz(bytes_done)} / {_fmt_sz(raw_b)})"
+            elif stage == "criu_restore":
+                raw_b = int(snap.get("raw_bytes") or 0)
+                if raw_b > 0:
+                    stage_frac = max(0.05, min(0.95, stage_elapsed / est_stage))
+                    bytes_total = raw_b
+                    bytes_done = int(raw_b * stage_frac)
+                    if live_speed <= 0:
+                        live_speed = (raw_b / (1024 * 1024)) / max(0.5, est_stage)
+                    stage_eta = max(0.1, est_stage - stage_elapsed)
+                    snap["stage_label"] = f"Restoring game memory ({_fmt_sz(bytes_done)} / {_fmt_sz(raw_b)})"
+            elif stage == "gpu_thaw":
+                vkp = self._read_vk_progress_file("upload")
+                if vkp and int(vkp.get("total_bytes", 0)) > 0:
+                    bytes_done = int(vkp["done_bytes"])
+                    bytes_total = int(vkp["total_bytes"])
+                    live_speed = float(vkp.get("mb_per_sec") or 0.0)
+                    stage_frac = max(0.0, min(0.99, bytes_done / bytes_total))
+                    if live_speed >= 5.0 and bytes_done < bytes_total:
+                        stage_eta = ((bytes_total - bytes_done) / (1024 * 1024)) / live_speed
+                    snap["stage_label"] = f"Restoring GPU VRAM ({_fmt_sz(bytes_done)} / {_fmt_sz(bytes_total)})"
+
+            if stage_frac is None:
+                stage_frac = max(0.03, min(0.95, stage_elapsed / est_stage))
+            if stage_eta is None:
+                stage_eta = max(0.1, est_stage - stage_elapsed)
+
+            stage_span = 100.0 / stage_tot
+            pct = int(((stage_idx - 1) + stage_frac) * stage_span)
+            eta = max(0.1, stage_eta + rem_after)
             snap["elapsed_sec"] = round(elapsed, 1)
             snap["eta_sec"] = round(eta, 1)
             snap["progress_pct"] = max(1, min(99, pct))
+            snap["bytes_done"] = bytes_done
+            snap["bytes_total"] = bytes_total
+            snap["speed_mb_per_sec"] = round(live_speed, 1)
+            if live_speed > 0:
+                snap["compression_mb_per_sec"] = round(live_speed, 1)
         else:
             snap["elapsed_sec"] = 0.0
             snap["eta_sec"] = 0.0
             snap["progress_pct"] = 100 if snap.get("stage") == "done" else 0
+            snap["speed_mb_per_sec"] = round(float(snap.get("speed_mb_per_sec") or snap.get("compression_mb_per_sec") or 0.0), 1)
         return snap
 
     def discover_live_layer_sockets(self) -> List[tuple[Path, Any]]:
@@ -654,6 +866,7 @@ class CriuGameSession:
         env["STEAM_QUICK_RESUME"] = "1"
         env["STEAM_QUICK_RESUME_SOCK_DIR"] = str(self.layer_socks_dir)
         env["STEAM_QUICK_RESUME_SOCK"] = str(self.ipc_socket)
+        env["STEAM_QUICK_RESUME_PROGRESS_FILE"] = str(self.vk_progress_file)
         env.setdefault("STEAM_QUICK_RESUME_LOG", "info")
         if self.app_id and self.app_id != "0":
             env["SteamAppId"] = self.app_id
@@ -785,26 +998,52 @@ class CriuGameSession:
             pass
         self.game_on_microsd = bool(game_on_microsd)
 
-        # Estimate total suspend duration from live VRAM + RSS so UI can show a live countdown
+        # Estimate total suspend duration from live VRAM + process RSS so UI shows live speed, % & ETA
+        eff_codec_plan = codec or store.config.compression or "zstd-fast"
+        use_bg_plan = (
+            background_compress
+            if background_compress is not None
+            else (store.config.background_compression and os.environ.get("SQR_SYNC_COMPRESS") != "1")
+        )
+        fg_compress_plan = (eff_codec_plan != "none") and (not use_bg_plan)
+        suspend_stages = 3 if fg_compress_plan else 2
+
         est_vram = sum(int(getattr(ls, "tracked_vram_bytes", 0) or 0) for _, ls in live_layers)
-        est_ram_gb = max(0.5, (est_vram * 2.1) / (1024 ** 3))
+        live_rss = self._measure_tree_rss_bytes()
+        est_raw_bytes = max(live_rss + est_vram, int(est_vram * 2.0), 128 * 1024 * 1024)
         est_vram_gb = est_vram / (1024 ** 3)
-        est_total_sec = max(1.8, (est_vram_gb / 0.42) + (est_ram_gb / 1.9) + (est_ram_gb / 1.15))
+        est_raw_gb = est_raw_bytes / (1024 ** 3)
+        est_freeze_sec = max(0.6, est_vram_gb / 0.35)
+        est_dump_sec = max(0.6, est_raw_gb / 1.8)
+        est_comp_sec = (max(0.5, est_raw_gb / 1.25)) if fg_compress_plan else 0.0
+        est_total_sec = est_freeze_sec + est_dump_sec + est_comp_sec
         op_t0 = time.monotonic()
-        vram_lbl = f" ({est_vram / (1024 ** 3):.1f} GiB VRAM)" if est_vram >= 100 * 1024 * 1024 else ""
+        self._clear_vk_progress_file()
+        self._active_images_dir = None
+        self._active_slot_dir = None
+        vram_lbl = f" ({est_vram / (1024 ** 3):.2f} GiB)" if est_vram >= 512 * 1024 * 1024 else (
+            f" ({est_vram / (1024 ** 2):.0f} MiB)" if est_vram >= 16 * 1024 * 1024 else ""
+        )
         self._set_progress(
             active=True,
             operation="suspend",
             stage="gpu_freeze",
-            stage_label=f"Saving GPU state{vram_lbl}…",
+            stage_label=f"Saving GPU VRAM{vram_lbl}…",
             stage_index=1,
-            stage_total=3,
+            stage_total=suspend_stages,
             started_at=op_t0,
+            stage_started_at=op_t0,
             est_total_sec=est_total_sec,
+            est_stage_sec=est_freeze_sec,
+            est_remaining_after_sec=est_dump_sec + est_comp_sec,
             vram_bytes=est_vram,
-            raw_bytes=0,
+            raw_bytes=est_raw_bytes,
             compressed_bytes=0,
+            bytes_done=0,
+            bytes_total=est_vram,
+            speed_mb_per_sec=0.0,
             compression_mb_per_sec=0.0,
+            compression_codec=eff_codec_plan,
         )
 
         # 2. FREEZE ALL live Vulkan layer processes in this session (e.g. Proton helper + game .exe)
@@ -852,16 +1091,29 @@ class CriuGameSession:
                 primary_presents = fr.layer_status.present_count
 
         timings.freeze_ms = round((time.perf_counter() - t_freeze0) * 1000.0, 2)
+        self._clear_vk_progress_file()
         self._frozen_layer_sockets = frozen_sockets
         self.pre_suspend_present_count = primary_presents
+        evict_mbps = (
+            (vram_evicted / (1024 * 1024)) / (timings.freeze_ms / 1000.0)
+            if timings.freeze_ms > 10.0 and vram_evicted > 0
+            else 0.0
+        )
         self._set_progress(
             active=True,
             operation="suspend",
             stage="criu_dump",
-            stage_label="Saving game memory to NVMe…",
+            stage_label="Writing memory to disk…",
             stage_index=2,
-            stage_total=3,
+            stage_total=suspend_stages,
+            stage_started_at=time.monotonic(),
+            est_stage_sec=est_dump_sec,
+            est_remaining_after_sec=est_comp_sec,
             vram_bytes=vram_evicted,
+            raw_bytes=est_raw_bytes,
+            bytes_done=0,
+            bytes_total=est_raw_bytes,
+            speed_mb_per_sec=evict_mbps,
         )
 
         # 3. Pause all proxies FIRST (so hide_windows X11 events are buffered in proxy, NOT dropped in old kernel socket queue!)
@@ -908,6 +1160,8 @@ class CriuGameSession:
         if all_external_inodes:
             slot.wayland_inode = all_external_inodes[0]
         images_dir = Path(slot.images_dir)
+        self._active_images_dir = images_dir
+        self._active_slot_dir = images_dir.parent
         criu_plugins_dir = self.layer_build_dir / "criu_plugins"
         if criu_plugins_dir.is_dir():
             empty_plugins_dir = criu_plugins_dir
@@ -946,6 +1200,8 @@ class CriuGameSession:
             self._log("CRIU dump succeeded using --tcp-close fallback for external TCP socket(s).")
 
         if not dump_res.get("ok"):
+            self._active_images_dir = None
+            self._active_slot_dir = None
             err_detail = str(dump_res.get("dump_log_errors") or dump_res.get("stderr") or dump_res.get("error") or "")
             saved_log = self._save_criu_log(images_dir, "dump")
             log_hint = f" (full log: {saved_log.name})" if saved_log else ""
@@ -1031,6 +1287,8 @@ class CriuGameSession:
             self.last_slot_compressed_bytes = raw_bytes
             self.last_slot_vram_evicted_bytes = vram_evicted
             self.last_compression_mb_per_sec = 0.0
+            self._active_images_dir = None
+            self._active_slot_dir = None
             self.state = "SUSPENDED"
             self._set_progress(
                 active=False,
@@ -1050,7 +1308,7 @@ class CriuGameSession:
             )
         elif use_bg:
             # Zero-wait instant sleep: process is already closed (0 B RAM/VRAM) and raw criu_images/
-            # is immediately resumable; compress in background at low priority to reclaim NVMe space!
+            # is immediately resumable; compress in background at low priority to reclaim disk space!
             slot.raw_bytes = raw_bytes
             slot.size_bytes = raw_bytes
             timings.compress_ms = 0.0
@@ -1062,14 +1320,20 @@ class CriuGameSession:
             self.last_slot_vram_evicted_bytes = vram_evicted
             self.last_compression_mb_per_sec = 0.0
             self.bg_compressing = True
+            self._bg_compress_started_at = time.monotonic()
+            self._bg_compress_raw_bytes = raw_bytes
+            self._bg_compress_codec = eff_codec
+            self._bg_compress_slot_dir = images_dir.parent
+            self._active_images_dir = None
+            self._active_slot_dir = None
             self.state = "SUSPENDED"
             self._set_progress(
                 active=False,
                 operation="suspend",
                 stage="done",
-                stage_label=f"Suspended (compressing {raw_bytes / 1048576:.0f} MiB in background…)",
-                stage_index=3,
-                stage_total=3,
+                stage_label=f"Suspended to disk (compressing {raw_bytes / 1048576:.0f} MiB in background…)",
+                stage_index=suspend_stages,
+                stage_total=suspend_stages,
                 vram_bytes=vram_evicted,
                 raw_bytes=raw_bytes,
                 compressed_bytes=raw_bytes,
@@ -1111,6 +1375,8 @@ class CriuGameSession:
                     self._log(f"Background compression warning (raw snapshot remains intact): {exc}")
                 finally:
                     self.bg_compressing = False
+                    self._bg_compress_started_at = 0.0
+                    self._bg_compress_slot_dir = None
 
             bg_t = threading.Thread(target=_bg_worker, name=f"BgCompress-{self.app_id}", daemon=True)
             self._bg_compress_thread = bg_t
@@ -1120,13 +1386,22 @@ class CriuGameSession:
                 active=True,
                 operation="suspend",
                 stage="compress",
-                stage_label=f"Compressing snapshot to NVMe ({eff_codec})…",
+                stage_label=f"Compressing snapshot to disk ({eff_codec})…",
                 stage_index=3,
                 stage_total=3,
+                stage_started_at=time.monotonic(),
+                est_stage_sec=max(0.5, (raw_bytes / (1024 ** 3)) / 1.25),
+                est_remaining_after_sec=0.0,
+                raw_bytes=raw_bytes,
+                bytes_done=0,
+                bytes_total=raw_bytes,
+                compression_codec=eff_codec,
             )
             slot.timings = timings
             store.save_slot(slot)
             slot = store.compress_slot(slot_id, remove_raw_images=True)
+            self._active_images_dir = None
+            self._active_slot_dir = None
             timings = slot.timings
 
             comp_mbps = (
@@ -1143,13 +1418,15 @@ class CriuGameSession:
                 active=False,
                 operation="suspend",
                 stage="done",
-                stage_label=f"Suspended ({slot.size_bytes / 1048576:.1f} MiB, {comp_mbps:.0f} MB/s)",
+                stage_label=f"Suspended to disk ({slot.size_bytes / 1048576:.1f} MiB, {comp_mbps:.0f} MB/s)",
                 stage_index=3,
                 stage_total=3,
                 vram_bytes=vram_evicted,
                 raw_bytes=slot.raw_bytes,
                 compressed_bytes=slot.size_bytes,
+                speed_mb_per_sec=comp_mbps,
                 compression_mb_per_sec=comp_mbps,
+                compression_ratio=slot.compression_ratio,
             )
             self._log(
                 f"SUSPEND COMPLETE: freeze={timings.freeze_ms:.0f}ms dump={timings.criu_dump_ms:.0f}ms "
@@ -1160,7 +1437,7 @@ class CriuGameSession:
         return SuspendOutcome(
             ok=True,
             message=(
-                f"Suspended {self.title} to NVMe ({slot.size_bytes / 1048576:.1f} MiB, "
+                f"Suspended {self.title} to disk ({slot.size_bytes / 1048576:.1f} MiB, "
                 f"{slot.compression_ratio:.2f}x {slot.compression}, process_closed={proc_gone})"
             ),
             slot=slot,
@@ -1221,25 +1498,60 @@ class CriuGameSession:
                 return ResumeOutcome(ok=False, message=mem_chk.reason, error_detail=mem_chk.reason)
 
         t_total0 = time.perf_counter()
+        self.state = "RESUMING"
+        self._clear_vk_progress_file()
+        images_dir = Path(slot.images_dir)
+        self._active_images_dir = images_dir
+        self._active_slot_dir = images_dir.parent
+
+        needs_decompress = bool(
+            slot.archive_path
+            and Path(slot.archive_path).exists()
+            and not (images_dir.is_dir() and any(images_dir.iterdir()))
+        )
+        resume_stages = 3 if needs_decompress else 2
         raw_gb = max(0.2, slot.raw_bytes / (1024 ** 3))
         vram_gb = max(0.1, slot.vram_evicted_bytes / (1024 ** 3))
-        est_resume_sec = max(1.2, (raw_gb / 0.95) + (raw_gb / 0.85) + (vram_gb / 0.90))
-        self._set_progress(
-            active=True,
-            operation="resume",
-            stage="decompress",
-            stage_label=f"Decompressing snapshot ({slot.size_bytes / (1024 ** 2):.0f} MiB)…",
-            stage_index=1,
-            stage_total=3,
-            started_at=time.monotonic(),
-            est_total_sec=est_resume_sec,
-            vram_bytes=slot.vram_evicted_bytes,
-            raw_bytes=slot.raw_bytes,
-            compressed_bytes=slot.size_bytes,
-        )
+        est_decomp_sec = max(0.4, raw_gb / 2.0) if needs_decompress else 0.0
+        est_restore_sec = max(0.5, raw_gb / 2.5)
+        est_thaw_sec = max(0.5, vram_gb / 1.0)
+        est_resume_sec = est_decomp_sec + est_restore_sec + est_thaw_sec
+        op_t0 = time.monotonic()
 
-        # 1. Stream-decompress checkpoint from NVMe
-        slot = store.decompress_slot(slot_id)
+        if needs_decompress:
+            self._set_progress(
+                active=True,
+                operation="resume",
+                stage="decompress",
+                stage_label=f"Decompressing from disk ({slot.size_bytes / (1024 ** 2):.0f} MiB {slot.compression})…",
+                stage_index=1,
+                stage_total=resume_stages,
+                started_at=op_t0,
+                stage_started_at=op_t0,
+                est_total_sec=est_resume_sec,
+                est_stage_sec=est_decomp_sec,
+                est_remaining_after_sec=est_restore_sec + est_thaw_sec,
+                vram_bytes=slot.vram_evicted_bytes,
+                raw_bytes=slot.raw_bytes,
+                compressed_bytes=slot.size_bytes,
+                bytes_done=0,
+                bytes_total=slot.raw_bytes,
+                speed_mb_per_sec=0.0,
+                compression_mb_per_sec=0.0,
+                compression_codec=slot.compression,
+                compression_ratio=slot.compression_ratio,
+            )
+
+        # 1. Stream-decompress checkpoint from disk
+        try:
+            slot = store.decompress_slot(slot_id)
+        except Exception as exc:
+            self._active_images_dir = None
+            self._active_slot_dir = None
+            self.state = "SUSPENDED"
+            self._set_progress(active=False, stage="failed", stage_label="Resume failed during decompression")
+            return ResumeOutcome(ok=False, message=f"Decompress failed: {exc}", error_detail=str(exc))
+
         decomp_mbps = (
             (slot.raw_bytes / (1024 * 1024)) / (slot.timings.decompress_ms / 1000.0)
             if slot.timings.decompress_ms > 0
@@ -1249,12 +1561,24 @@ class CriuGameSession:
             active=True,
             operation="resume",
             stage="criu_restore",
-            stage_label="Restoring game memory…",
-            stage_index=2,
-            stage_total=3,
+            stage_label="Restoring game memory from disk…",
+            stage_index=2 if needs_decompress else 1,
+            stage_total=resume_stages,
+            started_at=op_t0 if not needs_decompress else None,
+            stage_started_at=time.monotonic(),
+            est_total_sec=est_resume_sec if not needs_decompress else None,
+            est_stage_sec=est_restore_sec,
+            est_remaining_after_sec=est_thaw_sec,
+            vram_bytes=slot.vram_evicted_bytes,
+            raw_bytes=slot.raw_bytes,
+            compressed_bytes=slot.size_bytes,
+            bytes_done=0,
+            bytes_total=slot.raw_bytes,
+            speed_mb_per_sec=decomp_mbps,
             compression_mb_per_sec=decomp_mbps,
+            compression_codec=slot.compression,
+            compression_ratio=slot.compression_ratio,
         )
-        images_dir = Path(slot.images_dir)
         criu_plugins_dir = self.layer_build_dir / "criu_plugins"
         if criu_plugins_dir.is_dir():
             empty_plugins_dir = criu_plugins_dir
@@ -1309,6 +1633,9 @@ class CriuGameSession:
             # Clean up decompressed raw images so failed restores don't leak multi-GiB disk space
             if images_dir.exists() and slot.archive_path and Path(slot.archive_path).exists():
                 shutil.rmtree(images_dir, ignore_errors=True)
+            self._active_images_dir = None
+            self._active_slot_dir = None
+            self.state = "SUSPENDED"
             self._set_progress(active=False, stage="failed", stage_label="Resume failed during memory restore")
             return ResumeOutcome(
                 ok=False,
@@ -1337,13 +1664,19 @@ class CriuGameSession:
         time.sleep(0.03)
 
         # 6. Send THAW to ALL frozen VK_LAYER_STEAM_QUICK_RESUME processes (rebuilds GPU stack + uploads VRAM)
+        self._clear_vk_progress_file()
         self._set_progress(
             active=True,
             operation="resume",
             stage="gpu_thaw",
-            stage_label="Restoring GPU state & display…",
-            stage_index=3,
-            stage_total=3,
+            stage_label="Restoring GPU VRAM & display…",
+            stage_index=resume_stages,
+            stage_total=resume_stages,
+            stage_started_at=time.monotonic(),
+            est_stage_sec=est_thaw_sec,
+            est_remaining_after_sec=0.0,
+            bytes_done=0,
+            bytes_total=slot.vram_evicted_bytes,
         )
         thaw_targets = list(self._frozen_layer_sockets) if self._frozen_layer_sockets else [self.ipc_socket]
         t_thaw0 = time.perf_counter()
@@ -1374,6 +1707,10 @@ class CriuGameSession:
                 pass
             if images_dir.exists() and slot.archive_path and Path(slot.archive_path).exists():
                 shutil.rmtree(images_dir, ignore_errors=True)
+            self._active_images_dir = None
+            self._active_slot_dir = None
+            self._clear_vk_progress_file()
+            self.state = "SUSPENDED"
             self._set_progress(active=False, stage="failed", stage_label="Resume failed during GPU restore")
 
         for sock_path in thaw_targets:
@@ -1401,6 +1738,9 @@ class CriuGameSession:
             if sock_path == self.ipc_socket or th is None:
                 th = resp
         slot.timings.thaw_ms = round((time.perf_counter() - t_thaw0) * 1000.0, 2)
+        self._clear_vk_progress_file()
+        self._active_images_dir = None
+        self._active_slot_dir = None
         self._frozen_layer_sockets = []
         client = LayerIpcClient(self.ipc_socket, timeout_seconds=45.0)
         assert th is not None and th.layer_status is not None
@@ -1477,9 +1817,9 @@ class CriuGameSession:
             active=False,
             operation="resume",
             stage="done",
-            stage_label=f"Resumed in {slot.timings.total_resume_ms / 1000.0:.2f}s",
-            stage_index=3,
-            stage_total=3,
+            stage_label=f"Resumed from disk in {slot.timings.total_resume_ms / 1000.0:.2f}s",
+            stage_index=resume_stages,
+            stage_total=resume_stages,
         )
         frame_note = f"{first_frame_ms:.0f}ms" if first_frame_seen else f"NO_FRAME_IN_5S ({first_frame_ms:.0f}ms)"
         self._log(

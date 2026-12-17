@@ -37,14 +37,23 @@ class SuspendedSessionStore {
   public start(): void {
     if (this.pollTimer !== null) return;
     void this.refresh();
-    this.pollTimer = window.setInterval(() => {
+    const tick = () => {
       void this.refresh();
-    }, 3000);
+      let fast = false;
+      for (const s of this.sessions.values()) {
+        if (s.state === "SUSPENDING" || s.state === "RESUMING" || s.bg_compressing) {
+          fast = true;
+          break;
+        }
+      }
+      this.pollTimer = window.setTimeout(tick, fast ? 750 : 3000);
+    };
+    this.pollTimer = window.setTimeout(tick, 3000);
   }
 
   public stop(): void {
     if (this.pollTimer !== null) {
-      window.clearInterval(this.pollTimer);
+      window.clearTimeout(this.pollTimer);
       this.pollTimer = null;
     }
     this.sessions.clear();
@@ -70,7 +79,11 @@ class SuspendedSessionStore {
   public updateFromRemoteSessions(list: RemoteSessionInfo[] | undefined): void {
     const next = new Map<string, RemoteSessionInfo>();
     for (const s of list ?? []) {
-      if (s.app_id && s.app_id !== "0" && (s.state === "SUSPENDED" || s.state === "SUSPENDING")) {
+      if (
+        s.app_id &&
+        s.app_id !== "0" &&
+        (s.state === "SUSPENDED" || s.state === "SUSPENDING" || s.state === "RESUMING")
+      ) {
         next.set(String(s.app_id), s);
       }
     }
@@ -292,15 +305,22 @@ function syncDomDetailBannerInDoc(doc: Document, session: RemoteSessionInfo | un
   if (!host) return;
 
   const isSusp = session.state === "SUSPENDING";
+  const isRes = session.state === "RESUMING";
   const prog = session.op_progress;
+  const bgProg = session.bg_compress_progress;
   const whenStr = formatSuspendedTimestamp(session.suspended_at_wall);
   const sizeStr = session.slot_compressed_bytes > 0 ? formatBytes(session.slot_compressed_bytes) : "";
+  const speedVal = prog?.speed_mb_per_sec || prog?.compression_mb_per_sec || 0;
+  const speedPart = speedVal >= 1 ? ` • ${speedVal.toFixed(0)} MB/s` : "";
+  const etaPart = prog && prog.eta_sec > 0.4 ? ` • ~${Math.ceil(prog.eta_sec)}s left` : "";
   const text =
     isSusp && prog?.active
-      ? `⏳ Suspending (${prog.stage_index}/${prog.stage_total}): ${prog.stage_label}${prog.eta_sec > 0 ? ` (~${Math.ceil(prog.eta_sec)}s left)` : ""}`
-      : session.bg_compressing
-        ? `🌙 Suspended on NVMe • ${whenStr} • Compressing…`
-        : `🌙 Suspended on NVMe • ${whenStr}${sizeStr ? ` • ${sizeStr}` : ""}`;
+      ? `⏳ Suspending to disk ${prog.progress_pct}% • ${prog.stage_label}${speedPart}${etaPart}`
+      : isRes && prog?.active
+        ? `⚡ Resuming from disk ${prog.progress_pct}% • ${prog.stage_label}${speedPart}${etaPart}`
+        : session.bg_compressing
+          ? `🌙 Suspended on disk • Compressing ${bgProg ? `${bgProg.progress_pct}%` : "…"}${bgProg && bgProg.speed_mb_per_sec > 0 ? ` (${bgProg.speed_mb_per_sec.toFixed(0)} MB/s)` : ""}`
+          : `🌙 Suspended on disk • ${whenStr}${sizeStr ? ` • ${sizeStr}` : ""}`;
 
   let pill = host.querySelector<HTMLElement>(`[data-sqr-dom-banner="${session.app_id}"]`);
   if (!pill) {
@@ -332,10 +352,16 @@ function syncDomDetailBannerInDoc(doc: Document, session: RemoteSessionInfo | un
   }
 
   pill.textContent = text;
-  pill.style.background = isSusp ? "rgba(217, 119, 6, 0.92)" : "rgba(17, 29, 45, 0.90)";
+  pill.style.background = isSusp
+    ? "rgba(217, 119, 6, 0.92)"
+    : isRes
+      ? "rgba(2, 132, 199, 0.92)"
+      : "rgba(17, 29, 45, 0.90)";
   pill.style.border = isSusp
     ? "1px solid rgba(251, 191, 36, 0.85)"
-    : "1px solid rgba(103, 193, 245, 0.70)";
+    : isRes
+      ? "1px solid rgba(56, 189, 248, 0.85)"
+      : "1px solid rgba(103, 193, 245, 0.70)";
 }
 
 /**
@@ -349,8 +375,17 @@ function syncLibraryTileBadgesInDoc(doc: Document, sessions: Map<string, RemoteS
       badge.remove();
     } else {
       const isSusp = sess.state === "SUSPENDING";
-      badge.textContent = isSusp ? "⏳ Suspending…" : "🌙 Suspended";
-      badge.style.background = isSusp ? "rgba(217, 119, 6, 0.92)" : "rgba(17, 29, 45, 0.90)";
+      const isRes = sess.state === "RESUMING";
+      badge.textContent = isSusp
+        ? `⏳ Suspending ${sess.op_progress?.progress_pct || ""}%`
+        : isRes
+          ? `⚡ Resuming ${sess.op_progress?.progress_pct || ""}%`
+          : "🌙 Suspended";
+      badge.style.background = isSusp
+        ? "rgba(217, 119, 6, 0.92)"
+        : isRes
+          ? "rgba(2, 132, 199, 0.92)"
+          : "rgba(17, 29, 45, 0.90)";
     }
   });
 
@@ -411,8 +446,10 @@ function syncAllSteamUI(sessions: Map<string, RemoteSessionInfo>): void {
       sess?.state === "SUSPENDED"
         ? "🌙 Resume"
         : sess?.state === "SUSPENDING"
-          ? "⏳ Suspending…"
-          : null;
+          ? `⏳ Suspending (${sess.op_progress?.progress_pct || 5}%)…`
+          : sess?.state === "RESUMING"
+            ? `⚡ Resuming (${sess.op_progress?.progress_pct || 5}%)…`
+            : null;
     syncPlayButtonLabelInDoc(doc, label);
     syncDomDetailBannerInDoc(doc, sess);
   }
@@ -445,9 +482,12 @@ const SuspendedGamePageOverlay: FC<{ appId: string }> = ({ appId }) => {
   }
 
   const isSuspending = session.state === "SUSPENDING";
+  const isResuming = session.state === "RESUMING";
   const prog = session.op_progress;
+  const bgProg = session.bg_compress_progress;
   const whenStr = formatSuspendedTimestamp(session.suspended_at_wall);
   const sizeStr = session.slot_compressed_bytes > 0 ? formatBytes(session.slot_compressed_bytes) : "";
+  const speedVal = prog?.speed_mb_per_sec || prog?.compression_mb_per_sec || 0;
 
   return (
     <div
@@ -463,10 +503,16 @@ const SuspendedGamePageOverlay: FC<{ appId: string }> = ({ appId }) => {
         gap: "8px",
         padding: "6px 12px",
         borderRadius: "999px",
-        background: isSuspending ? "rgba(217, 119, 6, 0.90)" : "rgba(17, 29, 45, 0.88)",
+        background: isSuspending
+          ? "rgba(217, 119, 6, 0.90)"
+          : isResuming
+            ? "rgba(2, 132, 199, 0.90)"
+            : "rgba(17, 29, 45, 0.88)",
         border: isSuspending
           ? "1px solid rgba(251, 191, 36, 0.8)"
-          : "1px solid rgba(103, 193, 245, 0.65)",
+          : isResuming
+            ? "1px solid rgba(56, 189, 248, 0.85)"
+            : "1px solid rgba(103, 193, 245, 0.65)",
         color: "#f0f6fc",
         fontSize: "12px",
         fontWeight: 600,
@@ -474,16 +520,22 @@ const SuspendedGamePageOverlay: FC<{ appId: string }> = ({ appId }) => {
         backdropFilter: "blur(6px)",
       }}
     >
-      <span>{isSuspending ? "⏳" : "🌙"}</span>
-      {isSuspending && prog?.active ? (
+      <span>{isSuspending ? "⏳" : isResuming ? "⚡" : "🌙"}</span>
+      {(isSuspending || isResuming) && prog?.active ? (
         <span>
-          Suspending ({prog.stage_index}/{prog.stage_total}): {prog.stage_label}{" "}
-          {prog.eta_sec > 0 ? `(~${Math.ceil(prog.eta_sec)}s left)` : ""}
+          {isSuspending ? "Suspending to disk" : "Resuming from disk"} {prog.progress_pct}% •{" "}
+          {prog.stage_label}
+          {speedVal >= 1 ? ` • ${speedVal.toFixed(0)} MB/s` : ""}
+          {prog.eta_sec > 0.4 ? ` • ~${Math.ceil(prog.eta_sec)}s left` : ""}
         </span>
       ) : (
         <span>
-          Suspended on NVMe • {whenStr}
-          {session.bg_compressing ? " • Compressing…" : sizeStr ? ` • ${sizeStr}` : ""}
+          Suspended on disk • {whenStr}
+          {session.bg_compressing
+            ? ` • Compressing ${bgProg ? `${bgProg.progress_pct}%` : "…"}`
+            : sizeStr
+              ? ` • ${sizeStr}`
+              : ""}
         </span>
       )}
     </div>

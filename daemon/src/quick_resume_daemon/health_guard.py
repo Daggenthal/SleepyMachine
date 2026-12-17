@@ -216,7 +216,7 @@ def find_running_steam_games(
     for s in remote_sessions:
         aid = str(s.get("app_id", "") or "")
         st = str(s.get("state", "") or "")
-        if aid and st in ("RUNNING", "SUSPENDING"):
+        if aid and st in ("RUNNING", "SUSPENDING", "RESUMING"):
             managed_app_ids.add(aid)
             if aid != str(exclude_app_id) and st == "RUNNING":
                 managed_running.append(s)
@@ -628,7 +628,7 @@ def check_same_app_conflict(
         if excl_sock_str and str(sess.get("sock_path", "")) == excl_sock_str:
             continue
         state = str(sess.get("state", ""))
-        if state in ("RUNNING", "SUSPENDING"):
+        if state in ("RUNNING", "SUSPENDING", "RESUMING"):
             res.running_sessions.append(sess)
         elif state == "SUSPENDED":
             res.suspended_sessions.append(sess)

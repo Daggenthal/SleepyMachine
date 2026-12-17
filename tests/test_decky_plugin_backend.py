@@ -151,6 +151,111 @@ class TestDeckyPluginBackend(unittest.TestCase):
         tail = asyncio.run(self.plugin.read_log("decky-backend.log", 50, False))
         self.assertIn("Logs cleared by user", tail["text"])
 
+    def test_live_progress_speed_eta_pct_and_async_dashboard_nonblocking(self) -> None:
+        import json
+        import time
+        from unittest.mock import patch
+        from quick_resume_daemon.criu_session import CriuGameSession
+
+        sess_dir = Path(self._tmp.name) / "prog_sess"
+        sess_dir.mkdir(parents=True, exist_ok=True)
+        sess = CriuGameSession(
+            title="HeavyVRAMGame",
+            app_id="4570720",
+            cwd=Path(self._tmp.name),
+            session_dir=sess_dir,
+        )
+
+        # 1. Live VRAM eviction progress from vk_progress.json
+        t0 = time.monotonic() - 2.0
+        sess._set_progress(
+            active=True,
+            operation="suspend",
+            stage="gpu_freeze",
+            stage_label="Saving GPU VRAM…",
+            stage_index=1,
+            stage_total=2,
+            started_at=t0,
+            stage_started_at=t0,
+            est_total_sec=8.0,
+            est_stage_sec=5.0,
+            est_remaining_after_sec=3.0,
+            vram_bytes=2 * 1024 ** 3,
+            compression_codec="zstd-fast",
+        )
+        sess.vk_progress_file.write_text(
+            json.dumps(
+                {
+                    "op": "evict",
+                    "done_bytes": 1024 ** 3,
+                    "total_bytes": 2 * 1024 ** 3,
+                    "mb_per_sec": 512.0,
+                    "allocs_done": 10,
+                    "allocs_total": 20,
+                }
+            ),
+            encoding="utf-8",
+        )
+        snap = sess.get_progress_snapshot()
+        self.assertTrue(snap["active"])
+        self.assertEqual(snap["progress_pct"], 25)
+        self.assertAlmostEqual(snap["speed_mb_per_sec"], 512.0, places=1)
+        self.assertGreater(snap["eta_sec"], 3.5)
+        self.assertIn("1.00 GiB / 2.00 GiB", snap["stage_label"])
+
+        # 2. Live VRAM upload progress on resume (THAW)
+        sess._set_progress(
+            active=True,
+            operation="resume",
+            stage="gpu_thaw",
+            stage_label="Restoring GPU VRAM…",
+            stage_index=3,
+            stage_total=3,
+            started_at=t0,
+            stage_started_at=time.monotonic() - 1.0,
+            est_stage_sec=2.0,
+            est_remaining_after_sec=0.0,
+        )
+        sess.vk_progress_file.write_text(
+            json.dumps(
+                {
+                    "op": "upload",
+                    "done_bytes": 1536 * 1024 * 1024,
+                    "total_bytes": 2048 * 1024 * 1024,
+                    "mb_per_sec": 1536.0,
+                }
+            ),
+            encoding="utf-8",
+        )
+        rsnap = sess.get_progress_snapshot()
+        self.assertEqual(rsnap["operation"], "resume")
+        self.assertGreaterEqual(rsnap["progress_pct"], 90)
+        self.assertAlmostEqual(rsnap["speed_mb_per_sec"], 1536.0, places=1)
+        self.assertIn("Restoring GPU VRAM", rsnap["stage_label"])
+
+        # 3. Verify Decky async backend does NOT block get_dashboard() during a slow suspend IPC
+        from quick_resume_daemon.session_server import RemoteCriuSessionClient
+
+        def _slow_suspend(self_client, codec="zstd-fast"):
+            time.sleep(0.35)
+            return {"ok": True, "message": "Suspended to disk"}
+
+        async def _run_concurrent():
+            with patch.object(RemoteCriuSessionClient, "suspend", _slow_suspend):
+                t_start = time.monotonic()
+                susp_task = asyncio.create_task(self.plugin.suspend_remote_session("/tmp/fake.sock", "zstd-fast"))
+                await asyncio.sleep(0.05)
+                dash = await self.plugin.get_dashboard()
+                dash_elapsed = time.monotonic() - t_start
+                sres = await susp_task
+                return dash, dash_elapsed, sres
+
+        dash, dash_elapsed, sres = asyncio.run(_run_concurrent())
+        self.assertTrue(sres["ok"])
+        self.assertIn("config", dash)
+        # get_dashboard() must finish well before the 0.35s slow suspend completes!
+        self.assertLess(dash_elapsed, 0.30)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -58,6 +58,17 @@ export interface StageTimingsMs {
   total_resume_ms: number;
 }
 
+export interface BgCompressProgress {
+  active: boolean;
+  codec: string;
+  raw_bytes: number;
+  compressed_bytes: number;
+  progress_pct: number;
+  speed_mb_per_sec: number;
+  elapsed_sec: number;
+  eta_sec: number;
+}
+
 export interface OperationProgress {
   active: boolean;
   operation: "suspend" | "resume" | "" | string;
@@ -73,7 +84,12 @@ export interface OperationProgress {
   vram_bytes: number;
   raw_bytes: number;
   compressed_bytes: number;
+  bytes_done?: number;
+  bytes_total?: number;
+  speed_mb_per_sec?: number;
   compression_mb_per_sec: number;
+  compression_codec?: string;
+  compression_ratio?: number;
 }
 
 export interface RemoteSessionInfo {
@@ -85,7 +101,7 @@ export interface RemoteSessionInfo {
   cwd: string;
   pid: number;
   ns_pid: number;
-  state: "RUNNING" | "SUSPENDING" | "SUSPENDED" | "CLOSED" | string;
+  state: "RUNNING" | "SUSPENDING" | "RESUMING" | "SUSPENDED" | "CLOSED" | string;
   ipc_socket: string;
   suspended_slot_id: string | null;
   slot_raw_bytes: number;
@@ -95,6 +111,7 @@ export interface RemoteSessionInfo {
   suspended_at_wall: number;
   game_on_microsd: boolean;
   bg_compressing?: boolean;
+  bg_compress_progress?: BgCompressProgress | null;
   last_error?: string;
   op_progress?: OperationProgress;
   persistent_log_path: string;

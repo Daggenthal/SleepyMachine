@@ -8,6 +8,7 @@
 #include <cstring>
 #include <dirent.h>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <limits>
 #include <new>
 #include <sys/mman.h>
@@ -18,6 +19,46 @@ namespace sqr {
 namespace {
 
 constexpr VkDeviceSize kMaxStagingChunkBytes = 64ull * 1024ull * 1024ull; // 64 MiB per async DMA slot
+
+// Lightweight one-shot progress reporter for live UI speed / % / ETA during VRAM FREEZE & THAW.
+// Opens, writes a single JSON line, and closes immediately (zero lingering FDs for CRIU).
+void write_vram_progress(
+    const char* op,
+    uint64_t done_bytes,
+    uint64_t total_bytes,
+    double elapsed_sec,
+    uint32_t allocs_done,
+    uint32_t allocs_total) {
+    const char* path = std::getenv("STEAM_QUICK_RESUME_PROGRESS_FILE");
+    if (!path || path[0] == '\0') {
+        return;
+    }
+    const double mb_per_sec = (elapsed_sec > 0.005)
+                                  ? (static_cast<double>(done_bytes) / (1024.0 * 1024.0)) / elapsed_sec
+                                  : 0.0;
+    char buf[256];
+    int n = std::snprintf(
+        buf,
+        sizeof(buf),
+        "{\"op\":\"%s\",\"done_bytes\":%llu,\"total_bytes\":%llu,\"mb_per_sec\":%.1f,"
+        "\"allocs_done\":%u,\"allocs_total\":%u,\"pid\":%d}\n",
+        op,
+        static_cast<unsigned long long>(done_bytes),
+        static_cast<unsigned long long>(total_bytes),
+        mb_per_sec,
+        allocs_done,
+        allocs_total,
+        static_cast<int>(getpid()));
+    if (n <= 0) {
+        return;
+    }
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd >= 0) {
+        ssize_t ignored = write(fd, buf, static_cast<size_t>(n));
+        (void)ignored;
+        close(fd);
+    }
+}
 
 // RAII guard that sets STEAM_QUICK_RESUME_DISABLE=1 while THAW calls into libvulkan.so.1
 // so the newly created RADV VkInstance bypasses VK_LAYER_STEAM_QUICK_RESUME completely.
@@ -592,7 +633,9 @@ sqr_ipc_status_t VramEvictionController::evict_device_memory(DeviceData& dev) {
         }
         return false;
     };
+    uint64_t total_planned = 0;
     for (const auto& [_, rec] : dev.allocations) {
+        total_planned += rec.size;
         if (should_dma_evict(rec) && rec.size > max_dma_evict_size) {
             max_dma_evict_size = rec.size;
         }
@@ -607,13 +650,24 @@ sqr_ipc_status_t VramEvictionController::evict_device_memory(DeviceData& dev) {
         }
     }
 
+    const auto t_evict_start = std::chrono::steady_clock::now();
+    const bool report_progress = total_planned >= (16ull * 1024ull * 1024ull);
+    const uint32_t total_allocs = static_cast<uint32_t>(dev.allocations.size());
+    if (report_progress) {
+        write_vram_progress("evict", 0, total_planned, 0.0, 0, total_allocs);
+    }
+
     uint64_t total_evicted = 0;
+    uint64_t dma_bytes = 0;
+    uint64_t cpu_bytes = 0;
     uint32_t host_vis_count = 0;
     uint32_t dev_local_count = 0;
+    uint32_t allocs_done = 0;
     sqr_ipc_status_t final_status = SQR_STATUS_OK;
 
     for (auto& [_, rec] : dev.allocations) {
         if (rec.size == 0) {
+            ++allocs_done;
             continue;
         }
 
@@ -623,6 +677,11 @@ sqr_ipc_status_t VramEvictionController::evict_device_memory(DeviceData& dev) {
             if (status == SQR_STATUS_OK && rec.is_host_visible && rec.host_backup.size() < rec.size) {
                 // Fallback to direct CPU map if buffer aliasing didn't match this memory type
                 status = evict_host_visible_allocation(dev, rec);
+                if (status == SQR_STATUS_OK) {
+                    cpu_bytes += static_cast<uint64_t>(rec.host_backup.size());
+                }
+            } else if (status == SQR_STATUS_OK) {
+                dma_bytes += static_cast<uint64_t>(rec.host_backup.size());
             }
             if (status == SQR_STATUS_OK) {
                 if (rec.is_host_visible) ++host_vis_count;
@@ -630,7 +689,10 @@ sqr_ipc_status_t VramEvictionController::evict_device_memory(DeviceData& dev) {
             }
         } else {
             status = evict_host_visible_allocation(dev, rec);
-            if (status == SQR_STATUS_OK) ++host_vis_count;
+            if (status == SQR_STATUS_OK) {
+                ++host_vis_count;
+                cpu_bytes += static_cast<uint64_t>(rec.host_backup.size());
+            }
         }
 
         if (status != SQR_STATUS_OK) {
@@ -638,6 +700,11 @@ sqr_ipc_status_t VramEvictionController::evict_device_memory(DeviceData& dev) {
             break;
         }
         total_evicted += static_cast<uint64_t>(rec.host_backup.size());
+        ++allocs_done;
+        if (report_progress) {
+            double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_evict_start).count();
+            write_vram_progress("evict", total_evicted, total_planned, elapsed_s, allocs_done, total_allocs);
+        }
     }
 
     if (has_staging) {
@@ -645,12 +712,18 @@ sqr_ipc_status_t VramEvictionController::evict_device_memory(DeviceData& dev) {
     }
 
     if (final_status == SQR_STATUS_OK) {
-        SQR_LOG_INFO("Evicted %zu allocations (%u host-visible, %u device-local; %llu bytes backed up) for device %p",
-                     dev.allocations.size(),
-                     host_vis_count,
-                     dev_local_count,
-                     static_cast<unsigned long long>(total_evicted),
-                     static_cast<void*>(dev.real_device));
+        double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_evict_start).count();
+        double mbps = (elapsed_s > 0.001) ? (static_cast<double>(total_evicted) / (1024.0 * 1024.0)) / elapsed_s : 0.0;
+        SQR_LOG_INFO(
+            "Evicted %zu allocations (%u host-visible, %u device-local; %llu bytes backed up: dma=%.1fMiB cpu=%.1fMiB @ %.1f MB/s) for device %p",
+            dev.allocations.size(),
+            host_vis_count,
+            dev_local_count,
+            static_cast<unsigned long long>(total_evicted),
+            static_cast<double>(dma_bytes) / (1024.0 * 1024.0),
+            static_cast<double>(cpu_bytes) / (1024.0 * 1024.0),
+            mbps,
+            static_cast<void*>(dev.real_device));
     }
     return final_status;
 }
@@ -1000,13 +1073,23 @@ void VramEvictionController::teardown_device_for_criu(DeviceData& dev) {
             SQR_LOG_INFO("FREEZE: pinned GPU VA/descriptor capture state (mems=%u, bufs=%u, imgs=%u, views=%u, samps=%u)",
                          pinned_mems, pinned_bufs, pinned_imgs, pinned_ivs, pinned_samps);
         }
-        uint32_t cbs_recording = 0, cbs_recorded = 0;
-        for (const auto& wcb : dev.command_buffers) {
+        uint32_t cbs_recording = 0, cbs_executable = 0, cbs_recorded = 0, cbs_discarded = 0;
+        for (auto& wcb : dev.command_buffers) {
             if (wcb->is_recording) ++cbs_recording;
+            if (wcb->is_executable) ++cbs_executable;
             if (wcb->has_recorded_stream) ++cbs_recorded;
+            // Any non-replayable command buffer that was mid-recording or already ended before FREEZE
+            // cannot be reconstructed on THAW (its fresh RADV handle starts in INITIAL state!).
+            // Mark it `discard_until_reset` so post-THAW vkCmd*/vkEndCommandBuffer no-op safely and
+            // vkQueueSubmit/2 omits it (preserving all semaphores & fences) until the app resets it!
+            if ((wcb->is_recording || wcb->is_executable) &&
+                !(wcb->replayable && !wcb->replay_ops.empty())) {
+                wcb->discard_until_reset = true;
+                ++cbs_discarded;
+            }
         }
-        SQR_LOG_INFO("FREEZE: cmdbufs total=%zu recording=%u recorded=%u | dsets=%zu dpools=%zu",
-                     dev.command_buffers.size(), cbs_recording, cbs_recorded,
+        SQR_LOG_INFO("FREEZE: cmdbufs total=%zu recording=%u executable=%u replayable=%u discarded=%u | dsets=%zu dpools=%zu",
+                     dev.command_buffers.size(), cbs_recording, cbs_executable, cbs_recorded, cbs_discarded,
                      dev.descriptor_sets.size(), dev.descriptor_pools.size());
     }
 
@@ -1945,15 +2028,29 @@ sqr_ipc_status_t VramEvictionController::restore_device(
 
     // 3d. Now create temporary staging context & upload evicted host_backup -> VRAM
     VkDeviceSize max_upload_size = 0;
+    uint64_t total_upload_planned = 0;
     for (const auto& [_, rec] : dev.allocations) {
-        if (!rec.is_host_visible && rec.host_backup.size() > max_upload_size) {
-            max_upload_size = rec.host_backup.size();
+        if (rec.is_host_visible) {
+            total_upload_planned += (rec.is_mapped && rec.shadow_ptr) ? rec.size : rec.host_backup.size();
+        } else {
+            total_upload_planned += rec.host_backup.size();
+            if (rec.host_backup.size() > max_upload_size) {
+                max_upload_size = rec.host_backup.size();
+            }
         }
     }
     StagingContext staging{};
     bool has_staging = init_staging_context(dev, std::max<VkDeviceSize>(max_upload_size, 4096), staging);
 
+    const auto t_upload_start = std::chrono::steady_clock::now();
+    const bool report_upload_progress = total_upload_planned >= (16ull * 1024ull * 1024ull);
+    const uint32_t upload_allocs_total = static_cast<uint32_t>(dev.allocations.size());
+    if (report_upload_progress) {
+        write_vram_progress("upload", 0, total_upload_planned, 0.0, 0, upload_allocs_total);
+    }
+
     uint64_t uploaded_bytes = 0;
+    uint32_t upload_allocs_done = 0;
     uint32_t direct_aliased_count = 0;
     uint32_t persistent_mapped_count = 0;
     for (auto& [_, rec] : dev.allocations) {
@@ -2032,6 +2129,11 @@ sqr_ipc_status_t VramEvictionController::restore_device(
         rec.evicted = false;
         rec.host_backup.clear();
         rec.host_backup.shrink_to_fit();
+        ++upload_allocs_done;
+        if (report_upload_progress) {
+            double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_upload_start).count();
+            write_vram_progress("upload", uploaded_bytes, total_upload_planned, elapsed_s, upload_allocs_done, upload_allocs_total);
+        }
     }
     if (persistent_mapped_count > 0) {
         SQR_LOG_INFO("THAW: zero-copy direct DRM aliased %u/%u persistent GPU mappings at exact app VAs",

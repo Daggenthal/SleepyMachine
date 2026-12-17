@@ -1,13 +1,36 @@
 # SleepyMachine — Session Progress & Pickup Guide
 
-**Last Updated:** 2026-12-17 00:38 CST  
+**Last Updated:** 2026-12-17 01:05 CST  
 **Repository:** `https://github.com/Daggenthal/SleepyMachine`  
 **Workspace:** `/home/deck/Documents/VMTest`  
 **Target Hardware:** Valve Steam Machine (RADV NAVI33, 8 GiB VRAM + 16 GiB RAM, Micron 2500 512 GB NVMe, Linux 7.2.15-valve1, 4K `3840×2160` 240 Hz Wayland/KWin + Xwayland `:0`). Secondary target: Steam Deck (16 GiB unified APU + optional non-Express MicroSD).
 
 ---
 
-## Latest Update (2026-12-17 00:38 CST) — Gaming Mode Quick Switch Verified (`TG` ↔ `DS:A`), VKD3D-Proton/DX12 Post-Resume Freeze Fixes, Clear Logs & Live Game-State Logging
+## Latest Update (2026-12-17 01:05 CST) — DS:A Playable Resume Confirmed, Fixed TurretGirls/DXVK Post-Resume GPU Hang (`VK_ERROR_DEVICE_LOST`) & Real-Time Suspend/Resume Progress (`%`, `MB/s`, ETA)
+
+**Verified Live in Gaming Mode** (from `~/Desktop/SleepyMachine-Report-20261217-004720.txt`):
+- **`DragonSword: Awakening` (UE5.3 + DX12/VKD3D-Proton):** Full Suspend (`6.34 GiB → 2.73 GiB`, `2.33× zstd-fast`) → **Full Resume (`7.81s`, 1st frame `8.01s`) at smooth 67–70 FPS playable gameplay!** → 2nd Suspend (`6.57 GiB → 2.69 GiB`, `2.44×`) succeeded cleanly!
+- **Diagnosed TurretGirls (DXVK) Freeze (`VK_ERROR_DEVICE_LOST`):** Live logging caught the exact GPU hang on resume: at `FREEZE`, DXVK had `1` mid-recording `ONE_TIME_SUBMIT` command buffer (`recording=1`) and queued unsubmitted `ONE_TIME_SUBMIT` command buffers. On `THAW`, those non-replayable command buffers were recreated in `INITIAL` (unbegun/unended) state and submitted directly in the very first `vkQueueSubmit2` (`cb=3`), hanging the `amdgpu` ring for 5.2s until hard GPU reset (`VK_ERROR_DEVICE_LOST`), which also caused Quick Switch's auto-suspend of TG (`vkDeviceWaitIdle -> -4`) to fail.
+- **Diagnosed Frozen `"Suspending to NVMe…"` UI:** `decky_plugin/main.py` called blocking `RemoteCriuSessionClient.suspend()`/`.resume()` synchronously on Decky's single `asyncio` event loop, blocking every `get_dashboard()` progress poll until the operation finished!
+
+### Fixes Shipped:
+1. **Stale Pre-Freeze Command Buffer Guard (`vk_layer/include/handle_table.hpp`, `vk_layer/src/vram_eviction.cpp`, `vk_layer/src/dispatch_hooks.cpp`, `vk_layer/scripts/gen_dispatch.py`):**
+   - Track `is_executable` and `discard_until_reset` on `WrappedCommandBuffer`. On `FREEZE`, any non-replayable command buffer that was mid-recording or ended/unsubmitted (`is_recording || is_executable`) is marked `discard_until_reset = true`.
+   - Every hand-written and generated `vkCmd*` hook no-ops cleanly when `discard_until_reset` is set; `vkEndCommandBuffer` returns `VK_SUCCESS` without calling RADV on an unbegun handle; `vkQueueSubmit`/`vkQueueSubmit2` omits discarded command buffers while preserving all wait/signal semaphores & fences; and `vkBeginCommandBuffer`/`vkResetCommandBuffer`/`vkResetCommandPool` clears `discard_until_reset`.
+   - Added DMA vs CPU eviction breakdown logging (`dma_mib`, `cpu_mib`, `mb_per_sec`) in `evict_device_memory()`.
+2. **Real-Time Speed (`MB/s`), `% Complete`, Compression & ETA for Both Suspend & Resume (`vk_layer/src/vram_eviction.cpp`, `daemon/src/quick_resume_daemon/criu_session.py`, `session_server.py`, `health_guard.py`, `scripts/sleepymachine_wrap.py`):**
+   - `vram_eviction.cpp` writes zero-FD one-shot progress snapshots (`vk_progress.json` via `STEAM_QUICK_RESUME_PROGRESS_FILE`) during VRAM eviction (`FREEZE`) and upload (`THAW`).
+   - `criu_session.py` tracks explicit `"RESUMING"` state alongside `"SUSPENDING"`, live-stats `images_dir` during `criu dump` and `decompress`, live-stats `.tmp_bundle` during foreground/background compression (`bg_compress_progress`), and reads `vk_progress.json` during VRAM eviction/upload to compute real-time `%`, `MB/s`, `bytes_done/bytes_total`, and `eta_sec`.
+   - Hardened `sleepymachine_wrap.py` Quick Switch so if auto-suspending another running game fails, it aborts cleanly instead of racing.
+3. **Non-Blocking Decky Backend & `"Suspending to disk"` / `"Resuming from disk"` Live UI (`decky_plugin/main.py`, `decky_plugin/src/types.ts`, `decky_plugin/src/index.tsx`, `decky_plugin/src/steamPatches.tsx`):**
+   - Offloaded `suspend_remote_session`, `resume_remote_session`, `switch_and_resume_session`, `discard_remote_session`, `get_dashboard`, and `run_disk_benchmark` via `await asyncio.to_thread(...)` so 400ms QAM progress polls never block.
+   - Updated UI labels from `"Suspending to NVMe…"` / `"Resuming from NVMe…"` to `"Suspending to disk"` / `"Resuming from disk"`, rendered live `LiveProgressCard` (`%`, `MB/s`, `~Xs left`, stage bytes, codec) both at the top and inline on the active game card, added live background compression progress bars on suspended cards, and updated Steam Game Details overlay pills with live `% • MB/s • ~Xs left`.
+   - Rebuilt `vk_layer/build/libVkLayer_STEAM_QUICK_RESUME.so` (`0` errors), verified **49/49 Python unit tests** (`1` sandbox-skipped `unshare`), built Decky frontend (`0` errors), and repackaged `dist/SleepyMachine-decky.zip`.
+
+---
+
+## Earlier Update (2026-12-17 00:38 CST) — Gaming Mode Quick Switch Verified (`TG` ↔ `DS:A`), VKD3D-Proton/DX12 Post-Resume Freeze Fixes, Clear Logs & Live Game-State Logging
 
 **Verified Live in Gaming Mode** (from `~/Desktop/SleepyMachine-Report-20261217-002049.txt`):
 - **`TurretGirls` (TG, DX11/DXVK):** Suspend (`2.5–3s`), Resume (`2.56s`, 1st frame `2.79s`), and **Quick Switch** (`DS:A` auto-sleep → `TG` resume in `4.46s`, 1st frame `4.82s`) all work end-to-end!

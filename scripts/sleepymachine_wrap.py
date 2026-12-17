@@ -300,7 +300,8 @@ def main() -> int:
 
             _wlog(f"Steam Play detected existing SUSPENDED session {susp_sock.name} for AppID {app_id} — auto-resuming...")
             # Xbox Series X style Quick Switch: if another SleepyMachine-managed game is running,
-            # automatically put it to sleep on NVMe BEFORE resuming this game!
+            # automatically put it to sleep on disk BEFORE resuming this game!
+            switch_failed = False
             try:
                 store_dir = Path(
                     os.environ.get(
@@ -319,8 +320,18 @@ def main() -> int:
                         )
                         sres = RemoteCriuSessionClient(osock, timeout=120.0).suspend(codec=cfg.compression)
                         _wlog(f"Quick Switch auto-suspend result: ok={sres.get('ok')} msg={sres.get('message')}")
+                        if not sres.get("ok"):
+                            switch_failed = True
+                            _wlog(
+                                f"Quick Switch aborted: could not suspend {other_sess.get('title')} "
+                                f"({sres.get('message')}). Leaving {app_id} safely suspended on disk."
+                            )
+                            break
             except Exception as exc:
                 _wlog(f"Quick Switch pre-suspend warning: {exc}")
+
+            if switch_failed:
+                return 0
 
             try:
                 rcli = RemoteCriuSessionClient(susp_sock, timeout=120.0)

@@ -165,10 +165,20 @@ const StageTimingsCard: FC<{ timings: StageTimingsMs; title?: string }> = ({ tim
 );
 
 const LiveProgressCard: FC<{ title: string; progress: OperationProgress }> = ({ title, progress }) => {
-  const isSuspend = progress.operation === "suspend";
-  const pct = Math.max(2, Math.min(99, progress.progress_pct || 5));
+  const isSuspend = progress.operation !== "resume";
+  const pct = Math.max(1, Math.min(99, progress.progress_pct || 2));
+  const speed = progress.speed_mb_per_sec || progress.compression_mb_per_sec || 0;
+  const speedText = speed >= 1 ? `${speed.toFixed(0)} MB/s` : "measuring…";
   const etaText =
-    progress.eta_sec > 0 ? `~${Math.ceil(progress.eta_sec)}s left` : "finishing…";
+    progress.eta_sec > 0.4 ? `~${Math.ceil(progress.eta_sec)}s left` : "finishing…";
+  const codecTag =
+    progress.compression_codec && progress.compression_codec !== "none"
+      ? ` • ${progress.compression_codec}`
+      : "";
+  const accent = isSuspend ? "#f59e0b" : "#38bdf8";
+  const bg = isSuspend ? "rgba(251, 191, 36, 0.14)" : "rgba(56, 189, 248, 0.14)";
+  const border = isSuspend ? "rgba(251, 191, 36, 0.55)" : "rgba(56, 189, 248, 0.55)";
+  const titleColor = isSuspend ? "#fde68a" : "#bae6fd";
 
   return (
     <div
@@ -176,8 +186,8 @@ const LiveProgressCard: FC<{ title: string; progress: OperationProgress }> = ({ 
         width: "100%",
         padding: "8px 10px",
         borderRadius: "8px",
-        background: "rgba(251, 191, 36, 0.14)",
-        border: "1px solid rgba(251, 191, 36, 0.55)",
+        background: bg,
+        border: `1px solid ${border}`,
       }}
     >
       <div
@@ -187,34 +197,33 @@ const LiveProgressCard: FC<{ title: string; progress: OperationProgress }> = ({ 
           alignItems: "center",
           fontSize: "12px",
           fontWeight: 700,
-          color: "#fde68a",
+          color: titleColor,
         }}
       >
         <span>
-          {isSuspend ? "⏳ Suspending" : "⚡ Resuming"} {title}
+          {isSuspend ? `⏳ Suspending ${title} to disk` : `⚡ Resuming ${title} from disk`}
         </span>
-        <span>{pct}%</span>
+        <span style={{ fontVariantNumeric: "tabular-nums" }}>{pct}%</span>
       </div>
       <div style={{ fontSize: "11px", color: "#f3f4f6", marginTop: "3px" }}>
-        Step {progress.stage_index || 1}/{progress.stage_total || 3}: {progress.stage_label}
+        Step {progress.stage_index || 1}/{progress.stage_total || 2}: {progress.stage_label}
       </div>
-      <ProgressBar ratio={pct / 100} color="#f59e0b" />
+      <ProgressBar ratio={pct / 100} color={accent} />
       <div
         style={{
           display: "flex",
           justifyContent: "space-between",
-          fontSize: "10px",
-          color: "#d1d5db",
-          marginTop: "4px",
+          fontSize: "10.5px",
+          color: "#e5e7eb",
+          marginTop: "5px",
+          fontVariantNumeric: "tabular-nums",
         }}
       >
         <span>
-          Elapsed {progress.elapsed_sec.toFixed(1)}s • {etaText}
-          {progress.compression_mb_per_sec > 0
-            ? ` • ${progress.compression_mb_per_sec.toFixed(0)} MB/s`
-            : ""}
+          <strong>{speedText}</strong> • <strong>{etaText}</strong>
+          {codecTag}
         </span>
-        <span>Do not force-close</span>
+        <span>{progress.elapsed_sec.toFixed(1)}s</span>
       </div>
     </div>
   );
@@ -258,14 +267,15 @@ const QuickResumeContent: FC = () => {
     void refresh(false);
   }, [refresh]);
 
-  // Fast 600ms poll whenever a Suspend/Resume operation is active so progress bar & ETA animate smoothly!
+  // Fast 400ms poll whenever a Suspend/Resume or background compression is active so % / MB/s / ETA animate smoothly!
   const activeProgressSessions = (dashboard?.remote_sessions ?? []).filter(
-    (s) => s.state === "SUSPENDING" || Boolean(s.op_progress?.active)
+    (s) => s.state === "SUSPENDING" || s.state === "RESUMING" || Boolean(s.op_progress?.active)
   );
-  const needsFastPoll = Boolean(busyAction) || activeProgressSessions.length > 0;
+  const hasBgCompressing = (dashboard?.remote_sessions ?? []).some((s) => Boolean(s.bg_compressing));
+  const needsFastPoll = Boolean(busyAction) || activeProgressSessions.length > 0 || hasBgCompressing;
 
   useEffect(() => {
-    const ms = needsFastPoll ? 600 : 4000;
+    const ms = needsFastPoll ? 400 : 4000;
     const id = window.setInterval(() => {
       void refresh(false);
     }, ms);
@@ -275,9 +285,11 @@ const QuickResumeContent: FC = () => {
   const handleSuspendRemote = async (sess: RemoteSessionInfo) => {
     setBusyAction(`suspend:${sess.sock_path}`);
     toaster.toast({
-      title: "🌙 Suspending Game",
-      body: `Saving ${sess.title} to NVMe — please wait, do not force-close.`,
+      title: "🌙 Suspending to Disk",
+      body: `Saving ${sess.title} to disk — please wait, do not force-close.`,
     });
+    // Kick an immediate early refresh so live progress card appears within ~250ms
+    window.setTimeout(() => void refresh(false), 250);
     try {
       const codec = dashboard?.config.compression ?? "zstd-fast";
       const res: RemoteOperationResult = await suspendRemoteSession(sess.sock_path, codec);
@@ -292,7 +304,7 @@ const QuickResumeContent: FC = () => {
           ? ` • ${Math.round(res.raw_bytes / 1048576 / (res.timings.compress_ms / 1000))} MB/s`
           : "";
       toaster.toast({
-        title: res.ok ? "🌙 Game Suspended" : "Suspend Failed (See Logs)",
+        title: res.ok ? "🌙 Suspended to Disk" : "Suspend Failed (See Logs)",
         body: res.ok
           ? `${sess.title} saved (${formatBytes(res.compressed_bytes ?? 0)}${mbps}). Safe to launch or sleep another game!`
           : res.message,
@@ -329,8 +341,9 @@ const QuickResumeContent: FC = () => {
         const activeNames = otherManaged.map((g) => g.title).join(", ");
         toaster.toast({
           title: "🔄 Quick Switching Games",
-          body: `Putting ${activeNames} to sleep, then resuming ${sess.title}…`,
+          body: `Suspending ${activeNames} to disk, then resuming ${sess.title}…`,
         });
+        window.setTimeout(() => void refresh(false), 250);
         const res: RemoteOperationResult = await switchAndResumeSession(sess.sock_path, true);
         setLastTimings({ ok: res.ok, timings: res.timings });
         if (!res.ok) {
@@ -356,9 +369,10 @@ const QuickResumeContent: FC = () => {
       }
 
       toaster.toast({
-        title: "⚡ Resuming Game",
-        body: `Restoring ${sess.title} from NVMe…`,
+        title: "⚡ Resuming from Disk",
+        body: `Restoring ${sess.title} from disk…`,
       });
+      window.setTimeout(() => void refresh(false), 250);
       const res: RemoteOperationResult = await resumeRemoteSession(sess.sock_path);
       setLastTimings({ ok: res.ok, timings: res.timings });
       if (!res.ok) {
@@ -589,8 +603,8 @@ const QuickResumeContent: FC = () => {
 
   const { storage, memory, config, slots, running_games, health } = dashboard;
   const remoteSessions = dashboard.remote_sessions ?? [];
-  const runningSessions = remoteSessions.filter((s) => s.state === "RUNNING");
-  const suspendedSessions = remoteSessions.filter((s) => s.state === "SUSPENDED");
+  const runningSessions = remoteSessions.filter((s) => s.state === "RUNNING" || s.state === "SUSPENDING");
+  const suspendedSessions = remoteSessions.filter((s) => s.state === "SUSPENDED" || s.state === "RESUMING");
   const unmanagedRunning = dashboard.unmanaged_running_games ?? [];
   const autoSwitchEnabled = config.auto_suspend_on_switch !== false;
   const bgCompressEnabled = config.background_compression !== false;
@@ -629,19 +643,21 @@ const QuickResumeContent: FC = () => {
                 progress={
                   s.op_progress ?? {
                     active: true,
-                    operation: "suspend",
-                    stage: "gpu_freeze",
-                    stage_label: "Saving game state…",
+                    operation: s.state === "RESUMING" ? "resume" : "suspend",
+                    stage: s.state === "RESUMING" ? "decompress" : "gpu_freeze",
+                    stage_label:
+                      s.state === "RESUMING" ? "Restoring from disk…" : "Saving GPU VRAM…",
                     stage_index: 1,
-                    stage_total: 3,
+                    stage_total: s.state === "RESUMING" ? 3 : 2,
                     started_at: 0,
                     est_total_sec: 10,
                     elapsed_sec: 0,
                     eta_sec: 10,
-                    progress_pct: 15,
+                    progress_pct: 5,
                     vram_bytes: 0,
                     raw_bytes: 0,
                     compressed_bytes: 0,
+                    speed_mb_per_sec: 0,
                     compression_mb_per_sec: 0,
                   }
                 }
@@ -742,13 +758,24 @@ const QuickResumeContent: FC = () => {
           <>
             {suspendedSessions.map((sess) => {
               const when = formatSuspendedTimestamp(sess.suspended_at_wall);
+              const isResumingNow =
+                sess.state === "RESUMING" ||
+                busyAction === `resume:${sess.sock_path}` ||
+                (Boolean(sess.op_progress?.active) && sess.op_progress?.operation === "resume");
+              const bgProg = sess.bg_compress_progress;
               const sz =
                 sess.slot_compressed_bytes > 0
                   ? formatBytes(sess.slot_compressed_bytes)
-                  : "Saved on NVMe";
+                  : "Saved on disk";
               const mbpsStr =
                 sess.compression_mb_per_sec > 0
                   ? ` • ${sess.compression_mb_per_sec.toFixed(0)} MB/s`
+                  : "";
+              const ratioStr =
+                sess.slot_raw_bytes > 0 &&
+                sess.slot_compressed_bytes > 0 &&
+                sess.slot_compressed_bytes < sess.slot_raw_bytes
+                  ? ` (${(sess.slot_raw_bytes / sess.slot_compressed_bytes).toFixed(1)}x)`
                   : "";
               return (
                 <div key={sess.session_id} style={{ width: "100%", marginBottom: "8px" }}>
@@ -782,13 +809,68 @@ const QuickResumeContent: FC = () => {
                         </span>
                         <span style={{ fontSize: "11px", color: "#67c1f5", fontWeight: 600 }}>
                           {sz}
+                          {ratioStr}
                         </span>
                       </div>
                       <div style={{ fontSize: "11px", color: "#b8bcbf", marginTop: "2px" }}>
                         Suspended {when}
-                        {sess.bg_compressing ? " • Compressing in background…" : mbpsStr}
-                        {sess.game_on_microsd ? " • MicroSD install (NVMe snapshot)" : ""}
+                        {sess.bg_compressing ? "" : mbpsStr}
+                        {sess.game_on_microsd ? " • MicroSD install (disk snapshot)" : ""}
                       </div>
+                      {sess.bg_compressing && (
+                        <div style={{ marginTop: "5px" }}>
+                          <div
+                            style={{
+                              display: "flex",
+                              justifyContent: "space-between",
+                              fontSize: "10.5px",
+                              color: "#93c5fd",
+                              fontVariantNumeric: "tabular-nums",
+                            }}
+                          >
+                            <span>
+                              Compressing ({bgProg?.codec || config.compression})
+                              {bgProg && bgProg.speed_mb_per_sec > 0
+                                ? ` • ${bgProg.speed_mb_per_sec.toFixed(0)} MB/s`
+                                : ""}
+                              {bgProg && bgProg.eta_sec > 0
+                                ? ` • ~${Math.ceil(bgProg.eta_sec)}s left`
+                                : ""}
+                            </span>
+                            <span>{bgProg ? `${bgProg.progress_pct}%` : "…"}</span>
+                          </div>
+                          <ProgressBar ratio={(bgProg?.progress_pct ?? 15) / 100} color="#38bdf8" />
+                        </div>
+                      )}
+                      {isResumingNow && (
+                        <div style={{ marginTop: "6px" }}>
+                          <LiveProgressCard
+                            title={sess.title}
+                            progress={
+                              sess.op_progress?.active
+                                ? sess.op_progress
+                                : {
+                                    active: true,
+                                    operation: "resume",
+                                    stage: "decompress",
+                                    stage_label: "Restoring from disk…",
+                                    stage_index: 1,
+                                    stage_total: 3,
+                                    started_at: 0,
+                                    est_total_sec: 8,
+                                    elapsed_sec: 0,
+                                    eta_sec: 8,
+                                    progress_pct: 5,
+                                    vram_bytes: sess.slot_vram_evicted_bytes,
+                                    raw_bytes: sess.slot_raw_bytes,
+                                    compressed_bytes: sess.slot_compressed_bytes,
+                                    speed_mb_per_sec: 0,
+                                    compression_mb_per_sec: 0,
+                                  }
+                            }
+                          />
+                        </div>
+                      )}
                       {sess.last_error && (
                         <div style={{ fontSize: "10px", color: "#fca5a5", marginTop: "3px" }}>
                           Last error: {sess.last_error.slice(0, 140)}
@@ -802,7 +884,7 @@ const QuickResumeContent: FC = () => {
                   <PanelSectionRow>
                     <ButtonItem
                       layout="below"
-                      disabled={busyAction !== null}
+                      disabled={busyAction !== null || isResumingNow}
                       onClick={() =>
                         void handleResumeRemote(
                           sess,
@@ -812,8 +894,8 @@ const QuickResumeContent: FC = () => {
                     >
                       <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
                         <FaPlay />{" "}
-                        {busyAction === `resume:${sess.sock_path}`
-                          ? "Resuming from NVMe…"
+                        {isResumingNow
+                          ? `Resuming from disk (${sess.op_progress?.progress_pct || 5}%)…`
                           : runningSessions.length > 0
                             ? `Switch & Resume (Sleeps ${runningSessions[0].title})`
                             : "Resume Game"}
@@ -942,44 +1024,87 @@ const QuickResumeContent: FC = () => {
                 </PanelSectionRow>
               </div>
             ))}
-            {runningSessions.map((sess) => (
-              <div key={sess.session_id} style={{ width: "100%", marginBottom: "8px" }}>
-                <PanelSectionRow>
-                  <div style={{ width: "100%" }}>
-                    <div
-                      style={{
-                        display: "flex",
-                        justifyContent: "space-between",
-                        alignItems: "center",
-                      }}
+            {runningSessions.map((sess) => {
+              const isSuspendingNow =
+                sess.state === "SUSPENDING" ||
+                busyAction === `suspend:${sess.sock_path}` ||
+                (Boolean(sess.op_progress?.active) && sess.op_progress?.operation === "suspend");
+              const prog = sess.op_progress;
+              return (
+                <div key={sess.session_id} style={{ width: "100%", marginBottom: "8px" }}>
+                  <PanelSectionRow>
+                    <div style={{ width: "100%" }}>
+                      <div
+                        style={{
+                          display: "flex",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                        }}
+                      >
+                        <span style={{ fontSize: "13px", fontWeight: 600 }}>{sess.title}</span>
+                        <span
+                          style={{
+                            fontSize: "10px",
+                            color: isSuspendingNow ? "#fbbf24" : "#4ade80",
+                            fontWeight: 600,
+                          }}
+                        >
+                          {isSuspendingNow ? "SUSPENDING" : "READY"}
+                        </span>
+                      </div>
+                      <div style={{ fontSize: "11px", color: "#8f98a0" }}>
+                        AppID {sess.app_id} • PID {sess.pid}
+                        {sess.game_on_microsd ? " • MicroSD (disk snapshots)" : " • Disk snapshots"}
+                      </div>
+                      {isSuspendingNow && (
+                        <div style={{ marginTop: "6px" }}>
+                          <LiveProgressCard
+                            title={sess.title}
+                            progress={
+                              prog?.active
+                                ? prog
+                                : {
+                                    active: true,
+                                    operation: "suspend",
+                                    stage: "gpu_freeze",
+                                    stage_label: "Preparing GPU VRAM snapshot…",
+                                    stage_index: 1,
+                                    stage_total: bgCompressEnabled || config.compression === "none" ? 2 : 3,
+                                    started_at: 0,
+                                    est_total_sec: 10,
+                                    elapsed_sec: 0,
+                                    eta_sec: 10,
+                                    progress_pct: 5,
+                                    vram_bytes: 0,
+                                    raw_bytes: 0,
+                                    compressed_bytes: 0,
+                                    speed_mb_per_sec: 0,
+                                    compression_mb_per_sec: 0,
+                                    compression_codec: config.compression,
+                                  }
+                            }
+                          />
+                        </div>
+                      )}
+                    </div>
+                  </PanelSectionRow>
+                  <PanelSectionRow>
+                    <ButtonItem
+                      layout="below"
+                      disabled={busyAction !== null || isSuspendingNow}
+                      onClick={() => void handleSuspendRemote(sess)}
                     >
-                      <span style={{ fontSize: "13px", fontWeight: 600 }}>{sess.title}</span>
-                      <span style={{ fontSize: "10px", color: "#4ade80", fontWeight: 600 }}>
-                        READY
-                      </span>
-                    </div>
-                    <div style={{ fontSize: "11px", color: "#8f98a0" }}>
-                      AppID {sess.app_id} • PID {sess.pid}
-                      {sess.game_on_microsd ? " • MicroSD (NVMe snapshots)" : " • Internal NVMe"}
-                    </div>
-                  </div>
-                </PanelSectionRow>
-                <PanelSectionRow>
-                  <ButtonItem
-                    layout="below"
-                    disabled={busyAction !== null}
-                    onClick={() => void handleSuspendRemote(sess)}
-                  >
-                    <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-                      <FaPause />{" "}
-                      {busyAction === `suspend:${sess.sock_path}`
-                        ? "Suspending to NVMe…"
-                        : "Suspend Game"}
-                    </div>
-                  </ButtonItem>
-                </PanelSectionRow>
-              </div>
-            ))}
+                      <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                        <FaPause />{" "}
+                        {isSuspendingNow
+                          ? `Suspending to disk (${prog?.progress_pct || 5}%)…`
+                          : "Suspend Game"}
+                      </div>
+                    </ButtonItem>
+                  </PanelSectionRow>
+                </div>
+              );
+            })}
 
             {standaloneRunning.map((game) => (
               <div key={game.socket_path} style={{ width: "100%", marginBottom: "8px" }}>
@@ -1028,7 +1153,7 @@ const QuickResumeContent: FC = () => {
                     <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
                       <FaPause />{" "}
                       {busyAction === `suspend:${game.pid}`
-                        ? "Suspending to NVMe…"
+                        ? "Suspending to disk…"
                         : "Suspend Game"}
                     </div>
                   </ButtonItem>

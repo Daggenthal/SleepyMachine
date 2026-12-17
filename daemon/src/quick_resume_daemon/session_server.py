@@ -101,6 +101,7 @@ class CriuSessionServer:
             "suspended_at_wall": self.session.suspended_at_wall,
             "game_on_microsd": self.session.game_on_microsd,
             "bg_compressing": self.session.bg_compressing,
+            "bg_compress_progress": self.session.get_bg_compress_progress(),
             "last_error": self.session.last_error,
             "op_progress": self.session.get_progress_snapshot(),
             "persistent_log_path": str(self.session.persistent_log_path) if self.session.persistent_log_path else "",
@@ -309,7 +310,7 @@ def discover_remote_sessions(sock_dir: Path = SESSION_SOCK_DIR) -> List[Dict[str
     for sock_file in sorted(sock_dir.glob("*.sock")):
         try:
             st = RemoteCriuSessionClient(sock_file, timeout=1.0).get_status()
-            if st.get("ok") and st.get("state") in ("RUNNING", "SUSPENDING", "SUSPENDED"):
+            if st.get("ok") and st.get("state") in ("RUNNING", "SUSPENDING", "RESUMING", "SUSPENDED"):
                 results.append(st)
         except OSError:
             # Stale socket from a crashed/killed process — clean up
