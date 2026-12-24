@@ -75,6 +75,7 @@ class _MockX11Server:
         root_window: int,
         atom_start: int = 300,
         xi_major: int = 131,
+        server_time_ms: int = 0,
     ) -> None:
         self.sock_path = sock_path
         self.resource_base = resource_base
@@ -85,7 +86,9 @@ class _MockX11Server:
         self.atom_next = atom_start
         self.atoms: dict[str, int] = {}
         self.xi_major = xi_major
+        self.server_time_ms = server_time_ms
         self.received_requests: list[tuple[int, int, bytes]] = []
+        self.client_conns: list[socket.socket] = []
         self._stop = threading.Event()
         self._srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         if sock_path.exists():
@@ -128,6 +131,7 @@ class _MockX11Server:
         return bytes(buf)
 
     def _handle_conn(self, conn: socket.socket) -> None:
+        self.client_conns.append(conn)
         conn.settimeout(2.0)
         try:
             # Read SetupRequest
@@ -211,6 +215,10 @@ class _MockX11Server:
                     else:
                         rep = struct.pack("<BBHIBBBB20x", 1, 0, seq & 0xFFFF, 0, 0, 0, 0, 0)
                     conn.sendall(rep)
+                elif op == 18 and self.server_time_ms > 0 and pkt[1] == 2:  # ChangeProperty(Append) -> PropertyNotify
+                    wid, prop_atom = struct.unpack_from("<II", pkt, 4)
+                    ev = struct.pack("<BBHIIIB15x", 28, 0, seq & 0xFFFF, wid, prop_atom, self.server_time_ms, 0)
+                    conn.sendall(ev)
                 elif op == 14:  # GetGeometry
                     rep = struct.pack("<BBHIIhhHHH10x", 1, 24, seq & 0xFFFF, 0, self.root_window, 0, 0, 1920, 1080, 0)
                     conn.sendall(rep)
@@ -1202,6 +1210,353 @@ class TestColdBootRebootRecovery(unittest.TestCase):
         self.assertIn("self._criu_auth_cache", decky_src)
         self.assertIn("self._power_hooks_cache", decky_src)
         self.assertIn("self._thumb_cache", decky_src)
+
+    def test_pulse_paused_latency_reply_survives_cold_boot_reboot(self) -> None:
+        """Exact regression for TurretGirls 150819 audio crackling:
+        When Boot 1's pipewire-pulse replies to GET_PLAYBACK_LATENCY AFTER pause_for_checkpoint(),
+        the reply sits in buffered_from_upstream (never reaches frozen client) and tag is popped
+        from pending_inflight. Cold-boot export MUST preserve that tag so Boot 2 re-issues it
+        and winepulse.so clears stream->timing_update_in_progress!"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            srv1_path = root / "pa_boot1.sock"
+            srv2_path = root / "pa_boot2.sock"
+            prx1_path = root / "pa_proxy1.sock"
+            prx2_path = root / "pa_proxy2.sock"
+
+            s1 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s1.bind(str(srv1_path))
+            s1.listen(4)
+            s2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s2.bind(str(srv2_path))
+            s2.listen(4)
+
+            prx1 = PulseProtocolProxy(srv1_path, prx1_path, name="PulsePausedBoot1")
+            prx2 = PulseProtocolProxy(srv2_path, prx2_path, name="PulsePausedBoot2")
+
+            def _make_latency_reply(tag: int, write_idx: int, read_idx: int) -> bytes:
+                # Minimal latency reply layout parsed by _parse_latency_reply_indices:
+                # L(REPLY) L(tag) U(sink_usec) U(src_usec) 0(playing) T(client_tv) T(server_tv) S(write_idx) S(read_idx)
+                body = (
+                    _tag_u32(_PA_CMD_REPLY)
+                    + _tag_u32(tag)
+                    + b"U" + struct.pack(">Q", 1000)
+                    + b"U" + struct.pack(">Q", 0)
+                    + b"0"
+                    + b"T" + struct.pack(">II", 1, 0)
+                    + b"T" + struct.pack(">II", 1, 100)
+                    + b"r" + struct.pack(">q", write_idx)
+                    + b"r" + struct.pack(">q", read_idx)
+                )
+                return _pack_pstream_frame(_PA_PSTREAM_CTRL_CHANNEL, body)
+
+            boot1_hold_lat = threading.Event()
+            boot1_replied_lat = threading.Event()
+            boot2_lat_tags: list[int] = []
+
+            def _run_boot1_server() -> None:
+                conn, _ = s1.accept()
+                try:
+                    while True:
+                        ch, _ohi, _olo, _fl, body = _read_one_pstream_frame_blocking(conn, timeout=3.0)
+                        if ch != _PA_PSTREAM_CTRL_CHANNEL:
+                            continue
+                        cmd = struct.unpack_from(">I", body, 1)[0]
+                        tag = struct.unpack_from(">I", body, 6)[0]
+                        if cmd == _PA_CMD_AUTH:
+                            conn.sendall(_pack_pstream_frame(_PA_PSTREAM_CTRL_CHANNEL, _tag_u32(_PA_CMD_REPLY) + _tag_u32(tag) + _tag_u32(35)))
+                        elif cmd == _PA_CMD_SET_CLIENT_NAME:
+                            conn.sendall(_pack_pstream_frame(_PA_PSTREAM_CTRL_CHANNEL, _tag_u32(_PA_CMD_REPLY) + _tag_u32(tag) + _tag_u32(42)))
+                        elif cmd == _PA_CMD_CREATE_PLAYBACK_STREAM:
+                            conn.sendall(
+                                _pack_pstream_frame(
+                                    _PA_PSTREAM_CTRL_CHANNEL,
+                                    _tag_u32(_PA_CMD_REPLY) + _tag_u32(tag) + _tag_u32(0) + _tag_u32(101) + _tag_u32(8192),
+                                )
+                            )
+                        elif cmd == _PA_CMD_GET_PLAYBACK_LATENCY:
+                            if tag == 777:
+                                boot1_hold_lat.wait(timeout=3.0)
+                                conn.sendall(_make_latency_reply(tag, 64000, 60000))
+                                boot1_replied_lat.set()
+                            else:
+                                conn.sendall(_make_latency_reply(tag, 50000, 48000))
+                        elif cmd == _PA_CMD_CORK_PLAYBACK_STREAM:
+                            boot1_hold_lat.wait(timeout=3.0)
+                            conn.sendall(_pack_pstream_frame(_PA_PSTREAM_CTRL_CHANNEL, _tag_u32(_PA_CMD_REPLY) + _tag_u32(tag)))
+                except (OSError, ConnectionError):
+                    pass
+                finally:
+                    conn.close()
+
+            def _run_boot2_server() -> None:
+                conn, _ = s2.accept()
+                try:
+                    while True:
+                        ch, _ohi, _olo, _fl, body = _read_one_pstream_frame_blocking(conn, timeout=3.0)
+                        if ch != _PA_PSTREAM_CTRL_CHANNEL:
+                            continue
+                        cmd = struct.unpack_from(">I", body, 1)[0]
+                        tag = struct.unpack_from(">I", body, 6)[0]
+                        if cmd == _PA_CMD_AUTH:
+                            conn.sendall(_pack_pstream_frame(_PA_PSTREAM_CTRL_CHANNEL, _tag_u32(_PA_CMD_REPLY) + _tag_u32(tag) + _tag_u32(35)))
+                        elif cmd == _PA_CMD_SET_CLIENT_NAME:
+                            conn.sendall(_pack_pstream_frame(_PA_PSTREAM_CTRL_CHANNEL, _tag_u32(_PA_CMD_REPLY) + _tag_u32(tag) + _tag_u32(99)))
+                        elif cmd == _PA_CMD_CREATE_PLAYBACK_STREAM:
+                            conn.sendall(
+                                _pack_pstream_frame(
+                                    _PA_PSTREAM_CTRL_CHANNEL,
+                                    _tag_u32(_PA_CMD_REPLY) + _tag_u32(tag) + _tag_u32(5) + _tag_u32(202) + _tag_u32(16384),
+                                )
+                            )
+                        elif cmd == _PA_CMD_CORK_PLAYBACK_STREAM:
+                            conn.sendall(_pack_pstream_frame(_PA_PSTREAM_CTRL_CHANNEL, _tag_u32(_PA_CMD_REPLY) + _tag_u32(tag)))
+                        elif cmd == _PA_CMD_GET_PLAYBACK_LATENCY:
+                            boot2_lat_tags.append(tag)
+                            conn.sendall(_make_latency_reply(tag, 2000, 1000))
+                except (OSError, ConnectionError):
+                    pass
+                finally:
+                    conn.close()
+
+            t1 = threading.Thread(target=_run_boot1_server, daemon=True)
+            t2 = threading.Thread(target=_run_boot2_server, daemon=True)
+            t1.start()
+            t2.start()
+
+            try:
+                prx1.start()
+                cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                cli.settimeout(3.0)
+                cli.connect(str(prx1_path))
+
+                # Auth + SetClientName + CreatePlaybackStream + baseline latency
+                cli.sendall(_pack_pstream_frame(_PA_PSTREAM_CTRL_CHANNEL, _tag_u32(_PA_CMD_AUTH) + _tag_u32(1) + _tag_u32(35) + _tag_arb(b"\x00" * 16)))
+                _read_one_pstream_frame_blocking(cli, timeout=3.0)
+                cli.sendall(_pack_pstream_frame(_PA_PSTREAM_CTRL_CHANNEL, _tag_u32(_PA_CMD_SET_CLIENT_NAME) + _tag_u32(2) + b"tTurretGirls\x00"))
+                _read_one_pstream_frame_blocking(cli, timeout=3.0)
+                cli.sendall(_pack_pstream_frame(_PA_PSTREAM_CTRL_CHANNEL, _tag_u32(_PA_CMD_CREATE_PLAYBACK_STREAM) + _tag_u32(3) + b"\x00" * 16))
+                _read_one_pstream_frame_blocking(cli, timeout=3.0)
+                cli.sendall(_pack_pstream_frame(_PA_PSTREAM_CTRL_CHANNEL, _tag_u32(_PA_CMD_GET_PLAYBACK_LATENCY) + _tag_u32(4) + _tag_u32(0)))
+                _read_one_pstream_frame_blocking(cli, timeout=3.0)
+
+                # Send GET_PLAYBACK_LATENCY(tag=777) + CORK(tag=778), then IMMEDIATELY pause proxy
+                cli.sendall(_pack_pstream_frame(_PA_PSTREAM_CTRL_CHANNEL, _tag_u32(_PA_CMD_GET_PLAYBACK_LATENCY) + _tag_u32(777) + _tag_u32(0)))
+                cli.sendall(_pack_pstream_frame(_PA_PSTREAM_CTRL_CHANNEL, _tag_u32(_PA_CMD_CORK_PLAYBACK_STREAM) + _tag_u32(778) + _tag_u32(0) + _tag_bool(False)))
+                time.sleep(0.05)
+                prx1.pause_for_checkpoint()
+
+                # Now Boot 1 server replies WHILE proxy is paused (exact TurretGirls race!)
+                boot1_hold_lat.set()
+                self.assertTrue(boot1_replied_lat.wait(timeout=3.0))
+                time.sleep(0.08)
+
+                inodes = prx1.get_active_client_peer_inodes()
+                state = prx1.export_state(allowed_inodes=set(inodes))
+                cli.close()
+                prx1.stop()
+
+                ch_state = state["channels"][0]
+                exported_inflight_tags = [item["tag"] for item in ch_state["pending_inflight"]]
+                self.assertIn(777, exported_inflight_tags)
+                self.assertGreaterEqual(len(ch_state.get("buffered_u2c_replies") or []), 1)
+
+                # Cold-boot reconnect on Boot 2!
+                prx2.start()
+                rec = prx2.cold_reconnect_from_state(state)
+                self.assertEqual(rec, {"channels": 1, "streams": 1})
+                self.assertIn(777, boot2_lat_tags)
+
+                pairs = prx2.prepare_restore_inherit_fds(allowed_inodes=set(inodes))
+                rcli = pairs[inodes[0]]
+                rcli.settimeout(3.0)
+                prx2.resume_after_restore()
+
+                # Restored client MUST immediately receive BOTH tag=778 (cork reply) AND tag=777 (fresh Boot 2 latency reply)!
+                seen_tags: dict[int, bytes] = {}
+                for _ in range(8):
+                    try:
+                        _ch, _oh, _ol, _fl, body = _read_one_pstream_frame_blocking(rcli, timeout=0.5)
+                    except (OSError, ConnectionError):
+                        break
+                    cmd = struct.unpack_from(">I", body, 1)[0]
+                    tag = struct.unpack_from(">I", body, 6)[0]
+                    if cmd == _PA_CMD_REPLY:
+                        seen_tags[tag] = body
+                    if 777 in seen_tags and 778 in seen_tags:
+                        break
+                self.assertIn(777, seen_tags)
+                self.assertIn(778, seen_tags)
+                lat_info = _parse_latency_reply_indices(seen_tags[777])
+                self.assertIsNotNone(lat_info)
+                assert lat_info is not None
+                # Write/read indices MUST be monotonically >= Boot 1's 64000!
+                self.assertGreaterEqual(lat_info[1], 64000)
+                self.assertGreaterEqual(lat_info[3], 64000)
+                rcli.close()
+            finally:
+                boot1_hold_lat.set()
+                prx1.stop()
+                prx2.stop()
+                s1.close()
+                s2.close()
+
+    def test_x11_cold_boot_monotonic_time_translation_and_deferred_map(self) -> None:
+        """After reboot, Boot 2's Xwayland Time resets near 0 (causing winex11.so window_should_take_focus
+        to reject WM_TAKE_FOCUS and Boot 2 Xwayland to reject Wine's XSetInputFocus!). Verify monotonic
+        bidirectional Time shifting + defer_map_windows skipping pre-THAW MapWindow."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            srv1 = _MockX11Server(
+                root / "X0_b1", resource_base=0x02400000, root_window=0x500, atom_start=301, server_time_ms=1500000
+            )
+            srv2 = _MockX11Server(
+                root / "X0_b2", resource_base=0x01800000, root_window=0x700, atom_start=412, server_time_ms=25000
+            )
+            prx1 = X11ProtocolProxy(root / "X0_b1", root / "X90_b1", name="X11TimeB1")
+            prx2 = X11ProtocolProxy(root / "X0_b2", root / "X90_b2", name="X11TimeB2")
+            try:
+                prx1.start()
+                cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                cli.settimeout(3.0)
+                cli.connect(str(root / "X90_b1"))
+
+                # Handshake
+                cli.sendall(struct.pack("<BBHHHH2x", ord("l"), 0, 11, 0, 0, 0))
+                shdr = cli.recv(8)
+                cli.recv(struct.unpack_from("<H", shdr, 6)[0] * 4)
+
+                # Intern WM_PROTOCOLS & WM_TAKE_FOCUS
+                for aname in (b"WM_PROTOCOLS", b"WM_TAKE_FOCUS"):
+                    apad = b"\x00" * (_pad4(len(aname)) - len(aname))
+                    cli.sendall(struct.pack("<BBHHH", 16, 0, (8 + len(aname) + len(apad)) // 4, len(aname), 0) + aname + apad)
+                    cli.recv(32)
+                wm_proto_b1 = srv1.atoms["WM_PROTOCOLS"]
+                wm_take_b1 = srv1.atoms["WM_TAKE_FOCUS"]
+
+                # Create & Map game window 0x02400001
+                wid_b1 = 0x02400001
+                cli.sendall(struct.pack("<BBHIIhhHHHHII", 1, 24, 8, wid_b1, 0x500, 0, 0, 1920, 1080, 0, 1, 0x21, 0))
+                cli.sendall(struct.pack("<BBHI", 8, 0, 2, wid_b1))
+                # Trigger a PropertyNotify at Boot 1 server_time_ms = 1,500,000
+                cli.sendall(struct.pack("<BBHIIIB3xI", 18, 2, 6, wid_b1, 39, 31, 8, 0))
+                ev = cli.recv(32)
+                self.assertEqual(ev[0], 28)
+                self.assertEqual(struct.unpack_from("<I", ev, 12)[0], 1500000)
+
+                # Sync before pause
+                cli.sendall(struct.pack("<BBH", 43, 0, 1))
+                cli.recv(32)
+
+                prx1.pause_for_checkpoint()
+                inodes = prx1.get_active_client_peer_inodes()
+                state = prx1.export_state(allowed_inodes=set(inodes))
+                cli.close()
+                prx1.stop()
+
+                self.assertEqual(state["last_server_time"], 1500000)
+
+                # Cold-boot reconnect with defer_map_windows={wid_b1}
+                prx2.start()
+                remap = prx2.cold_reconnect_from_state(state, defer_map_windows={wid_b1})
+                self.assertEqual(remap, {wid_b1: 0x01800001})
+
+                # MapWindow (op 8) MUST be deferred (not sent before THAW!)
+                self.assertNotIn(8, [op for op, _s, _p in srv2.received_requests])
+                # Time offset MUST shift Boot 2's 25,000ms past Boot 1's 1,500,000ms (+2000ms margin)
+                self.assertEqual(prx2._time_offset, (1500000 + 2000 - 25000) & 0xFFFFFFFF)
+
+                pairs = prx2.prepare_restore_inherit_fds(allowed_inodes=set(inodes))
+                rcli = pairs[inodes[0]]
+                rcli.settimeout(3.0)
+                prx2.resume_after_restore()
+
+                # 1. Server -> Client: Boot 2 Gamescope sends WM_TAKE_FOCUS with time = 25,500ms.
+                #    Proxy MUST shift it to 1,502,500ms (> Boot 1's 1,500,000ms focus_time_prop)!
+                wm_proto_b2 = srv2.atoms["WM_PROTOCOLS"]
+                wm_take_b2 = srv2.atoms["WM_TAKE_FOCUS"]
+                take_focus_msg = struct.pack(
+                    "<BBHIIIIIII",
+                    33,  # ClientMessage
+                    32,  # format=32
+                    1,
+                    0x01800001,
+                    wm_proto_b2,
+                    wm_take_b2,
+                    25500,
+                    0,
+                    0,
+                    0,
+                )
+                srv2.client_conns[-1].sendall(take_focus_msg)
+                got_ev = rcli.recv(32)
+                self.assertEqual(got_ev[0], 33)
+                self.assertEqual(struct.unpack_from("<I", got_ev, 4)[0], wid_b1)
+                self.assertEqual(struct.unpack_from("<I", got_ev, 8)[0], wm_proto_b1)
+                self.assertEqual(struct.unpack_from("<I", got_ev, 12)[0], wm_take_b1)
+                self.assertEqual(struct.unpack_from("<I", got_ev, 16)[0], 1502500)
+
+                # 2. Client -> Server: Wine sends SetInputFocus(op=42) with Boot 1 time 1,501,000ms
+                #    (maps safely to 24,000ms <= 25,000ms!) AND a future time 1,550,000ms (clamps to CurrentTime=0!)
+                rcli.sendall(struct.pack("<BBHII", 42, 2, 3, wid_b1, 1501000))
+                rcli.sendall(struct.pack("<BBHII", 42, 2, 3, wid_b1, 1550000))
+                rcli.sendall(struct.pack("<BBH", 43, 0, 1))
+                rcli.recv(32)
+
+                sif_reqs = [pkt for op, _s, pkt in srv2.received_requests if op == 42]
+                self.assertEqual(len(sif_reqs), 2)
+                self.assertEqual(struct.unpack_from("<II", sif_reqs[0], 4), (0x01800001, 24000))
+                self.assertEqual(struct.unpack_from("<II", sif_reqs[1], 4), (0x01800001, 0))
+                rcli.close()
+            finally:
+                prx1.stop()
+                prx2.stop()
+                srv1.stop()
+                srv2.stop()
+
+    def test_dev_meta_pre_disconnect_fallback_for_vanished_steam_virtual_pad(self) -> None:
+        """Virtual Xbox 360 event nodes destroyed when Steam sentinel exits before criu dump MUST
+        still be captured via pre_identities and safely remapped/nullified on Boot 2."""
+        from quick_resume_daemon.criu_session import (
+            capture_dev_meta_identities,
+            rewrite_dev_meta_for_current_boot,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            images = root / "criu_images"
+            images.mkdir()
+            (images / "sqr-dev-10.meta").write_text("2050\t/dev/input/event22 (deleted)\n", encoding="utf-8")
+            (images / "sqr-dev-11.meta").write_text("2050\t/dev/input/event23\n", encoding="utf-8")
+
+            # Live sysfs after Steam destroyed event22 & event23 (empty!)
+            sys_post = root / "sys_post"
+            sys_post.mkdir()
+            pre_ident = {
+                "/dev/input/event22": {
+                    "kind": "event",
+                    "id_str": "0003:045e:028e",
+                    "name": "Microsoft X-Box 360 pad",
+                    "phys": "",
+                }
+            }
+            captured = capture_dev_meta_identities(images, sys_root=sys_post, pre_identities=pre_ident)
+            self.assertIn("sqr-dev-10.meta", captured)
+            self.assertEqual(captured["sqr-dev-10.meta"]["name"], "Microsoft X-Box 360 pad")
+            self.assertIn("sqr-dev-11.meta", captured)
+
+            # Boot 2: event22 is now an unrelated keyboard! Both stale fds must redirect to /dev/null!
+            sys2 = root / "sys_boot2"
+            (sys2 / "class/input/event22/device/id").mkdir(parents=True)
+            (sys2 / "class/input/event22/device/name").write_text("Unrelated Keyboard\n", encoding="utf-8")
+            (sys2 / "class/input/event22/device/id/bustype").write_text("0003\n", encoding="utf-8")
+            (sys2 / "class/input/event22/device/id/vendor").write_text("1532\n", encoding="utf-8")
+            (sys2 / "class/input/event22/device/id/product").write_text("0298\n", encoding="utf-8")
+
+            stats = rewrite_dev_meta_for_current_boot(images, captured, sys_root=sys2)
+            self.assertEqual(stats, {"matched_same": 0, "remapped": 0, "nullified": 2})
+            self.assertEqual((images / "sqr-dev-10.meta").read_text(encoding="utf-8"), "2050\t/dev/null\n")
+            self.assertEqual((images / "sqr-dev-11.meta").read_text(encoding="utf-8"), "2050\t/dev/null\n")
 
 
 if __name__ == "__main__":

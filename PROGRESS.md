@@ -1,13 +1,45 @@
 # SleepyMachine — Session Progress & Pickup Guide
 
-**Last Updated:** 2026-12-24 09:00 CST  
+**Last Updated:** 2026-12-24 15:30 CST  
 **Repository:** `https://github.com/Daggenthal/SleepyMachine`  
 **Workspace:** `/home/deck/Documents/SleepyMachine`  
-**Target Hardware:** Valve Steam Machine (RADV NAVI33, 8 GiB VRAM + 16 GiB RAM, Micron 2500 512 GB NVMe, Linux 7.2.15-valve1, 4K `3840×2160` 240 Hz Wayland/KWin + Xwayland `:0`). Secondary target: Steam Deck (16 GiB unified APU + optional non-Express MicroSD).
+**Target Hardware:** Valve Steam Machine (RADV NAVI33, 8 GiB VRAM + 16 GiB RAM, Micron 2500 512 GB NVMe, Linux 7.3.9-valve1, 4K `3840×2160` 240 Hz Wayland/KWin + Xwayland `:0` / Gamescope `:1`). Secondary target: Steam Deck (16 GiB unified APU + optional non-Express MicroSD).
 
 ---
 
-## Latest Update (2026-12-24 09:00 CST) — Fix Cold-Boot PulseAudio In-Flight Latency Hang, Proton OpenAL/SDL2 Audio Poisoning, Cross-Reboot Gamepad Discovery, & `scout-on-soldier` Unwrap
+## Latest Update (2026-12-24 15:30 CST) — Fix Cold-Boot PulseAudio Paused-Reply Crackling & X11 Monotonic `Time` / Focus Rejection (`UnityEngine.InputSystem`)
+
+### Root Causes Proven (from `SleepyMachine-Report-20261224-150819.txt` + Proton 11.0 `winepulse.so` / `winex11.so` disassembly):
+- **Milestone verified in `150819`:** Zero freeze / zero stall on TurretGirls after a full system reboot (`2.27s` cold-boot resume -> rock-solid 146–147 FPS continuously, plus second suspend/resume at 145 FPS; zero Decky/SteamOS UI crashes; `Player.log` confirmed `Joystick reconnected ("Controller (XBOX 360 For Windows)")`).
+1. **TurretGirls Cold-Boot Audio Crackling (`pulse=(+387980/+7560B)` vs Boot 1 `+400576/+28223B`):**
+   - Disassembly of Proton 11.0 `winepulse.so` (`pa_streams_timer_cb` + `pulse_update_timing_cb`) proved `pa_streams_timer_cb` gates `pa_stream_update_timing_info()` on `stream->timing_update_in_progress` (`0x1f8(%r15)`).
+   - During `suspend_to_disk()`, `pause_for_checkpoint()` drained an in-flight `GET_PLAYBACK_LATENCY (tag = T)` to Boot 1's `pipewire-pulse`. Boot 1 immediately replied `PA_COMMAND_REPLY (tag = T)` while `self._paused == True`, which popped `tag = T` from `proto.pending_inflight` and buffered the reply in `ch.buffered_from_upstream` (never delivered to the frozen game and never exported by `export_state()`).
+   - On cold-boot resume, Boot 2 neither delivered nor re-issued `tag = T` -> `timing_update_in_progress` stayed `1` forever -> `pulse_write_index_catchup()` stopped advancing -> crackling audio only.
+2. **TurretGirls Cold-Boot Left-Stick VirtualMouse Cursor Frozen (`winex11.so` `window_should_take_focus()` + pre-THAW `MapWindow`):**
+   - TurretGirls uses `UnityEngine.InputSystem` (`VirtualMouseInput` + `<Gamepad>/leftStick`), which disables non-background gamepads whenever `Application.isFocused == false` (explaining why UE5 DS:A & SDL2 Stardew Valley still worked while TurretGirls ignored `<Gamepad>/leftStick` despite logging `Joystick reconnected`).
+   - **Cause A (X11 Server `Time` Reset Across Reboot):** Disassembly of Proton 11.0 `winex11.so` (`window_should_take_focus` + `set_input_focus.part.0`) proved Wine stores Boot 1's Xwayland `Time` (ms) in `focus_time_prop` and rejects `WM_TAKE_FOCUS` whenever unsigned `focus_time_prop >= new_timestamp`. After reboot, fresh Xwayland `Time` resets near `0` (~25s vs Boot 1's ~1500s), so Wine rejected every Boot 2 `WM_TAKE_FOCUS`, while Boot 2's Xwayland silently rejected Wine's `XSetInputFocus` carrying Boot 1's higher timestamp!
+   - **Cause B (Pre-Mapping Hidden Top-Level Windows Before `criu restore`):** `hide_windows()` bypassed `X11ProtocolProxy`, leaving `wst.mapped == True`. `cold_reconnect_from_state()` immediately called `MapWindow` before `criu restore` and discarded the initial `MapNotify`/`WM_TAKE_FOCUS`/`FocusIn` during Phase 3 sync, making post-THAW `show_windows()` (`XMapRaised` + `XSetInputFocus`) a silent no-op and leaving `last_frame_thumb.png` blank (728 B).
+3. **Pre-Disconnect Input Device Identity Loss & Dead Duplicate Block (`criu_session.py`):**
+   - `steam_proxy.pause_and_disconnect_steam()` caused Steam to tear down its virtual Xbox 360 `/dev/input/event*` node *before* post-dump `capture_dev_meta_identities()` ran, causing `Cold-boot input device remap` to miss vanished virtual controllers.
+
+### Fixes Implemented & Verified:
+1. **PulseAudio Paused-Reply Preservation (`pulse_protocol.py`):**
+   - Tracked `paused_inflight` (for `GET_PLAYBACK_LATENCY`/`GET_RECORD_LATENCY` replies arriving while `_paused == True`) and `paused_u2c_replies` (for all other replies arriving while `_paused == True`), cleared cleanly on `resume_after_restore()`.
+   - Exported paused latency tags into `pending_inflight` so Boot 2 re-issues them fresh against Boot 2's `pipewire-pulse` stream with exact `sym_bias` and exact original client `tag`, and re-queued non-latency `buffered_u2c_replies` directly into Boot 2's `buffered_from_upstream`.
+2. **X11 Monotonic `Time` Bridge, Deferred Top-Level Mapping, & Paused-Reply Preservation (`x11_protocol.py`, `wayland_proxy.py`, `x11_window.py`, `criu_session.py`):**
+   - Observed `last_server_time` across X11 core/PropertyNotify/Selection/WM_TAKE_FOCUS/XI2 events and timestamped client requests; during `cold_reconnect_from_state()`, probed Boot 2's live Xwayland `CurrentTime` via a zero-timeout ICCCM `ChangeProperty(Append)` -> `PropertyNotify` roundtrip and applied a monotonic `_time_offset` bidirectionally (`map_time_s2c` shifting Boot 2 events strictly above Boot 1's `focus_time_prop`; `map_time_c2s` mapping Wine's `SetInputFocus`/`GrabPointer`/`GrabKeyboard`/`XIGrabDevice` timestamps back to Boot 2 server time with safe future-clamp to `CurrentTime`).
+   - Added `defer_map_windows` to `cold_reconnect_from_state()` so withdrawn top-level game windows stay unmapped until `show_windows()` runs *after* `THAW` — delivering fresh live `MapNotify` + `WM_TAKE_FOCUS` + `FocusIn` when the game is awake.
+   - Updated `show_windows()` to send `_NET_ACTIVE_WINDOW` and `XSetInputFocus` strictly to the primary (largest) game window so auxiliary Wine windows never steal focus.
+   - Preserved any X11 Reply/Error arriving while `_paused == True` across cold boot (`buffered_u2c_replies`).
+3. **Pre-Disconnect Input Identity Snapshot (`criu_session.py`):**
+   - Captured live sysfs identities for open char devices *before* `steam_proxy.pause_and_disconnect_steam()` and passed them as `pre_identities` fallback to `capture_dev_meta_identities()` (plus sentinel entries for vanished `/dev/hidraw*` / `/dev/input/event*` nodes so Boot 2 always redirects stale fds to `/dev/null`). Removed dead duplicate `rewrite_dev_meta_for_current_boot` block inside `suspend_to_disk()`.
+4. **Verification:**
+   - Added 3 regression unit tests in `tests/test_cold_boot_reboot_recovery.py`; full suite passed (**88 tests, OK**, 1 sandbox-only skip).
+   - Rebuilt `dist/SleepyMachine-decky.zip`.
+
+---
+
+## Earlier Update (2026-12-24 09:00 CST) — Fix Cold-Boot PulseAudio In-Flight Latency Hang, Proton OpenAL/SDL2 Audio Poisoning, Cross-Reboot Gamepad Discovery, & `scout-on-soldier` Unwrap
 
 ### Root Causes Diagnosed (from `SleepyMachine-Report-20261217-125531.txt` + persistent logs):
 - **Milestone verified from previous build (`12ddb40`):** DragonSword: Awakening (6.6 GiB UE5/VKD3D-Proton) resumed cleanly after a **full system reboot** in 9.7s at 65–75 FPS **with working audio AND controller**; TurretGirls and Stardew Valley both resumed without crashing.

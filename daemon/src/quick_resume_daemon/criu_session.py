@@ -555,11 +555,18 @@ def _score_dev_identity(want: Dict[str, str], cand: Dict[str, str]) -> int:
 def capture_dev_meta_identities(
     images_dir: Path,
     sys_root: Path = Path("/sys"),
+    pre_identities: Optional[Dict[str, Dict[str, str]]] = None,
 ) -> Dict[str, Dict[str, Any]]:
-    """Capture hardware identities for all `sqr-dev-*.meta` files emitted by `sqr_dev_plugin.so`."""
+    """Capture hardware identities for all `sqr-dev-*.meta` files emitted by `sqr_dev_plugin.so`.
+
+    Uses `pre_identities` (captured before `steam_proxy.pause_and_disconnect_steam()`) as a
+    fallback for transient virtual controllers (e.g. Steam Input's virtual Xbox 360 pad) that
+    Steam tears down as soon as the sentinel PID exits!
+    """
     out: Dict[str, Dict[str, Any]] = {}
     if not images_dir.is_dir():
         return out
+    pre_map = pre_identities or {}
     for meta_file in sorted(images_dir.glob("sqr-dev-*.meta")):
         try:
             raw = meta_file.read_text(encoding="utf-8", errors="ignore").strip()
@@ -569,12 +576,28 @@ def capture_dev_meta_identities(
         if len(parts) < 2:
             continue
         flags_s, dev_path = parts[0], parts[1]
-        ident = _query_sysfs_dev_identity(dev_path, sys_root=sys_root)
+        clean_path = dev_path[:-10] if dev_path.endswith(" (deleted)") else dev_path
+        ident = _query_sysfs_dev_identity(clean_path, sys_root=sys_root)
+        if ident is None:
+            ident = pre_map.get(clean_path) or pre_map.get(dev_path)
         if ident is not None:
             out[meta_file.name] = {
                 "flags": flags_s,
-                "orig_path": dev_path,
+                "orig_path": clean_path,
                 **ident,
+            }
+        elif clean_path.startswith("/dev/hidraw") or clean_path.startswith("/dev/input/event"):
+            # Device disappeared before dump (e.g. transient virtual controller); record an empty
+            # identity so cold-boot restore redirects this stale fd to /dev/null instead of opening
+            # an unrelated Boot-2 mouse/keyboard that reused the same minor number!
+            kind = "hidraw" if clean_path.startswith("/dev/hidraw") else "event"
+            out[meta_file.name] = {
+                "flags": flags_s,
+                "orig_path": clean_path,
+                "kind": kind,
+                "id_str": "",
+                "name": "",
+                "phys": "",
             }
     return out
 
@@ -1789,6 +1812,21 @@ class CriuGameSession:
             speed_mb_per_sec=evict_mbps,
         )
 
+        # 2b. Snapshot live sysfs hardware identities for open input char devices BEFORE
+        #     disconnecting Steamworks IPC (because stopping the sentinel PID causes Steam
+        #     to immediately destroy its virtual Xbox 360 `/dev/input/event*` node!).
+        pre_dev_identities: Dict[str, Dict[str, str]] = {}
+        try:
+            for drec in find_tree_external_char_devices(self.pid):
+                dp = str(drec.get("path") or "")
+                clean_dp = dp[:-10] if dp.endswith(" (deleted)") else dp
+                if clean_dp and clean_dp not in pre_dev_identities:
+                    ident = _query_sysfs_dev_identity(clean_dp)
+                    if ident is not None:
+                        pre_dev_identities[clean_dp] = ident
+        except Exception:
+            pass
+
         # 3. Pause all proxies FIRST (so hide_windows X11 events are buffered in proxy, NOT dropped in old kernel socket queue!)
         proxy_summary = self.bundle.pause_all()
         old_sentinel = self.steam_proxy.pause_and_disconnect_steam()
@@ -1846,15 +1884,6 @@ class CriuGameSession:
         images_dir = Path(slot.images_dir)
         self._active_images_dir = images_dir
         self._active_slot_dir = images_dir.parent
-        # 1b. On cold-boot resume, remap `sqr-dev-*.meta` char devices (/dev/hidraw*, /dev/input/event*)
-        #     by hardware identity onto the new boot's live sysfs paths BEFORE criu restore opens them!
-        if self._is_cold_boot_resume and self.saved_dev_meta_identities:
-            dev_stats = rewrite_dev_meta_for_current_boot(images_dir, self.saved_dev_meta_identities)
-            self._log(
-                f"Cold-boot input device remap: same={dev_stats['matched_same']}, "
-                f"remapped={dev_stats['remapped']}, nullified={dev_stats['nullified']}"
-            )
-            self.saved_dev_meta_identities = {}
 
         criu_plugins_dir = self.layer_build_dir / "criu_plugins"
         if criu_plugins_dir.is_dir():
@@ -2045,7 +2074,9 @@ class CriuGameSession:
         # Persist complete cold-boot recovery manifest into `slot_dir/reboot_state.json`
         # so this snapshot can be resumed cleanly even after a full reboot or shutdown + power-on!
         try:
-            dev_meta_identities = capture_dev_meta_identities(images_dir)
+            dev_meta_identities = capture_dev_meta_identities(
+                images_dir, pre_identities=pre_dev_identities
+            )
             reboot_state = {
                 "version": 1,
                 "cold_boot_capable": True,
@@ -2389,12 +2420,19 @@ class CriuGameSession:
 
         # 4. Reconnect & replay X11 protocol state onto new boot's Xwayland/Gamescope server
         x11_state = rb.get("x11_state") or {}
+        old_hidden = [int(w) for w in (rb.get("hidden_window_ids") or [])]
         window_remap: Dict[int, int] = {}
         if x11_state.get("channels"):
-            window_remap = sess.bundle.cold_reconnect_x11(x11_state)
+            window_remap = sess.bundle.cold_reconnect_x11(
+                x11_state,
+                defer_map_windows=set(old_hidden),
+            )
+            x11_prx_obj = sess.bundle.proxies.get("x11")
+            toff = int(getattr(x11_prx_obj, "_time_offset", 0) or 0)
             sess._log(
                 f"Cold-boot X11 reconnect complete: channels={len(x11_state.get('channels') or [])}, "
-                f"windows_recreated={len(window_remap)}"
+                f"windows_recreated={len(window_remap)}, deferred_map={len(old_hidden)}, "
+                f"time_offset_ms={toff}"
             )
             if window_remap:
                 remap_file = sess.session_dir / "window_remap.json"
@@ -2402,7 +2440,6 @@ class CriuGameSession:
                 remap_file.write_text(json.dumps(remap_payload), encoding="utf-8")
                 os.chmod(remap_file, 0o644)
 
-        old_hidden = [int(w) for w in (rb.get("hidden_window_ids") or [])]
         merged_wins: List[int] = [int(window_remap.get(w, w)) for w in old_hidden]
         x11_prx = sess.bundle.proxies.get("x11")
         if x11_prx is not None and hasattr(x11_prx, "get_mapped_top_level_windows"):

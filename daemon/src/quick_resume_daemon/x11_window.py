@@ -828,8 +828,11 @@ def show_windows(
         atom_wm_state = x11.lib.XInternAtom(dpy, b"_NET_WM_STATE", 0)
         atom_fullscreen = x11.lib.XInternAtom(dpy, b"_NET_WM_STATE_FULLSCREEN", 0)
         count = 0
+        primary_win = 0
+        primary_area = -1
         for win_id in deduped:
-            if not _is_visible_game_window(x11, dpy, win_id, require_mapped=False):
+            attrs = _get_window_attrs(x11, dpy, win_id)
+            if attrs is None or attrs.c_class == _INPUT_ONLY or (attrs.width <= 1 and attrs.height <= 1):
                 _SAVED_WM_STATES.pop(win_id, None)
                 continue
             saved_atoms = _SAVED_WM_STATES.pop(win_id, [])
@@ -871,11 +874,19 @@ def show_windows(
                     _SUBSTRUCTURE_REDIRECT_MASK | _SUBSTRUCTURE_NOTIFY_MASK,
                     ctypes.byref(fs_ev),
                 )
+            area = int(attrs.width) * int(attrs.height)
+            if area > primary_area:
+                primary_area = area
+                primary_win = win_id
+            count += 1
+
+        # Focus ONLY the primary (largest) game window so auxiliary Wine windows never steal focus!
+        if primary_win:
             ev = _XEvent()
             ev.xclient.type = _CLIENT_MESSAGE
             ev.xclient.send_event = 1
             ev.xclient.display = dpy
-            ev.xclient.window = win_id
+            ev.xclient.window = primary_win
             ev.xclient.message_type = atom_active
             ev.xclient.format = 32
             ev.xclient.data.l[0] = 1  # source indication: normal app
@@ -890,10 +901,9 @@ def show_windows(
             )
             if force_input_focus:
                 # On cold-boot resume onto a fresh Xwayland/Gamescope server, explicitly deliver
-                # XSetInputFocus (RevertToParent=2, CurrentTime=0) so Wine/Unity receives FocusIn
-                # even when the window was already mapped prior to THAW!
-                x11.lib.XSetInputFocus(dpy, win_id, 2, 0)
-            count += 1
+                # XSetInputFocus (RevertToParent=2, CurrentTime=0) to the primary game window
+                # AFTER mapping so Wine/Unity receives FocusIn -> WM_ACTIVATE(WA_ACTIVE)!
+                x11.lib.XSetInputFocus(dpy, primary_win, 2, 0)
         x11.lib.XSync(dpy, 0)
         return count
     finally:

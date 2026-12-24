@@ -388,6 +388,14 @@ class _PulseChannelProto:
     # tag -> (cmd, raw_client_payload). Preserved across cold boot so libpulse/winepulse
     # NEVER stalls forever waiting for an orphaned in-flight GET_PLAYBACK_LATENCY / CORK tag!
     pending_inflight: Dict[int, Tuple[int, bytes]] = field(default_factory=dict)
+    # Requests whose REPLY/ERROR arrived AFTER pause_for_checkpoint() while buffered in
+    # `ch.buffered_from_upstream` (never delivered to the frozen game before `criu dump`):
+    # - `paused_inflight`: latency queries to re-issue fresh against Boot 2's pipewire-pulse.
+    # - `paused_u2c_replies`: non-latency replies (already in client-space frame bytes) to
+    #   re-deliver directly into Boot 2's `buffered_from_upstream`.
+    # Cleared on `resume_after_restore()` so same-boot resume delivers them once cleanly.
+    paused_inflight: Dict[int, Tuple[int, bytes]] = field(default_factory=dict)
+    paused_u2c_replies: Dict[int, bytes] = field(default_factory=dict)
 
     # Active cold-boot translation tables (only when translating=True)
     translating: bool = False
@@ -564,6 +572,13 @@ class PulseProtocolProxy(UnixStreamProxy):
     # ------------------------------------------------------------------
     # Observation (Zero-Modification Same-Boot Tap)
     # ------------------------------------------------------------------
+    def resume_after_restore(self) -> None:
+        with self._lock:
+            for proto in self._protos.values():
+                proto.paused_inflight.clear()
+                proto.paused_u2c_replies.clear()
+        super().resume_after_restore()
+
     def _observe_c2u_locked(self, proto: _PulseChannelProto, data: bytes) -> None:
         if not data:
             return
@@ -583,8 +598,8 @@ class PulseProtocolProxy(UnixStreamProxy):
             frame = _pop_complete_pstream_frame(proto.u2c_buf)
             if frame is None:
                 break
-            chan, _ohi, _olo, _flags, payload = frame
-            self._record_u2c_frame_locked(proto, chan, payload)
+            chan, ohi, olo, flags, payload = frame
+            self._record_u2c_frame_locked(proto, chan, payload, ohi=ohi, olo=olo, flags=flags)
 
     def _record_c2u_frame_locked(self, proto: _PulseChannelProto, chan: int, payload: bytes) -> None:
         if chan != _PA_PSTREAM_CTRL_CHANNEL:
@@ -665,7 +680,15 @@ class PulseProtocolProxy(UnixStreamProxy):
             if cinfo is not None:
                 proto.pending_obs[tag] = ("get_playback_latency", cinfo[0])
 
-    def _record_u2c_frame_locked(self, proto: _PulseChannelProto, chan: int, payload: bytes) -> None:
+    def _record_u2c_frame_locked(
+        self,
+        proto: _PulseChannelProto,
+        chan: int,
+        payload: bytes,
+        ohi: int = 0,
+        olo: int = 0,
+        flags: int = 0,
+    ) -> None:
         if chan != _PA_PSTREAM_CTRL_CHANNEL:
             return
         hdr = _parse_ctrl_header(payload)
@@ -673,7 +696,21 @@ class PulseProtocolProxy(UnixStreamProxy):
             return
         cmd, tag = hdr
         if cmd in (_PA_CMD_REPLY, _PA_CMD_ERROR):
-            proto.pending_inflight.pop(tag, None)
+            popped = proto.pending_inflight.pop(tag, None)
+            if self._paused:
+                # Reply arrived AFTER pause_for_checkpoint() while the client is frozen and
+                # cannot read `ch.buffered_from_upstream` before criu dump! Preserve it for
+                # cold-boot recovery so winepulse.so never stalls with timing_update_in_progress=1.
+                if popped is not None and popped[0] in (
+                    _PA_CMD_GET_PLAYBACK_LATENCY,
+                    _PA_CMD_GET_RECORD_LATENCY,
+                ):
+                    proto.paused_inflight[tag] = popped
+                elif tag != _PA_INVALID_INDEX:
+                    proto.paused_u2c_replies[tag] = _pack_pstream_frame(chan, payload, ohi, olo, flags)
+                    if len(proto.paused_u2c_replies) > 64:
+                        oldest = next(iter(proto.paused_u2c_replies))
+                        proto.paused_u2c_replies.pop(oldest, None)
         if cmd == _PA_CMD_ERROR:
             proto.pending_obs.pop(tag, None)
             return
@@ -814,13 +851,11 @@ class PulseProtocolProxy(UnixStreamProxy):
         buf = bytearray(payload)
 
         if cmd == _PA_CMD_ERROR:
-            proto.pending_inflight.pop(tag, None)
             proto.pending_trans.pop(tag, None)
-            proto.pending_obs.pop(tag, None)
+            self._record_u2c_frame_locked(proto, chan, bytes(buf), ohi=ohi, olo=olo, flags=flags)
             return _pack_pstream_frame(chan, bytes(buf), ohi, olo, flags)
 
         if cmd == _PA_CMD_REPLY:
-            proto.pending_inflight.pop(tag, None)
             pend = proto.pending_trans.pop(tag, None)
             if pend is not None:
                 kind, meta = pend
@@ -859,7 +894,7 @@ class PulseProtocolProxy(UnixStreamProxy):
                             proto.sidx_c2s[new_sidx] = new_sidx
                             proto.sidx_s2c[new_sidx] = new_sidx
             # Also update observer with the client-space translated reply!
-            self._record_u2c_frame_locked(proto, chan, bytes(buf))
+            self._record_u2c_frame_locked(proto, chan, bytes(buf), ohi=ohi, olo=olo, flags=flags)
             return _pack_pstream_frame(chan, bytes(buf), ohi, olo, flags)
 
         if cmd in _S2C_CHANNEL_FIRST_ARG_CMDS:
@@ -921,8 +956,11 @@ class PulseProtocolProxy(UnixStreamProxy):
                         }
                     )
                 inflight_out: List[Dict[str, Any]] = []
-                for itag in sorted(proto.pending_inflight):
-                    icmd, ipayload = proto.pending_inflight[itag]
+                combined_inflight: Dict[int, Tuple[int, bytes]] = {}
+                combined_inflight.update(proto.paused_inflight)
+                combined_inflight.update(proto.pending_inflight)
+                for itag in sorted(combined_inflight):
+                    icmd, ipayload = combined_inflight[itag]
                     # Skip stream-creation requests (already handled cleanly if replied; rare mid-create)
                     if icmd in (_PA_CMD_CREATE_PLAYBACK_STREAM, _PA_CMD_CREATE_RECORD_STREAM):
                         continue
@@ -933,6 +971,11 @@ class PulseProtocolProxy(UnixStreamProxy):
                             "payload": base64.b64encode(ipayload).decode("ascii"),
                         }
                     )
+                buffered_replies_out: List[str] = [
+                    base64.b64encode(proto.paused_u2c_replies[rtag]).decode("ascii")
+                    for rtag in sorted(proto.paused_u2c_replies)
+                    if rtag not in combined_inflight
+                ]
                 channels_out.append(
                     {
                         "channel_id": cid,
@@ -947,6 +990,7 @@ class PulseProtocolProxy(UnixStreamProxy):
                         "subscribe_mask": proto.subscribe_mask,
                         "streams": streams_out,
                         "pending_inflight": inflight_out,
+                        "buffered_u2c_replies": buffered_replies_out,
                     }
                 )
             return {"version": 1, "channels": channels_out}
@@ -1184,11 +1228,18 @@ class PulseProtocolProxy(UnixStreamProxy):
                 for ev_ch, ev_ohi, ev_olo, ev_flags, ev_body in deferred_events:
                     t_frame = self._translate_u2c_frame_locked(proto, ev_ch, ev_ohi, ev_olo, ev_flags, ev_body)
                     ch_obj.buffered_from_upstream.append((t_frame, []))
+                for br_b64 in ch_spec.get("buffered_u2c_replies") or []:
+                    try:
+                        ch_obj.buffered_from_upstream.append((base64.b64decode(str(br_b64)), []))
+                    except (ValueError, TypeError):
+                        pass
                 for rframe in inflight_replies:
                     ch_obj.buffered_from_upstream.append((rframe, []))
                 for kframe in initial_kicks:
                     ch_obj.buffered_from_upstream.append((kframe, []))
 
+                proto.paused_inflight.clear()
+                proto.paused_u2c_replies.clear()
                 with self._lock:
                     self._channels[old_cid] = ch_obj
                     self._protos[old_cid] = proto

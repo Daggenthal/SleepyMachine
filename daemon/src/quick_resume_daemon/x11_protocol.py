@@ -36,6 +36,7 @@ import errno
 import os
 import socket
 import struct
+import time
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -360,6 +361,10 @@ class _X11ChannelProto:
     ext_error_s2c: Dict[int, int] = field(default_factory=dict)
     # Pending requests during translation (by server_seq & 0xFFFF -> (tag, meta))
     pending_trans: Dict[int, Tuple[str, Any]] = field(default_factory=dict)
+    # Replies/Errors that arrived AFTER pause_for_checkpoint() while buffered in
+    # `ch.buffered_from_upstream` (never delivered to the frozen game before `criu dump`).
+    # Stored in client-space wire format; cleared on `resume_after_restore()`.
+    paused_u2c_replies: List[bytes] = field(default_factory=list)
 
 
 class X11ProtocolProxy(UnixStreamProxy):
@@ -393,6 +398,15 @@ class X11ProtocolProxy(UnixStreamProxy):
         self._atom_c2s: Dict[int, int] = {}         # old_atom -> new_atom
         self._atom_s2c: Dict[int, int] = {}         # new_atom -> old_atom
         self._window_remap: Dict[int, int] = {}     # old_wid -> new_wid (for vk_layer & show_windows)
+        # Monotonic X11 Server Time (CARD32 ms) continuity across reboots:
+        # Wine's winex11.so stores `focus_time_prop` from Boot 1's Xwayland clock and rejects
+        # WM_TAKE_FOCUS whenever `saved_focus_time >= new_timestamp` (unsigned)! Conversely,
+        # Boot 2's Xwayland rejects XSetInputFocus / GrabPointer when client sends Boot 1's
+        # higher timestamp. Shifting server Time forward by `_time_offset` keeps both sides synced.
+        self._last_server_time: int = 0
+        self._time_offset: int = 0
+        self._reconnect_server_time: int = 0
+        self._reconnect_mono: float = 0.0
 
     # ------------------------------------------------------------------
     # XID & Atom Translation Helpers
@@ -432,6 +446,41 @@ class X11ProtocolProxy(UnixStreamProxy):
         if atom <= 68:
             return atom
         return self._atom_s2c.get(atom, atom)
+
+    def _note_client_space_time(self, t: int) -> None:
+        t32 = int(t) & 0xFFFFFFFF
+        if t32 == 0:
+            return
+        if self._last_server_time == 0 or ((t32 - self._last_server_time) & 0xFFFFFFFF) < 0x80000000:
+            self._last_server_time = t32
+
+    def map_time_s2c(self, t: int) -> int:
+        t32 = int(t) & 0xFFFFFFFF
+        if t32 == 0 or self._time_offset == 0:
+            return t32
+        out = (t32 + self._time_offset) & 0xFFFFFFFF
+        return 1 if out == 0 else out
+
+    def map_time_c2s(self, t: int, clamp_future_to_current: bool = False) -> int:
+        t32 = int(t) & 0xFFFFFFFF
+        if t32 == 0 or self._time_offset == 0:
+            return t32
+        out = (t32 - self._time_offset) & 0xFFFFFFFF
+        if out == 0:
+            out = 1
+        if clamp_future_to_current and self._reconnect_server_time > 0:
+            elapsed_ms = max(0, int((time.monotonic() - self._reconnect_mono) * 1000.0))
+            est_now = (self._reconnect_server_time + elapsed_ms) & 0xFFFFFFFF
+            ahead = (out - est_now) & 0xFFFFFFFF
+            if 0 < ahead < 0x80000000:
+                return 0  # CurrentTime — prevents Xwayland silently rejecting future timestamps
+        return out
+
+    def resume_after_restore(self) -> None:
+        with self._lock:
+            for proto in self._protos.values():
+                proto.paused_u2c_replies.clear()
+        super().resume_after_restore()
 
     def get_window_remap(self) -> Dict[int, int]:
         with self._lock:
@@ -807,6 +856,14 @@ class X11ProtocolProxy(UnixStreamProxy):
             wst = self._windows.get(wid)
             if wst is not None:
                 wst.properties.pop(prop_atom, None)
+        elif op == 22 and len(pkt) >= hdr + 12:  # SetSelectionOwner
+            self._note_client_space_time(struct.unpack_from(f"{bo}I", pkt, hdr + 8)[0])
+        elif op == 26 and len(pkt) >= hdr + 20:  # GrabPointer
+            self._note_client_space_time(struct.unpack_from(f"{bo}I", pkt, hdr + 16)[0])
+        elif op == 31 and len(pkt) >= hdr + 8:  # GrabKeyboard
+            self._note_client_space_time(struct.unpack_from(f"{bo}I", pkt, hdr + 4)[0])
+        elif op == 42 and len(pkt) >= hdr + 8:  # SetInputFocus
+            self._note_client_space_time(struct.unpack_from(f"{bo}I", pkt, hdr + 4)[0])
         elif op == 53 and len(pkt) >= hdr + 12:  # CreatePixmap
             pid, drawable, w, h = struct.unpack_from(f"{bo}IIHH", pkt, hdr)
             self._pixmaps[pid] = (proto.channel_id, sub, drawable, w, h)
@@ -882,8 +939,31 @@ class X11ProtocolProxy(UnixStreamProxy):
                 to_remove.extend([w for w, st in self._windows.items() if st.parent == cur])
 
     def _record_server_msg_locked(self, proto: _X11ChannelProto, msg: bytes, bo: str) -> None:
-        mtype = msg[0]
-        if mtype != 1:
+        raw_type = msg[0]
+        mtype = raw_type & 0x7F
+        if raw_type in (0, 1) and self._paused:
+            if len(proto.paused_u2c_replies) < 64:
+                proto.paused_u2c_replies.append(msg)
+        # Observe X11 server timestamps (CARD32 ms) for monotonic cold-boot time translation
+        if 2 <= mtype <= 8 and len(msg) >= 8:
+            self._note_client_space_time(struct.unpack_from(f"{bo}I", msg, 4)[0])
+        elif mtype == 28 and len(msg) >= 16:  # PropertyNotify
+            self._note_client_space_time(struct.unpack_from(f"{bo}I", msg, 12)[0])
+        elif mtype in (29, 30, 31) and len(msg) >= 8:  # Selection*
+            self._note_client_space_time(struct.unpack_from(f"{bo}I", msg, 4)[0])
+        elif mtype == 33 and len(msg) >= 20 and msg[1] == 32:  # ClientMessage (WM_TAKE_FOCUS)
+            ctype = struct.unpack_from(f"{bo}I", msg, 8)[0]
+            if self._atoms_by_id.get(ctype) == "WM_PROTOCOLS":
+                proto_atom = struct.unpack_from(f"{bo}I", msg, 12)[0]
+                if self._atoms_by_id.get(proto_atom) == "WM_TAKE_FOCUS":
+                    self._note_client_space_time(struct.unpack_from(f"{bo}I", msg, 16)[0])
+        elif mtype == 35 and len(msg) >= 16:  # GenericEvent (XI2)
+            ext_maj = msg[1]
+            if proto.major_to_ext.get(ext_maj) == "XInputExtension":
+                evtype = struct.unpack_from(f"{bo}H", msg, 8)[0]
+                if evtype in (2, 3, 4, 5, 6, 7, 8, 9, 10, 13, 14, 15, 16, 17, 18, 19, 20):
+                    self._note_client_space_time(struct.unpack_from(f"{bo}I", msg, 12)[0])
+        if raw_type != 1:
             return
         seq16 = struct.unpack_from(f"{bo}H", msg, 2)[0]
         pend = proto.pending_obs.pop(seq16, None)
@@ -1028,6 +1108,7 @@ class X11ProtocolProxy(UnixStreamProxy):
         elif op == 22:  # SetSelectionOwner
             self._patch_u32(buf, bo, hdr, self.map_xid_c2s)
             self._patch_u32(buf, bo, hdr + 4, self.map_atom_c2s)
+            self._patch_u32(buf, bo, hdr + 8, self.map_time_c2s)
         elif op == 23:  # GetSelectionOwner
             self._patch_u32(buf, bo, hdr, self.map_atom_c2s)
         elif op == 24:  # ConvertSelection
@@ -1035,6 +1116,7 @@ class X11ProtocolProxy(UnixStreamProxy):
             self._patch_u32(buf, bo, hdr + 4, self.map_atom_c2s)
             self._patch_u32(buf, bo, hdr + 8, self.map_atom_c2s)
             self._patch_u32(buf, bo, hdr + 12, self.map_atom_c2s)
+            self._patch_u32(buf, bo, hdr + 16, self.map_time_c2s)
         elif op == 25 and len(buf) >= hdr + 40:  # SendEvent
             self._patch_u32(buf, bo, hdr, self.map_xid_c2s)
             ev_off = hdr + 8
@@ -1045,12 +1127,23 @@ class X11ProtocolProxy(UnixStreamProxy):
                 self._patch_u32(buf, bo, ev_off + 8, self.map_atom_c2s)
                 tname = self._atoms_by_id.get(orig_type, "")
                 if buf[ev_off + 1] == 32 and tname in ("WM_PROTOCOLS", "_NET_WM_STATE"):
+                    orig_proto0 = struct.unpack_from(f"{bo}I", buf, ev_off + 12)[0]
+                    is_take_focus = (
+                        tname == "WM_PROTOCOLS"
+                        and self._atoms_by_id.get(orig_proto0) == "WM_TAKE_FOCUS"
+                    )
                     for j in range(5):
                         d_off = ev_off + 12 + j * 4
+                        if is_take_focus and j == 1:
+                            self._patch_u32(
+                                buf, bo, d_off, lambda t: self.map_time_c2s(t, clamp_future_to_current=True)
+                            )
+                            continue
                         val = struct.unpack_from(f"{bo}I", buf, d_off)[0]
                         if val > 68 and val in self._atom_c2s:
                             struct.pack_into(f"{bo}I", buf, d_off, self._atom_c2s[val])
             elif ev_code == 31:  # SelectionNotify
+                self._patch_u32(buf, bo, ev_off + 4, self.map_time_c2s)
                 self._patch_u32(buf, bo, ev_off + 8, self.map_xid_c2s)
                 self._patch_u32(buf, bo, ev_off + 12, self.map_atom_c2s)
                 self._patch_u32(buf, bo, ev_off + 16, self.map_atom_c2s)
@@ -1059,12 +1152,32 @@ class X11ProtocolProxy(UnixStreamProxy):
             self._patch_u32(buf, bo, hdr, self.map_xid_c2s)
             self._patch_u32(buf, bo, hdr + 8, self.map_xid_c2s)
             self._patch_u32(buf, bo, hdr + 12, self.map_xid_c2s)
+            if op == 26:
+                self._patch_u32(
+                    buf, bo, hdr + 16, lambda t: self.map_time_c2s(t, clamp_future_to_current=True)
+                )
+        elif op in (27, 32, 35):  # UngrabPointer, UngrabKeyboard, AllowEvents
+            self._patch_u32(
+                buf, bo, hdr, lambda t: self.map_time_c2s(t, clamp_future_to_current=True)
+            )
         elif op == 29:  # UngrabButton
             self._patch_u32(buf, bo, hdr, self.map_xid_c2s)
         elif op == 30:  # ChangeActivePointerGrab
             self._patch_u32(buf, bo, hdr, self.map_xid_c2s)
+            self._patch_u32(
+                buf, bo, hdr + 4, lambda t: self.map_time_c2s(t, clamp_future_to_current=True)
+            )
         elif op in (31, 33, 34):  # GrabKeyboard, GrabKey, UngrabKey
             self._patch_u32(buf, bo, hdr, self.map_xid_c2s)
+            if op == 31:
+                self._patch_u32(
+                    buf, bo, hdr + 4, lambda t: self.map_time_c2s(t, clamp_future_to_current=True)
+                )
+        elif op == 42:  # SetInputFocus: focus(4) + time(4)
+            self._patch_u32(buf, bo, hdr, self.map_xid_c2s)
+            self._patch_u32(
+                buf, bo, hdr + 4, lambda t: self.map_time_c2s(t, clamp_future_to_current=True)
+            )
         elif op == 55 and len(buf) >= hdr + 12:  # CreateGC
             self._patch_u32(buf, bo, hdr, self.map_xid_c2s)
             self._patch_u32(buf, bo, hdr + 4, self.map_xid_c2s)
@@ -1098,7 +1211,14 @@ class X11ProtocolProxy(UnixStreamProxy):
                     self._patch_u32(buf, bo, hdr, self.map_xid_c2s)
                 elif sub == 51:  # XIGrabDevice
                     self._patch_u32(buf, bo, hdr, self.map_xid_c2s)
+                    self._patch_u32(
+                        buf, bo, hdr + 4, lambda t: self.map_time_c2s(t, clamp_future_to_current=True)
+                    )
                     self._patch_u32(buf, bo, hdr + 8, self.map_xid_c2s)
+                elif sub in (52, 53):  # XIUngrabDevice / XIAllowEvents
+                    self._patch_u32(
+                        buf, bo, hdr, lambda t: self.map_time_c2s(t, clamp_future_to_current=True)
+                    )
                 elif sub == 54:  # XIPassiveGrabDevice
                     self._patch_u32(buf, bo, hdr + 4, self.map_xid_c2s)
                     self._patch_u32(buf, bo, hdr + 8, self.map_xid_c2s)
@@ -1166,7 +1286,10 @@ class X11ProtocolProxy(UnixStreamProxy):
             if maj >= 128 and maj in proto.ext_major_s2c:
                 buf[10] = proto.ext_major_s2c[maj] & 0xFF
             proto.pending_trans.pop(srv_seq16, None)
-            return bytes(buf)
+            out_msg = bytes(buf)
+            if self._paused and len(proto.paused_u2c_replies) < 64:
+                proto.paused_u2c_replies.append(out_msg)
+            return out_msg
 
         if raw_type == 1:  # Reply
             pend = proto.pending_trans.pop(srv_seq16, None)
@@ -1238,7 +1361,10 @@ class X11ProtocolProxy(UnixStreamProxy):
                         buf[9] = old_maj
                         buf[10] = old_ev
                         buf[11] = old_err
-            return bytes(buf)
+            out_msg = bytes(buf)
+            if self._paused and len(proto.paused_u2c_replies) < 64:
+                proto.paused_u2c_replies.append(out_msg)
+            return out_msg
 
         # GenericEvent (type 35: XI2, Present, etc.)
         if mtype == 35:
@@ -1246,9 +1372,12 @@ class X11ProtocolProxy(UnixStreamProxy):
             old_ext = proto.ext_major_s2c.get(new_ext, new_ext)
             buf[1] = old_ext & 0xFF
             ext_name = proto.major_to_ext.get(old_ext, "")
-            if ext_name == "XInputExtension" and len(buf) >= 32:
+            if ext_name == "XInputExtension" and len(buf) >= 16:
                 evtype = struct.unpack_from(f"{bo}H", buf, 8)[0]
-                if evtype in (2, 3, 4, 5, 6, 7, 8, 9, 10, 18, 19, 20):
+                if evtype in (2, 3, 4, 5, 6, 7, 8, 9, 10, 13, 14, 15, 16, 17, 18, 19, 20):
+                    self._patch_u32(buf, bo, 12, self.map_time_s2c)
+                    self._note_client_space_time(struct.unpack_from(f"{bo}I", buf, 12)[0])
+                if len(buf) >= 32 and evtype in (2, 3, 4, 5, 6, 7, 8, 9, 10, 18, 19, 20):
                     self._patch_u32(buf, bo, 20, self.map_xid_s2c)  # root
                     self._patch_u32(buf, bo, 24, self.map_xid_s2c)  # event
                     self._patch_u32(buf, bo, 28, self.map_xid_s2c)  # child
@@ -1262,6 +1391,8 @@ class X11ProtocolProxy(UnixStreamProxy):
 
         # Core Events (2..34)
         if 2 <= mtype <= 8:  # Key/Button/Motion/Enter/Leave
+            self._patch_u32(buf, bo, 4, self.map_time_s2c)
+            self._note_client_space_time(struct.unpack_from(f"{bo}I", buf, 4)[0])
             self._patch_u32(buf, bo, 8, self.map_xid_s2c)   # root
             self._patch_u32(buf, bo, 12, self.map_xid_s2c)  # event
             self._patch_u32(buf, bo, 16, self.map_xid_s2c)  # child
@@ -1277,16 +1408,24 @@ class X11ProtocolProxy(UnixStreamProxy):
         elif mtype == 28:  # PropertyNotify
             self._patch_u32(buf, bo, 4, self.map_xid_s2c)
             self._patch_u32(buf, bo, 8, self.map_atom_s2c)
+            self._patch_u32(buf, bo, 12, self.map_time_s2c)
+            self._note_client_space_time(struct.unpack_from(f"{bo}I", buf, 12)[0])
         elif mtype == 29:  # SelectionClear
+            self._patch_u32(buf, bo, 4, self.map_time_s2c)
+            self._note_client_space_time(struct.unpack_from(f"{bo}I", buf, 4)[0])
             self._patch_u32(buf, bo, 8, self.map_xid_s2c)
             self._patch_u32(buf, bo, 12, self.map_atom_s2c)
         elif mtype == 30:  # SelectionRequest
+            self._patch_u32(buf, bo, 4, self.map_time_s2c)
+            self._note_client_space_time(struct.unpack_from(f"{bo}I", buf, 4)[0])
             self._patch_u32(buf, bo, 8, self.map_xid_s2c)
             self._patch_u32(buf, bo, 12, self.map_xid_s2c)
             self._patch_u32(buf, bo, 16, self.map_atom_s2c)
             self._patch_u32(buf, bo, 20, self.map_atom_s2c)
             self._patch_u32(buf, bo, 24, self.map_atom_s2c)
         elif mtype == 31:  # SelectionNotify
+            self._patch_u32(buf, bo, 4, self.map_time_s2c)
+            self._note_client_space_time(struct.unpack_from(f"{bo}I", buf, 4)[0])
             self._patch_u32(buf, bo, 8, self.map_xid_s2c)
             self._patch_u32(buf, bo, 12, self.map_atom_s2c)
             self._patch_u32(buf, bo, 16, self.map_atom_s2c)
@@ -1301,8 +1440,17 @@ class X11ProtocolProxy(UnixStreamProxy):
             struct.pack_into(f"{bo}I", buf, 8, cli_type)
             tname = self._atoms_by_id.get(cli_type, "")
             if buf[1] == 32 and tname in ("WM_PROTOCOLS", "_NET_WM_STATE"):
+                srv_d0 = struct.unpack_from(f"{bo}I", buf, 12)[0]
+                cli_d0 = self.map_atom_s2c(srv_d0) if srv_d0 > 68 else srv_d0
+                is_take_focus = (
+                    tname == "WM_PROTOCOLS" and self._atoms_by_id.get(cli_d0) == "WM_TAKE_FOCUS"
+                )
                 for j in range(5):
                     d_off = 12 + j * 4
+                    if is_take_focus and j == 1:
+                        self._patch_u32(buf, bo, d_off, self.map_time_s2c)
+                        self._note_client_space_time(struct.unpack_from(f"{bo}I", buf, d_off)[0])
+                        continue
                     val = struct.unpack_from(f"{bo}I", buf, d_off)[0]
                     if val > 68 and val in self._atom_s2c:
                         struct.pack_into(f"{bo}I", buf, d_off, self._atom_s2c[val])
@@ -1353,6 +1501,9 @@ class X11ProtocolProxy(UnixStreamProxy):
                         ),
                         "root_rr_mask": proto.root_rr_mask,
                         "root_event_mask": proto.root_event_mask,
+                        "buffered_u2c_replies": [
+                            base64.b64encode(r).decode("ascii") for r in proto.paused_u2c_replies
+                        ],
                     }
                 )
 
@@ -1415,6 +1566,7 @@ class X11ProtocolProxy(UnixStreamProxy):
             return {
                 "version": 1,
                 "xid_mask": self._xid_mask,
+                "last_server_time": int(self._last_server_time),
                 "atoms": {str(k): v for k, v in self._atoms_by_id.items()},
                 "channels": channels_out,
                 "windows": windows_out,
@@ -1432,18 +1584,31 @@ class X11ProtocolProxy(UnixStreamProxy):
         state: Dict[str, Any],
         xauth_path: Optional[Path] = None,
         upstream_display_num: str = "0",
+        defer_map_windows: Optional[Set[int]] = None,
     ) -> Dict[int, int]:
         """Reconnect all saved X11 channels to the new boot's X11 server, replay resources,
         and arm bidirectional wire translation. Returns `{old_window_id: new_window_id}`.
+
+        Any client-space window IDs in `defer_map_windows` (e.g. top-level game windows that
+        were withdrawn via `hide_windows()` before suspend) are created with all properties &
+        input masks intact, but left unmapped until `show_windows()` maps them AFTER `THAW` —
+        so Gamescope/Xwayland delivers fresh live `MapNotify` + `WM_TAKE_FOCUS` + `FocusIn`
+        once the game process is actually running!
         """
         auth_name, auth_data = _read_xauth_cookie(xauth_path, upstream_display_num)
         channels_spec: List[Dict[str, Any]] = list(state.get("channels") or [])
         if not channels_spec:
             return {}
+        defer_set: Set[int] = {int(w) for w in (defer_map_windows or ())}
+        old_last_time = int(state.get("last_server_time") or 0) & 0xFFFFFFFF
 
         with self._lock:
             self._paused = True
             self._xid_mask = int(state.get("xid_mask") or 0x001FFFFF)
+            self._last_server_time = old_last_time
+            self._time_offset = 0
+            self._reconnect_server_time = 0
+            self._reconnect_mono = 0.0
             self._atoms_by_id = {int(k): str(v) for k, v in (state.get("atoms") or {}).items()}
             self._atoms_by_name = {v: k for k, v in self._atoms_by_id.items()}
             self._xid_base_c2s.clear()
@@ -1457,6 +1622,7 @@ class X11ProtocolProxy(UnixStreamProxy):
         # Phase 1: Open fresh upstream sockets & perform X11 Setup + Extension/Version/Atom replay
         opened: List[Tuple[int, _ProxyChannel, _X11ChannelProto, Dict[str, Any]]] = []
         atoms_replayed = False
+        server_time_probed = False
 
         for ch_spec in channels_spec:
             old_cid = int(ch_spec["channel_id"])
@@ -1616,6 +1782,54 @@ class X11ProtocolProxy(UnixStreamProxy):
                                 self._atom_c2s[old_atom_id] = new_atom
                                 self._atom_s2c[new_atom] = old_atom_id
                     atoms_replayed = True
+
+                # Probe Boot 2's live X11 server `CurrentTime` ONCE (ICCCM Section 2.1 trick:
+                # 0-byte ChangeProperty(Append) on a 1x1 InputOnly scratch window -> PropertyNotify
+                # carries exact live server ms, guaranteed to arrive before GetInputFocus reply!).
+                if (
+                    not server_time_probed
+                    and old_last_time > 0
+                    and proto.new_resource_base
+                    and proto.new_root_window
+                ):
+                    server_time_probed = True
+                    tmp_wid = proto.new_resource_base | (proto.new_resource_mask or 0x001FFFFF)
+                    # CreateWindow: InputOnly(2), depth=0, visual=0, CWEventMask=PropertyChangeMask(1<<22)
+                    vmask, vbytes = _pack_value_list(bo, {11: 1 << 22})
+                    cw_req = (
+                        struct.pack(
+                            f"{bo}BBHIIhhHHHHII",
+                            1,
+                            0,
+                            8 + (len(vbytes) // 4),
+                            tmp_wid,
+                            proto.new_root_window,
+                            0,
+                            0,
+                            1,
+                            1,
+                            0,
+                            2,
+                            0,
+                            vmask,
+                        )
+                        + vbytes
+                    )
+                    # ChangeProperty(Append=2, WM_NAME=39, STRING=31, fmt=8, len=0)
+                    cp_req = struct.pack(f"{bo}BBHIIIB3xI", 18, 2, 6, tmp_wid, 39, 31, 8, 0)
+                    dw_req = struct.pack(f"{bo}BBHI", 4, 0, 2, tmp_wid)
+                    gif_req = struct.pack(f"{bo}BBH", 43, 0, 1)
+                    _send_all_blocking(up, cw_req + cp_req + dw_req + gif_req)
+                    proto.server_seq += 4
+                    new_srv_t = self._read_reply_capturing_prop_time(up, bo, proto.server_seq, tmp_wid)
+                    if new_srv_t > 0:
+                        delta = (new_srv_t - old_last_time) & 0xFFFFFFFF
+                        if delta >= 0x80000000 or delta < 2000:
+                            self._time_offset = (old_last_time + 2000 - new_srv_t) & 0xFFFFFFFF
+                        else:
+                            self._time_offset = 0
+                        self._reconnect_server_time = new_srv_t
+                        self._reconnect_mono = time.monotonic()
             except Exception:
                 try:
                     up.close()
@@ -1818,7 +2032,7 @@ class X11ProtocolProxy(UnixStreamProxy):
                 _send_all_blocking(rch.upstream_sock, rreq)
                 rproto.server_seq += 1
 
-            if wst.mapped:
+            if wst.mapped and wid not in defer_set:
                 mreq = struct.pack(f"{bo}BBHI", 8, 0, 2, new_wid)
                 _send_all_blocking(ch.upstream_sock, mreq)
                 proto.server_seq += 1
@@ -1930,7 +2144,7 @@ class X11ProtocolProxy(UnixStreamProxy):
         # Phase 3: Sync every channel with GetInputFocus (op 43), drain replay noise, compute seq_delta!
         max_cid = 0
         with self._lock:
-            for cid, ch, proto, _ in opened:
+            for cid, ch, proto, ch_spec in opened:
                 assert ch.upstream_sock is not None
                 bo = "<" if proto.byte_order == "l" else ">"
                 _send_all_blocking(ch.upstream_sock, struct.pack(f"{bo}BBH", 43, 0, 1))
@@ -1939,6 +2153,13 @@ class X11ProtocolProxy(UnixStreamProxy):
 
                 ch.upstream_sock.setblocking(False)
                 proto.seq_delta = (proto.client_seq - proto.server_seq) & 0xFFFF
+                # Re-queue any X11 Reply/Error that had arrived on Boot 1 while paused!
+                for br_b64 in ch_spec.get("buffered_u2c_replies") or []:
+                    try:
+                        ch.buffered_from_upstream.append((base64.b64decode(str(br_b64)), []))
+                    except (ValueError, TypeError):
+                        pass
+                proto.paused_u2c_replies.clear()
                 self._channels[cid] = ch
                 self._protos[cid] = proto
                 max_cid = max(max_cid, cid)
@@ -1949,6 +2170,26 @@ class X11ProtocolProxy(UnixStreamProxy):
 
         self._wake()
         return dict(self._window_remap)
+
+    def _read_reply_capturing_prop_time(
+        self, sock: socket.socket, bo: str, target_seq: int, target_wid: int
+    ) -> int:
+        """Read X11 messages up to `target_seq` reply, returning PropertyNotify timestamp for `target_wid`."""
+        tseq16 = target_seq & 0xFFFF
+        captured_t = 0
+        for _ in range(256):
+            msg = _read_one_x11_server_msg(sock, bo, timeout=3.0)
+            raw_type = msg[0]
+            mtype = raw_type & 0x7F
+            if mtype == 28 and len(msg) >= 16:  # PropertyNotify
+                wid = struct.unpack_from(f"{bo}I", msg, 4)[0]
+                if wid == target_wid:
+                    captured_t = struct.unpack_from(f"{bo}I", msg, 12)[0]
+            if raw_type in (0, 1):
+                mseq = struct.unpack_from(f"{bo}H", msg, 2)[0]
+                if mseq == tseq16:
+                    break
+        return captured_t
 
     def _read_reply_for_seq(self, sock: socket.socket, bo: str, target_seq: int) -> Optional[bytes]:
         """Read X11 server messages until the Reply or Error for `target_seq` arrives."""
