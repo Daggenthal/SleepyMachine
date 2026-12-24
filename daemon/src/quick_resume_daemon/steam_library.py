@@ -880,9 +880,12 @@ class SteamLibraryScanner:
                     if wrapped_in_steam
                     else False
                 )
-                # Consider enabled if Steam actively has our wrapper OR ledger says enabled
-                # (when localconfig hasn't been flushed by Steam yet).
-                if live_launch_options is not None and app_id in live_launch_options:
+                # Honor explicit disable in SleepyMachine's ledger even if Steam still holds
+                # a stale wrapper string (sleepymachine-wrap bypasses disabled games and the
+                # UI surfaces a 1-click "Remove Stale Wrapper" cleanup button).
+                if rec is not None and not rec.enabled:
+                    enabled = False
+                elif live_launch_options is not None and app_id in live_launch_options:
                     enabled = wrapped_in_steam
                 else:
                     enabled = wrapped_in_steam or bool(rec and rec.enabled)

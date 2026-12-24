@@ -160,3 +160,49 @@ export function setSteamAppLaunchOptions(
     return { ok: false, error: String(err) };
   }
 }
+
+export interface ApplyVerifyLaunchOptionsResult {
+  ok: boolean;
+  verified: boolean;
+  liveValue: string | null;
+  error?: string;
+}
+
+/**
+ * Apply `desiredLaunchOptions` via `SteamClient.Apps.SetAppLaunchOptions` and poll
+ * `RegisterForAppDetails` to verify Steam's in-memory store updated (retrying once if
+ * Steam's async IPC lagged or dropped the first write).
+ */
+export async function applyAndVerifySteamLaunchOptions(
+  appId: string | number,
+  desiredLaunchOptions: string,
+  timeoutMs = 1600
+): Promise<ApplyVerifyLaunchOptionsResult> {
+  const first = setSteamAppLaunchOptions(appId, desiredLaunchOptions);
+  if (!first.ok) {
+    return { ok: false, verified: false, liveValue: null, error: first.error };
+  }
+
+  const target = desiredLaunchOptions.trim();
+  const startedAt = Date.now();
+  let retried = false;
+  let lastLive: string | null = null;
+
+  while (Date.now() - startedAt < timeoutMs) {
+    await new Promise<void>((resolve) => window.setTimeout(resolve, 140));
+    lastLive = await getSteamAppLaunchOptions(appId, 450);
+    if (lastLive !== null && lastLive.trim() === target) {
+      return { ok: true, verified: true, liveValue: lastLive };
+    }
+    if (!retried && Date.now() - startedAt >= 450) {
+      retried = true;
+      setSteamAppLaunchOptions(appId, desiredLaunchOptions);
+    }
+  }
+
+  return {
+    ok: true,
+    verified: lastLive !== null && lastLive.trim() === target,
+    liveValue: lastLive,
+  };
+}

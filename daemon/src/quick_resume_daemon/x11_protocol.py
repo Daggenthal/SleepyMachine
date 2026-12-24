@@ -575,7 +575,10 @@ class X11ProtocolProxy(UnixStreamProxy):
                     ch.buffered_from_client.append((out_data, fds))
                     self._flush_c2u_locked(ch)
             else:
-                self._observe_c2u_locked(proto, data)
+                try:
+                    self._observe_c2u_locked(proto, data)
+                except Exception:
+                    proto.c2u_buf.clear()
                 ch.buffered_from_client.append((data, fds))
                 self._flush_c2u_locked(ch)
 
@@ -628,7 +631,10 @@ class X11ProtocolProxy(UnixStreamProxy):
                     if not self._paused and not paused:
                         self._flush_u2c_locked(ch)
             else:
-                self._observe_u2c_locked(proto, data)
+                try:
+                    self._observe_u2c_locked(proto, data)
+                except Exception:
+                    proto.u2c_buf.clear()
                 ch.buffered_from_upstream.append((data, fds))
                 if not self._paused and not paused:
                     self._flush_u2c_locked(ch)
@@ -652,7 +658,10 @@ class X11ProtocolProxy(UnixStreamProxy):
                 if out_data or fds:
                     ch.buffered_from_client.append((out_data, fds))
             else:
-                self._observe_c2u_locked(proto, data)
+                try:
+                    self._observe_c2u_locked(proto, data)
+                except Exception:
+                    proto.c2u_buf.clear()
                 ch.buffered_from_client.append((data, fds))
         self._flush_c2u_locked(ch)
 

@@ -33,10 +33,10 @@ import {
   rollbackLaunchRecord,
 } from "./api";
 import {
+  applyAndVerifySteamLaunchOptions,
   getSteamAppLaunchOptions,
   getSteamAppsLaunchOptionsBatch,
   isSteamLaunchOptionsApiAvailable,
-  setSteamAppLaunchOptions,
 } from "./steamLaunchOptions";
 import { GameFilterMode, InstalledGamesResponse, InstalledSteamGame } from "./types";
 
@@ -110,11 +110,13 @@ export const GameManagerView: FC<GameManagerViewProps> = ({ onBack }) => {
   const [data, setData] = useState<InstalledGamesResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [rescanning, setRescanning] = useState<boolean>(false);
-  const [busyAppId, setBusyAppId] = useState<string | null>(null);
+  const [busyAppIds, setBusyAppIds] = useState<Record<string, boolean>>({});
+  const [bulkBusy, setBulkBusy] = useState<"__all__" | "__repair__" | null>(null);
   const [filterMode, setFilterMode] = useState<GameFilterMode>("supported");
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [showLaunchDetails, setShowLaunchDetails] = useState<boolean>(false);
 
+  const anyBusy = bulkBusy !== null || Object.keys(busyAppIds).length > 0;
   const steamApiReady = isSteamLaunchOptionsApiAvailable();
 
   const loadGames = useCallback(async (forceRescan = false, hydrateLive = true) => {
@@ -150,7 +152,7 @@ export const GameManagerView: FC<GameManagerViewProps> = ({ onBack }) => {
   }, [loadGames]);
 
   const handleToggleGame = async (game: InstalledSteamGame, nextEnabled: boolean) => {
-    if (busyAppId !== null) return;
+    if (bulkBusy !== null || busyAppIds[game.app_id]) return;
 
     if (nextEnabled && !game.supported) {
       toaster.toast({
@@ -160,11 +162,12 @@ export const GameManagerView: FC<GameManagerViewProps> = ({ onBack }) => {
       return;
     }
 
-    setBusyAppId(game.app_id);
+    setBusyAppIds((prev) => ({ ...prev, [game.app_id]: true }));
     try {
       // Always read the freshest in-memory launch options directly from Steam before mutating
       const liveOpts = await getSteamAppLaunchOptions(game.app_id);
       const currentOpts = liveOpts !== null ? liveOpts : game.current_launch_options;
+      let verifiedLive: string | null = null;
 
       if (nextEnabled) {
         const res = await prepareEnableGame(game.app_id, currentOpts, game.title);
@@ -176,7 +179,7 @@ export const GameManagerView: FC<GameManagerViewProps> = ({ onBack }) => {
           return;
         }
 
-        const apply = setSteamAppLaunchOptions(game.app_id, res.after_launch_options);
+        const apply = await applyAndVerifySteamLaunchOptions(game.app_id, res.after_launch_options);
         if (!apply.ok) {
           await rollbackLaunchRecord(game.app_id, res.previous_record ?? null);
           toaster.toast({
@@ -185,10 +188,13 @@ export const GameManagerView: FC<GameManagerViewProps> = ({ onBack }) => {
           });
           return;
         }
+        verifiedLive = apply.verified ? res.after_launch_options : apply.liveValue;
 
         toaster.toast({
           title: "✅ Quick Resume Enabled",
-          body: res.message,
+          body: apply.verified
+            ? res.message
+            : `${res.message} (Steam is still syncing launch options.)`,
         });
       } else {
         const res = await prepareDisableGame(game.app_id, currentOpts, game.title);
@@ -200,29 +206,37 @@ export const GameManagerView: FC<GameManagerViewProps> = ({ onBack }) => {
           return;
         }
 
-        const apply = setSteamAppLaunchOptions(game.app_id, res.restored_launch_options);
-        if (!apply.ok) {
-          await rollbackLaunchRecord(game.app_id, res.previous_record ?? null);
+        const apply = await applyAndVerifySteamLaunchOptions(
+          game.app_id,
+          res.restored_launch_options
+        );
+        // Never roll back a disable to enabled=true! Keeping enabled=false in the ledger
+        // guarantees `sleepymachine-wrap` bypasses the game immediately even if Steam lagged.
+        verifiedLive = apply.verified ? res.restored_launch_options : apply.liveValue;
+
+        if (!apply.ok || !apply.verified) {
           toaster.toast({
-            title: "Steam Launch Options Error",
-            body: apply.error || "Could not restore launch options in Steam.",
+            title: "Quick Resume Disabled (Bypass Active)",
+            body:
+              apply.error ||
+              "Game will launch directly without SleepyMachine. Tap 'Remove Stale Wrapper' if Steam still shows it.",
           });
-          return;
+        } else {
+          toaster.toast({
+            title: "Restored Launch Options",
+            body: res.message,
+          });
         }
-
-        toaster.toast({
-          title: "Restored Launch Options",
-          body: res.message,
-        });
       }
 
-      // Refresh with live value for this game immediately
-      const refreshedLive = await getSteamAppLaunchOptions(game.app_id);
       const singleMap: Record<string, string> = {};
-      if (refreshedLive !== null) {
-        singleMap[game.app_id] = refreshedLive;
+      if (verifiedLive !== null) {
+        singleMap[game.app_id] = verifiedLive;
       }
-      const updated = await getInstalledGames(false, Object.keys(singleMap).length ? singleMap : null);
+      const updated = await getInstalledGames(
+        false,
+        Object.keys(singleMap).length ? singleMap : null
+      );
       setData(updated);
     } catch (err) {
       toaster.toast({
@@ -230,17 +244,22 @@ export const GameManagerView: FC<GameManagerViewProps> = ({ onBack }) => {
         body: String(err),
       });
     } finally {
-      setBusyAppId(null);
+      setBusyAppIds((prev) => {
+        const next = { ...prev };
+        delete next[game.app_id];
+        return next;
+      });
     }
   };
 
   const handleDisableAll = async () => {
-    if (!data || busyAppId !== null) return;
+    if (!data || anyBusy) return;
     const enabledGames = data.games.filter((g) => g.enabled || g.has_wrapper_in_steam);
     if (enabledGames.length === 0) return;
 
-    setBusyAppId("__all__");
+    setBulkBusy("__all__");
     let restoredCount = 0;
+    let bypassedCount = 0;
     let failedCount = 0;
     try {
       for (const game of enabledGames) {
@@ -251,10 +270,12 @@ export const GameManagerView: FC<GameManagerViewProps> = ({ onBack }) => {
           failedCount += 1;
           continue;
         }
-        const apply = setSteamAppLaunchOptions(game.app_id, res.restored_launch_options);
-        if (!apply.ok) {
-          await rollbackLaunchRecord(game.app_id, res.previous_record ?? null);
-          failedCount += 1;
+        const apply = await applyAndVerifySteamLaunchOptions(
+          game.app_id,
+          res.restored_launch_options
+        );
+        if (!apply.ok || !apply.verified) {
+          bypassedCount += 1;
         } else {
           restoredCount += 1;
         }
@@ -262,13 +283,13 @@ export const GameManagerView: FC<GameManagerViewProps> = ({ onBack }) => {
       toaster.toast({
         title: "Launch Options Restored",
         body:
-          failedCount === 0
+          failedCount === 0 && bypassedCount === 0
             ? `Disabled Quick Resume on ${restoredCount} game(s) and restored original options.`
-            : `Restored ${restoredCount} game(s); ${failedCount} failed.`,
+            : `Restored ${restoredCount} game(s); ${bypassedCount} disabled via wrapper bypass; ${failedCount} failed.`,
       });
       await loadGames(false, true);
     } finally {
-      setBusyAppId(null);
+      setBulkBusy(null);
     }
   };
 
@@ -277,9 +298,14 @@ export const GameManagerView: FC<GameManagerViewProps> = ({ onBack }) => {
     [data?.games]
   );
 
+  const staleBypassedCount = useMemo(
+    () => (data?.games ?? []).filter((g) => !g.enabled && g.has_wrapper_in_steam).length,
+    [data?.games]
+  );
+
   const handleRepairStalePaths = async () => {
-    if (!data || busyAppId !== null || staleGames.length === 0) return;
-    setBusyAppId("__repair__");
+    if (!data || anyBusy || staleGames.length === 0) return;
+    setBulkBusy("__repair__");
     let repairedCount = 0;
     let failedCount = 0;
     try {
@@ -291,7 +317,7 @@ export const GameManagerView: FC<GameManagerViewProps> = ({ onBack }) => {
           failedCount += 1;
           continue;
         }
-        const apply = setSteamAppLaunchOptions(game.app_id, res.after_launch_options);
+        const apply = await applyAndVerifySteamLaunchOptions(game.app_id, res.after_launch_options);
         if (!apply.ok) {
           await rollbackLaunchRecord(game.app_id, res.previous_record ?? null);
           failedCount += 1;
@@ -308,7 +334,7 @@ export const GameManagerView: FC<GameManagerViewProps> = ({ onBack }) => {
       });
       await loadGames(false, true);
     } finally {
-      setBusyAppId(null);
+      setBulkBusy(null);
     }
   };
 
@@ -345,7 +371,7 @@ export const GameManagerView: FC<GameManagerViewProps> = ({ onBack }) => {
     <>
       <PanelSection title="Manage Quick Resume Games">
         <PanelSectionRow>
-          <ButtonItem layout="below" disabled={busyAppId !== null} onClick={onBack}>
+          <ButtonItem layout="below" disabled={anyBusy} onClick={onBack}>
             <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
               <FaArrowLeft /> Back to SleepyMachine
             </div>
@@ -445,12 +471,12 @@ export const GameManagerView: FC<GameManagerViewProps> = ({ onBack }) => {
             <PanelSectionRow>
               <ButtonItem
                 layout="below"
-                disabled={busyAppId !== null}
+                disabled={anyBusy}
                 onClick={() => void handleRepairStalePaths()}
               >
                 <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
                   <FaSync />{" "}
-                  {busyAppId === "__repair__"
+                  {bulkBusy === "__repair__"
                     ? "Updating Paths…"
                     : `Repair ${staleGames.length} Outdated Wrapper Path(s)`}
                 </div>
@@ -508,7 +534,7 @@ export const GameManagerView: FC<GameManagerViewProps> = ({ onBack }) => {
         <PanelSectionRow>
           <ButtonItem
             layout="below"
-            disabled={rescanning || busyAppId !== null}
+            disabled={rescanning || anyBusy}
             onClick={() => void loadGames(true, true)}
           >
             <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
@@ -535,7 +561,7 @@ export const GameManagerView: FC<GameManagerViewProps> = ({ onBack }) => {
           </PanelSectionRow>
         ) : (
           filteredGames.map((game) => {
-            const isBusy = busyAppId === game.app_id || busyAppId === "__all__";
+            const isBusy = Boolean(busyAppIds[game.app_id]) || bulkBusy !== null;
             const vendorLabel =
               game.anticheat_vendors.length > 0
                 ? game.anticheat_vendors.slice(0, 2).join(", ")
@@ -622,6 +648,15 @@ export const GameManagerView: FC<GameManagerViewProps> = ({ onBack }) => {
                         />
                       )}
 
+                      {game.supported && !game.enabled && game.has_wrapper_in_steam && (
+                        <Pill
+                          text="Wrapper Bypassed in Steam"
+                          bg="rgba(245, 158, 11, 0.20)"
+                          border="rgba(251, 191, 36, 0.60)"
+                          color="#fde68a"
+                        />
+                      )}
+
                       {game.has_custom_options && (
                         <Pill
                           text="Custom Options Saved"
@@ -658,6 +693,27 @@ export const GameManagerView: FC<GameManagerViewProps> = ({ onBack }) => {
                       </div>
                     )}
 
+                    {game.supported && !game.enabled && game.has_wrapper_in_steam && (
+                      <div style={{ marginTop: "6px" }}>
+                        <ButtonItem
+                          layout="below"
+                          disabled={isBusy}
+                          onClick={() => void handleToggleGame(game, false)}
+                        >
+                          <div
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              gap: "6px",
+                              color: "#fde68a",
+                            }}
+                          >
+                            <FaUndo /> Remove Stale Wrapper from Steam
+                          </div>
+                        </ButtonItem>
+                      </div>
+                    )}
+
                     {showLaunchDetails && <LaunchOptionsPreview game={game} />}
                   </div>
                 </PanelSectionRow>
@@ -666,18 +722,18 @@ export const GameManagerView: FC<GameManagerViewProps> = ({ onBack }) => {
           })
         )}
 
-        {counts.enabled > 0 && (
+        {(counts.enabled > 0 || staleBypassedCount > 0) && (
           <PanelSectionRow>
             <ButtonItem
               layout="below"
-              disabled={busyAppId !== null}
+              disabled={anyBusy}
               onClick={() => void handleDisableAll()}
             >
               <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
                 <FaUndo />{" "}
-                {busyAppId === "__all__"
+                {bulkBusy === "__all__"
                   ? "Restoring Original Launch Options…"
-                  : `Disable All & Restore Original Options (${counts.enabled})`}
+                  : `Disable All & Restore Original Options (${counts.enabled + staleBypassedCount})`}
               </div>
             </ButtonItem>
           </PanelSectionRow>

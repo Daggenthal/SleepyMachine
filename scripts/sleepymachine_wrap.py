@@ -89,6 +89,41 @@ def _append_wrap_log(app_id: str, msg: str) -> None:
         pass
 
 
+def _is_explicitly_disabled_in_ledger(
+    app_id: str,
+    ledger_path: Optional[Path] = None,
+) -> bool:
+    """Return True if SleepyMachine's persistent ledger explicitly marks `app_id` as disabled.
+
+    Guarantees that once a user toggles a game OFF in SleepyMachine, launching it in Steam
+    immediately bypasses the wrapper even if Steam's async `SetAppLaunchOptions("")` lagged,
+    failed, or Steam reverted `localconfig.vdf` after a reboot.
+    """
+    if not app_id or app_id == "0" or os.environ.get("SQR_IGNORE_LEDGER") == "1":
+        return False
+    if ledger_path is None:
+        store_dir = Path(
+            os.environ.get(
+                "STEAM_QUICK_RESUME_STORE",
+                str(Path.home() / ".local" / "share" / "steam-quick-resume" / "snapshots"),
+            )
+        )
+        ledger_path = store_dir.parent / "managed_launch_options.json"
+    if not ledger_path.is_file():
+        return False
+    try:
+        raw = json.loads(ledger_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(raw, dict):
+        return False
+    records = raw.get("records")
+    if not isinstance(records, dict):
+        return False
+    rec = records.get(str(app_id))
+    return isinstance(rec, dict) and rec.get("enabled") is False
+
+
 def _read_proton_expected_prefix_version(proton_script: Path) -> Optional[str]:
     try:
         with proton_script.open("r", encoding="utf-8", errors="ignore") as f:
@@ -254,6 +289,18 @@ def _serve_session(spec_path: Path) -> int:
     # Preserve Steam's launch env (DISPLAY, WAYLAND_DISPLAY, GAMESCOPE_WAYLAND_DISPLAY,
     # XAUTHORITY, Steam Overlay LD_PRELOAD, Steam Input, Proton, etc.) BEFORE constructing
     # CriuGameSession so GameProxyBundle binds to Steam's exact upstream display!
+    # Clear any stale `systemd --user` display/overlay variables that were NOT present in
+    # Steam's launch environment (e.g. leftover Desktop DISPLAY when switching to Gaming Mode).
+    for stale_k in (
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "GAMESCOPE_WAYLAND_DISPLAY",
+        "XAUTHORITY",
+        "ENABLE_GAMESCOPE_WSI",
+        "ENABLE_VK_LAYER_VALVE_steam_overlay_1",
+    ):
+        if stale_k not in extra_env:
+            os.environ.pop(stale_k, None)
     for k, v in extra_env.items():
         os.environ[k] = v
 
@@ -287,6 +334,14 @@ def _serve_session(spec_path: Path) -> int:
             os.environ["DISABLE_GAMESCOPE_WSI"] = "1"
             os.environ.pop("ENABLE_GAMESCOPE_WSI", None)
 
+        # Disable Steam's Vulkan overlay implicit layer for ALL CRIU-wrapped games (Native Linux
+        # AND Proton): inside an isolated PID namespace, `steamoverlayvulkanlayer.so` crashes with
+        # SIGSEGV (null deref at offset 0x230 during Vulkan init/present) when stacked with
+        # `VK_LAYER_STEAM_QUICK_RESUME`.
+        if os.environ.get("SQR_KEEP_STEAM_VK_OVERLAY") != "1":
+            os.environ["DISABLE_VK_LAYER_VALVE_steam_overlay_1"] = "1"
+            os.environ.pop("ENABLE_VK_LAYER_VALVE_steam_overlay_1", None)
+
         launch_cmd, is_proton = _unwrap_for_criu(cmd)
         if is_proton:
             # CRIU natively checkpoints fsync (futex/shm) & esync (eventfd), but Linux 6.14+
@@ -302,9 +357,6 @@ def _serve_session(spec_path: Path) -> int:
             # CRIU cannot dump; returning EPERM via libsqr_steam_shim makes Wine fall back
             # cleanly to standard mprotect/SIGSEGV write-watches (100% CRIU-compatible).
             os.environ.setdefault("SQR_DISABLE_USERFAULTFD", "1")
-            # Steam's Vulkan overlay layer disables its own IPC across PID namespaces and
-            # crashes inside vkQueuePresentKHR when stacked below our layer on host Proton.
-            os.environ.setdefault("DISABLE_VK_LAYER_VALVE_steam_overlay_1", "1")
             # Route any Wine helper (explorer.exe / xalia.exe) or OpenGL Windows game through
             # Mesa Zink -> Vulkan so ALL /dev/dri/renderD* fds & VMAs are tracked and closed
             # cleanly on FREEZE (DXVK/VKD3D-Proton already use Vulkan directly at zero cost).
@@ -480,6 +532,15 @@ def main() -> int:
     app_id = os.environ.get("SteamAppId") or os.environ.get("SteamGameId") or "0"
     install_dir = Path(os.environ.get("STEAM_COMPAT_INSTALL_PATH") or str(cwd))
     title = install_dir.name if install_dir.name and str(install_dir) != "/" else Path(cmd[0]).name
+
+    # 0. Explicit Ledger Disable Bypass — if the user toggled this game OFF in SleepyMachine,
+    #    launch `%command%` completely untouched even if Steam still holds a stale wrapper string!
+    if _is_explicitly_disabled_in_ledger(app_id):
+        _append_wrap_log(
+            app_id,
+            f"Bypassing wrapper for {title} (AppID {app_id}): explicitly disabled in SleepyMachine ledger.",
+        )
+        return _exec_untouched(cmd)
 
     # 1. Mandatory Anti-Cheat Guardrail — never hook protected multiplayer titles
     guard = AntiCheatGuard()

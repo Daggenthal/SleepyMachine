@@ -565,3 +565,19 @@ After diagnosing the first real-world **Unreal Engine 5.3 + DirectX 12 (`DragonS
   3. **Gamescope resume (`DISABLE_GAMESCOPE_WSI=1`):** Verify `TurretGirls` & `Stardew Valley` resume cleanly without hanging in `Gamescope WSI`, with live video/audio/input and window focus.
   4. **On-page `Play` → `🌙 Resume` & Library badges (`SP` window fix):** Verify the Game Details page relabels `Play` to `🌙 Resume` with cyan glow + suspended pill, and Library/Home tiles show `🌙 Suspended`.
   5. **In-Decky Log Viewer:** Open **View, Copy & Export Logs** in QAM to confirm live log browsing, error filter, clipboard copy, and Desktop report export.
+
+---
+
+## Latest Milestone (2026-12-24 — Disable Persistence, Native Vulkan Overlay Crash Fix & Startup-Hang Watchdog)
+
+- **Disable Persistence & Wrapper Bypass (`sleepymachine_wrap.py`, `steam_library.py`, `steamLaunchOptions.ts`, `GameManagerView.tsx`, `decky_plugin/main.py`):**
+  - Added `_is_explicitly_disabled_in_ledger()` in `scripts/sleepymachine_wrap.py` so any game marked `enabled: false` in `managed_launch_options.json` immediately bypasses SleepyMachine and launches untouched even if Steam's async `SetAppLaunchOptions("")` lagged, failed, or Steam reverted `localconfig.vdf`.
+  - Updated `SteamLibraryScanner.scan_installed_games()` to honor `rec.enabled == False` while preserving `has_wrapper_in_steam=True` so Decky UI shows a `"Wrapper Bypassed in Steam"` pill + 1-click **"Remove Stale Wrapper from Steam"** button.
+  - Added `applyAndVerifySteamLaunchOptions()` (polls `RegisterForAppDetails` with retry), replaced single `busyAppId` with per-game `busyAppIds` + `bulkBusy` so rapid toggles never drop clicks, stopped rolling back disables on Steam IPC lag, and added `decky-backend.log` audit logging for enable/disable/rollback calls.
+- **Native Linux Vulkan Overlay Crash Fix (`sleepymachine_wrap.py`):**
+  - Root-caused and reproduced deterministic `SIGSEGV` in `steamoverlayvulkanlayer.so` (offset `0x230`) on native Linux Vulkan games (e.g., Godot 4 `Pathogenic`): `DISABLE_VK_LAYER_VALVE_steam_overlay_1=1` was previously only set inside `if is_proton:`.
+  - Moved `DISABLE_VK_LAYER_VALVE_steam_overlay_1=1` + `pop("ENABLE_VK_LAYER_VALVE_steam_overlay_1")` to apply to ALL CRIU-wrapped games (Native Linux and Proton) and cleared stale `systemd --user` display/overlay env keys absent from Steam's launch env.
+- **Proxy Hardening & Startup-Hang Diagnostics (`x11_protocol.py`, `pulse_protocol.py`, `criu_session.py`, `decky_plugin/main.py`):**
+  - Guarded X11 & PulseAudio same-boot observer hooks (`_observe_c2u_locked` / `_observe_u2c_locked`) with `try/except Exception` so malformed or unexpected packets can never kill a proxy thread or block raw forwarding.
+  - Added a 60s startup watch window in `CriuGameSession.launch()`, automatic `refresh_primary_layer_socket()` when `sc == 0` (preventing monitoring from staying stuck on `explorer.exe`), and automatic `sc=0` startup-hang detection (`0` X11/Pulse activity + `< 2%` tree CPU for `>= 12s`) that captures `gdb` backtraces on the heaviest game process into persistent logs and diagnostic reports (`max_lines=220`).
+- **Verification:** `94` Python unit tests (`93` passed, `1` sandbox-skipped `unshare`), `decky_plugin` frontend built cleanly (`npm run build`), and `dist/SleepyMachine-decky.zip` repackaged.

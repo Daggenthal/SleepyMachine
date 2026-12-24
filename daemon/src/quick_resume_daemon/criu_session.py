@@ -843,6 +843,7 @@ class CriuGameSession:
         self._live_thread: Optional[threading.Thread] = None
         self._live_poll_lock = threading.Lock()
         self._post_resume_watch_until: float = 0.0
+        self._startup_watch_until: float = 0.0
         self._last_stall_diag_ts: float = 0.0
         self.last_slot_raw_bytes: int = 0
         self.last_slot_compressed_bytes: int = 0
@@ -1241,6 +1242,44 @@ class CriuGameSession:
                 continue
         return (len(pids), round(total_kb / 1024.0, 1))
 
+    def _get_tree_cpu_ticks(self) -> int:
+        if self.pid <= 0:
+            return 0
+        total_ticks = 0
+        for p in _collect_tree_pids(self.pid, include_ns_pids=False):
+            try:
+                raw = Path(f"/proc/{p}/stat").read_text(encoding="utf-8", errors="ignore")
+                rparen = raw.rfind(")")
+                if rparen < 0:
+                    continue
+                fields = raw[rparen + 2 :].split()
+                # After ')': field[0]=state, ..., field[11]=utime, field[12]=stime
+                if len(fields) > 12:
+                    total_ticks += int(fields[11]) + int(fields[12])
+            except (OSError, ValueError):
+                continue
+        return total_ticks
+
+    def _find_heaviest_tree_pid(self) -> int:
+        if self.pid <= 0:
+            return 0
+        best_pid = self.pid
+        best_rss = -1
+        for p in _collect_tree_pids(self.pid, include_ns_pids=False):
+            try:
+                for ln in Path(f"/proc/{p}/status").read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if ln.startswith("VmRSS:"):
+                        parts = ln.split()
+                        if len(parts) >= 2 and parts[1].isdigit():
+                            rss = int(parts[1])
+                            if rss > best_rss:
+                                best_rss = rss
+                                best_pid = p
+                        break
+            except OSError:
+                continue
+        return best_pid
+
     def _snapshot_proxy_bytes(self) -> Dict[str, tuple[int, int]]:
         totals: Dict[str, tuple[int, int]] = {}
         for name, prx in self.bundle.proxies.items():
@@ -1276,6 +1315,10 @@ class CriuGameSession:
         stem = self.ipc_socket.stem
         if stem.startswith("layer-") and stem[6:].isdigit():
             diag_pid = self._resolve_ns_pid_to_host_pid(int(stem[6:]))
+        if reason.startswith("startup hang"):
+            heaviest = self._find_heaviest_tree_pid()
+            if heaviest > 0:
+                diag_pid = heaviest
 
         px_str = ", ".join(
             f"{k}(c2u=+{c}B u2c=+{u}B)"
@@ -1337,19 +1380,31 @@ class CriuGameSession:
 
         def _monitor_loop() -> None:
             prev_presents: Optional[int] = None
+            prev_cpu_ticks: Optional[int] = None
             prev_ts = time.monotonic()
             prev_px = self._snapshot_proxy_bytes()
             zero_frame_secs = 0.0
+            startup_stall_secs = 0.0
+            try:
+                clk_tck = float(os.sysconf("SC_CLK_TCK") or 100)
+            except (AttributeError, ValueError, OSError):
+                clk_tck = 100.0
 
             while not stop_ev.is_set():
                 stop_ev.wait(2.0)
                 if stop_ev.is_set():
                     break
                 now = time.monotonic()
-                watching = self.live_logging or (now < self._post_resume_watch_until)
+                watching = (
+                    self.live_logging
+                    or (now < self._post_resume_watch_until)
+                    or (now < self._startup_watch_until)
+                )
                 if not watching or self.state != "RUNNING" or self.pid <= 0:
                     prev_presents = None
+                    prev_cpu_ticks = None
                     zero_frame_secs = 0.0
+                    startup_stall_secs = 0.0
                     prev_ts = now
                     continue
 
@@ -1357,7 +1412,9 @@ class CriuGameSession:
                     # Double-check state under lock so we NEVER poll layer IPC during SUSPENDING/CRIU dump!
                     if self.state != "RUNNING" or self.pid <= 0:
                         prev_presents = None
+                        prev_cpu_ticks = None
                         zero_frame_secs = 0.0
+                        startup_stall_secs = 0.0
                         continue
                     dt = max(0.1, now - prev_ts)
                     prev_ts = now
@@ -1376,6 +1433,21 @@ class CriuGameSession:
                     except OSError:
                         pass
 
+                    # Multi-process Proton games often register Wine's `explorer.exe` first
+                    # (`sc=0`) before the real game executable opens its own layer socket.
+                    # Re-select the primary socket whenever `sc == 0` so telemetry & stall
+                    # diagnostics always target the real game process!
+                    if layer_st is None or layer_st.tracked_swapchains == 0:
+                        prev_sock = self.ipc_socket
+                        new_sock = self.refresh_primary_layer_socket()
+                        if new_sock != prev_sock or layer_st is None:
+                            try:
+                                resp2 = LayerIpcClient(self.ipc_socket, timeout_seconds=1.0).get_status()
+                                if resp2.layer_status is not None:
+                                    layer_st = resp2.layer_status
+                            except OSError:
+                                pass
+
                     if layer_st is None:
                         if self.live_logging:
                             self._live_log(
@@ -1388,6 +1460,13 @@ class CriuGameSession:
                     prev_presents = cur_pres
                     fps = d_pres / dt
                     proc_cnt, rss_mib = self._get_tree_rss_mib()
+                    cur_cpu_ticks = self._get_tree_cpu_ticks()
+                    cpu_pct = (
+                        0.0
+                        if prev_cpu_ticks is None
+                        else (max(0, cur_cpu_ticks - prev_cpu_ticks) / clk_tck) / dt * 100.0
+                    )
+                    prev_cpu_ticks = cur_cpu_ticks
                     vram_mib = round(int(layer_st.tracked_vram_bytes) / (1024 * 1024), 1)
 
                     pulse_c, pulse_u = px_deltas.get("pulse", (0, 0))
@@ -1395,16 +1474,24 @@ class CriuGameSession:
                     steam_c, steam_u = px_deltas.get("steam", (0, 0))
                     audio_active = (pulse_c + pulse_u) > 0
 
+                    if cur_pres > 0:
+                        self._startup_watch_until = 0.0
+                        startup_stall_secs = 0.0
+                        if self.last_error.startswith("Startup hang detected"):
+                            self.last_error = ""
+
                     if self.live_logging:
                         self._live_log(
                             f"[LIVE] state={self.state} fps={fps:.1f} pres={cur_pres}(+{d_pres}) "
                             f"sc={layer_st.tracked_swapchains} vram={vram_mib}MiB rss={rss_mib}MiB "
-                            f"procs={proc_cnt} drm_fds={layer_st.open_drm_fds} "
+                            f"cpu={cpu_pct:.1f}% procs={proc_cnt} drm_fds={layer_st.open_drm_fds} "
+                            f"sock={self.ipc_socket.name} "
                             f"x11=(+{x11_c}/+{x11_u}B) pulse=(+{pulse_c}/+{pulse_u}B) steam=(+{steam_c}/+{steam_u}B)"
                         )
 
                     if layer_st.tracked_swapchains > 0 and d_pres == 0:
                         zero_frame_secs += dt
+                        startup_stall_secs = 0.0
                         if zero_frame_secs >= 5.0:
                             reason = (
                                 f"0 frames for {zero_frame_secs:.0f}s while audio active (pulse +{pulse_c + pulse_u}B)"
@@ -1412,8 +1499,28 @@ class CriuGameSession:
                                 else f"0 frames for {zero_frame_secs:.0f}s (x11 +{x11_c + x11_u}B)"
                             )
                             self._capture_live_stall_diag(reason, px_deltas)
+                    elif (
+                        layer_st.tracked_swapchains == 0
+                        and cur_pres == 0
+                        and (x11_c + x11_u) == 0
+                        and (pulse_c + pulse_u) == 0
+                        and cpu_pct < 2.0
+                    ):
+                        zero_frame_secs = 0.0
+                        startup_stall_secs += dt
+                        if startup_stall_secs >= 12.0:
+                            reason = (
+                                f"startup hang before swapchain (sc=0, cpu={cpu_pct:.1f}%, "
+                                f"0 X11/Pulse activity for {startup_stall_secs:.0f}s)"
+                            )
+                            self._capture_live_stall_diag(reason, px_deltas)
+                            if not self.last_error:
+                                self.last_error = (
+                                    f"Startup hang detected ({reason}); thread backtraces saved to SleepyMachine logs."
+                                )
                     else:
                         zero_frame_secs = 0.0
+                        startup_stall_secs = 0.0
 
         t = threading.Thread(target=_monitor_loop, name=f"LiveLog-{self.app_id}", daemon=True)
         self._live_thread = t
@@ -1607,6 +1714,8 @@ class CriuGameSession:
                 primary_sock = self.refresh_primary_layer_socket()
                 st_obj = dict(live).get(primary_sock) or live[0][1]
                 self.state = "RUNNING"
+                self._startup_watch_until = time.monotonic() + 60.0
+                self._ensure_live_monitor_started()
                 self._log(
                     f"Connected to {self.title} layer IPC (host PID {self.pid}, ns PID {st_obj.pid}, sock={primary_sock.name})"
                 )

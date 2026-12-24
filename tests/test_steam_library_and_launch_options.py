@@ -342,6 +342,171 @@ class TestSteamLibraryAndDeckyRPCs(unittest.TestCase):
         self.assertTrue(dis_cs2["ok"])
         self.assertEqual(dis_cs2["restored_launch_options"], "-novid")
 
+    def test_explicit_disable_in_ledger_stays_disabled_even_with_stale_steam_wrapper(self) -> None:
+        en = asyncio.run(self.plugin.prepare_enable_game("413150", "", "Stardew Valley"))
+        self.assertTrue(en["ok"])
+        wrapped = en["after_launch_options"]
+
+        dis = asyncio.run(self.plugin.prepare_disable_game("413150", wrapped, "Stardew Valley"))
+        self.assertTrue(dis["ok"])
+
+        # Simulate Steam lagging or reverting localconfig so Steam still reports the wrapper
+        scan = asyncio.run(
+            self.plugin.get_installed_games(
+                force_rescan=True,
+                live_launch_options={"413150": wrapped},
+            )
+        )
+        stardew = next(g for g in scan["games"] if g["app_id"] == "413150")
+        self.assertFalse(stardew["enabled"])
+        self.assertTrue(stardew["has_wrapper_in_steam"])
+
+
+class TestWrapperBypassOverlayAndProxyHardening(unittest.TestCase):
+    @staticmethod
+    def _load_wrap_module():
+        spec = importlib.util.spec_from_file_location(
+            "sleepymachine_wrap_test_mod", ROOT / "scripts" / "sleepymachine_wrap.py"
+        )
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_wrapper_ledger_bypass_helper(self) -> None:
+        wrap_mod = self._load_wrap_module()
+        with tempfile.TemporaryDirectory() as td:
+            ledger = Path(td) / "managed_launch_options.json"
+            self.assertFalse(wrap_mod._is_explicitly_disabled_in_ledger("1374490", ledger))
+
+            ledger.write_text(
+                '{"records": {"1374490": {"enabled": false}, "413150": {"enabled": true}}}',
+                encoding="utf-8",
+            )
+            self.assertTrue(wrap_mod._is_explicitly_disabled_in_ledger("1374490", ledger))
+            self.assertFalse(wrap_mod._is_explicitly_disabled_in_ledger("413150", ledger))
+            self.assertFalse(wrap_mod._is_explicitly_disabled_in_ledger("999999", ledger))
+            self.assertFalse(wrap_mod._is_explicitly_disabled_in_ledger("0", ledger))
+
+    def test_serve_session_disables_steam_vk_overlay_for_native_linux_and_clears_stale_env(self) -> None:
+        import json
+        from unittest import mock
+
+        wrap_mod = self._load_wrap_module()
+        observed_env = {}
+
+        class _FakeSteamProxy:
+            _running = False
+            sentinel_pid = 0
+
+        class _FakeSession:
+            def __init__(self, **kwargs):
+                self.pid = 4242
+                self.steam_proxy = _FakeSteamProxy()
+                self.persistent_log_path = None
+
+            def launch(self, **kwargs):
+                observed_env.update(
+                    {
+                        "DISABLE_VK_LAYER_VALVE_steam_overlay_1": os.environ.get(
+                            "DISABLE_VK_LAYER_VALVE_steam_overlay_1"
+                        ),
+                        "ENABLE_VK_LAYER_VALVE_steam_overlay_1": os.environ.get(
+                            "ENABLE_VK_LAYER_VALVE_steam_overlay_1"
+                        ),
+                        "WAYLAND_DISPLAY": os.environ.get("WAYLAND_DISPLAY"),
+                        "DISPLAY": os.environ.get("DISPLAY"),
+                        "is_proton": kwargs.get("is_proton"),
+                    }
+                )
+                return 4242
+
+            def set_live_logging(self, enabled):
+                pass
+
+            def terminate(self):
+                pass
+
+        class _FakeServer:
+            def __init__(self, **kwargs):
+                self.sock_path = Path("/tmp/fake.sock")
+
+            def serve_forever(self):
+                return None
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            spec_file = td_p / "spec.json"
+            ready_file = td_p / "ready.json"
+            spec_file.write_text(
+                json.dumps(
+                    {
+                        "cmd": ["/usr/bin/true"],
+                        "cwd": td,
+                        "title": "Pathogenic",
+                        "app_id": "3808690",
+                        "use_zink": False,
+                        "ready_file": str(ready_file),
+                        "env": {
+                            "DISPLAY": ":1",
+                            "ENABLE_VK_LAYER_VALVE_steam_overlay_1": "1",
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            env_patch = {
+                "STEAM_QUICK_RESUME_STORE": str(td_p / "store"),
+                "WAYLAND_DISPLAY": "stale-desktop-wayland-0",
+                "ENABLE_VK_LAYER_VALVE_steam_overlay_1": "1",
+            }
+            with mock.patch.dict(os.environ, env_patch, clear=False):
+                os.environ.pop("DISABLE_VK_LAYER_VALVE_steam_overlay_1", None)
+                os.environ.pop("SQR_KEEP_STEAM_VK_OVERLAY", None)
+                with mock.patch.object(wrap_mod, "CriuGameSession", _FakeSession), mock.patch.object(
+                    wrap_mod, "CriuSessionServer", _FakeServer
+                ):
+                    rc = wrap_mod._serve_session(spec_file)
+
+        self.assertEqual(rc, 0)
+        self.assertFalse(observed_env["is_proton"])
+        self.assertEqual(observed_env["DISABLE_VK_LAYER_VALVE_steam_overlay_1"], "1")
+        self.assertIsNone(observed_env["ENABLE_VK_LAYER_VALVE_steam_overlay_1"])
+        self.assertIsNone(observed_env["WAYLAND_DISPLAY"])
+        self.assertEqual(observed_env["DISPLAY"], ":1")
+
+    def test_x11_and_pulse_proxies_forward_bytes_when_observer_raises(self) -> None:
+        import socket
+        from quick_resume_daemon.pulse_protocol import PulseProtocolProxy
+        from quick_resume_daemon.wayland_proxy import _ProxyChannel
+        from quick_resume_daemon.x11_protocol import X11ProtocolProxy
+
+        for cls in (X11ProtocolProxy, PulseProtocolProxy):
+            prx = cls(Path("/tmp/unused-up"), Path("/tmp/unused-listen"))
+            c_in, c_out = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+            u_in, u_out = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                for s in (c_in, c_out, u_in, u_out):
+                    s.setblocking(False)
+                prx._channels[1] = _ProxyChannel(channel_id=1, client_sock=c_out, upstream_sock=u_in)
+
+                def _boom(*_a, **_kw):
+                    raise ValueError("unexpected wire frame")
+
+                prx._observe_c2u_locked = _boom  # type: ignore[method-assign]
+                prx._observe_u2c_locked = _boom  # type: ignore[method-assign]
+
+                c_in.sendall(b"hello-upstream")
+                prx._handle_client_readable(1)
+                self.assertEqual(u_out.recv(64), b"hello-upstream")
+
+                u_out.sendall(b"hello-client")
+                prx._handle_upstream_readable(1)
+                self.assertEqual(c_in.recv(64), b"hello-client")
+            finally:
+                for s in (c_in, c_out, u_in, u_out):
+                    s.close()
+
 
 if __name__ == "__main__":
     unittest.main()

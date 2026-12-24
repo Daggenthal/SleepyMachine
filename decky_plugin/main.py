@@ -1249,7 +1249,11 @@ class Plugin:
                 continue
             seen_cats[cat] = seen_cats.get(cat, 0) + 1
             included_paths.add(str(entry["path"]))
-            tail = read_log_tail(Path(entry["path"]), max_lines=160 if cat in ("live", "live_game") else 120, only_errors=False)
+            tail = read_log_tail(
+                Path(entry["path"]),
+                max_lines=220 if cat in ("live", "live_game", "session") else 140,
+                only_errors=False,
+            )
             sections.append(f"\n--- LOG: {entry['name']} ({entry['size_bytes']} bytes, errors={tail['error_count']}) ---")
             sections.append(tail["text"])
 
@@ -1433,6 +1437,10 @@ class Plugin:
             current_launch_options=current_launch_options or "",
             wrapper_path=self._wrapper_path,
         )
+        self._dlog(
+            f"ENABLE game {rec.title} (AppID {aid}): before={rec.before_launch_options!r} "
+            f"after={rec.after_launch_options!r}"
+        )
         return {
             "ok": True,
             "app_id": aid,
@@ -1467,6 +1475,10 @@ class Plugin:
             app_id=aid,
             title=resolved_title,
             current_launch_options=current_launch_options or "",
+        )
+        self._dlog(
+            f"DISABLE game {rec.title} (AppID {aid}): cur={current_launch_options!r} "
+            f"restored={restored!r}"
         )
         return {
             "ok": True,
@@ -1503,6 +1515,10 @@ class Plugin:
                 updated_at=float(previous_record.get("updated_at", 0.0)),
             )
         self._launch_manager.restore_record_snapshot(aid, prev_obj)
+        self._dlog(
+            f"ROLLBACK launch record for AppID {aid}: restored_enabled="
+            f"{prev_obj.enabled if prev_obj is not None else None}"
+        )
         return True
 
     async def get_launch_options_ledger(self) -> Dict[str, Any]:
