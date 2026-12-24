@@ -770,10 +770,21 @@ def main() -> int:
                             _append_wrap_log(
                                 app_id,
                                 f"Cold-boot auto-resume failed for {cold_slot_id} ({cinfo.get('message')}); "
-                                "launching fresh session.",
+                                "discarding stale snapshot and launching fresh session.",
                             )
+                            try:
+                                store.discard_slot(cold_slot_id)
+                            except Exception:
+                                pass
                         break
                     time.sleep(0.1)
+                if sess_sock_path is None:
+                    # Also discard on timeout before falling back to a fresh instance so Decky
+                    # never displays a stale phantom snapshot after the fresh game exits.
+                    try:
+                        store.discard_slot(cold_slot_id)
+                    except Exception:
+                        pass
                 try:
                     cold_ready.unlink(missing_ok=True)
                 except OSError:

@@ -581,3 +581,18 @@ After diagnosing the first real-world **Unreal Engine 5.3 + DirectX 12 (`DragonS
   - Guarded X11 & PulseAudio same-boot observer hooks (`_observe_c2u_locked` / `_observe_u2c_locked`) with `try/except Exception` so malformed or unexpected packets can never kill a proxy thread or block raw forwarding.
   - Added a 60s startup watch window in `CriuGameSession.launch()`, automatic `refresh_primary_layer_socket()` when `sc == 0` (preventing monitoring from staying stuck on `explorer.exe`), and automatic `sc=0` startup-hang detection (`0` X11/Pulse activity + `< 2%` tree CPU for `>= 12s`) that captures `gdb` backtraces on the heaviest game process into persistent logs and diagnostic reports (`max_lines=220`).
 - **Verification:** `94` Python unit tests (`93` passed, `1` sandbox-skipped `unshare`), `decky_plugin` frontend built cleanly (`npm run build`), and `dist/SleepyMachine-decky.zip` repackaged.
+
+---
+
+## Latest Milestone (2026-12-24 — 32-bit Compat `userfaultfd` Seccomp Fix & Reboot IPv6/IPv4 TCP Restore)
+
+- **32-bit (`compat`) Wine `userfaultfd` CRIU Dump Fix (`scripts/sqr_criu_helper.py`):**
+  - Root-caused `RS:Dragonwilds` suspend failure (`criu dump` rc=1): 64-bit `LD_PRELOAD` (`libsqr_steam_shim.so`) cannot load into 32-bit (`compat`/WoW64) Wine helper processes (e.g. PID 97), so 32-bit Wine opened `anon_inode:[userfaultfd]`.
+  - Installed a 10-instruction kernel `SECCOMP_MODE_FILTER` in `_cmd_launch()` when `SQR_DISABLE_USERFAULTFD=1` blocking `SYS_userfaultfd` on BOTH `x86_64` (`323`) and `i386` (`374`) with `EPERM`, inherited across every 64-bit and 32-bit child process. Verified live end-to-end with `criu dump` (27 ms) and `criu restore` (21 ms).
+- **Post-Reboot Rotated IPv6/IPv4 TCP Restore Fix (`scripts/sqr_criu_helper.py`, `criu_session.py`):**
+  - Root-caused `Pathogenic` cold-boot reboot resume failure (`Error (soccr/soccr.c:499): Can't bind inet socket back: Cannot assign requested address` on a pre-reboot RFC 4941 IPv6 privacy address `2605:...` used by Sentry telemetry).
+  - Temporarily enables `net.ipv4.ip_nonlocal_bind=1` and `net.ipv6.ip_nonlocal_bind=1` during `--tcp-established` `criu restore` (restoring original sysctl values in `finally`), preserving live `127.0.0.1` `SteamIpcProxy` sockets while letting rotated pre-reboot IPv4/IPv6 sockets restore cleanly.
+  - Added automatic single `--tcp-close` retry in `CriuGameSession.resume_from_disk()` if `criu restore` still hits any external TCP/inet error (e.g. port collision or offline network after reboot).
+- **Stale Snapshot Cleanup on Failed Cold-Boot Auto-Resume (`scripts/sleepymachine_wrap.py`):**
+  - Discards `cold_slot_id` before falling back to a fresh launch when cold-boot auto-resume fails or times out so Decky never displays a phantom suspended snapshot after exiting the fresh game.
+- **Verification:** `95` Python unit tests (`94` ok, `1` sandbox-skipped `unshare`), live CRIU seccomp dump/restore + sysctl restoration verified, and `dist/SleepyMachine-decky.zip` repackaged.

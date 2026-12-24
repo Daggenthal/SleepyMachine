@@ -115,6 +115,43 @@ def _find_game_host_pid_from_unshare(unshare_pid: int, timeout: float = 5.0) -> 
     return (reaper_pid, game_pid or 0)
 
 
+def _build_userfaultfd_seccomp_snippet() -> str:
+    """Return a compact Python snippet that installs a kernel SECCOMP_MODE_FILTER blocking
+    `SYS_userfaultfd` on BOTH x86_64 (323) and i386/compat (374) with EPERM.
+
+    64-bit `LD_PRELOAD` shims (`libsqr_steam_shim.so`) cannot load into 32-bit (`compat` /
+    WoW64) Wine helper processes, allowing 32-bit Wine tasks to open `anon_inode:[userfaultfd]`
+    and abort `criu dump`. A kernel seccomp filter is inherited across ALL 64-bit and 32-bit
+    descendants and cleanly checkpointed/restored by CRIU 4.2+.
+    """
+    return (
+        "\nimport ctypes as _c\n"
+        "class _F(_c.Structure): _fields_=[('c',_c.c_uint16),('t',_c.c_uint8),('f',_c.c_uint8),('k',_c.c_uint32)]\n"
+        "class _P(_c.Structure): _fields_=[('l',_c.c_uint16),('p',_c.POINTER(_F))]\n"
+        "_ins=[_F(0x20,0,0,4),_F(0x15,1,0,0xC000003E),_F(0x15,3,5,0x40000003),"
+        "_F(0x20,0,0,0),_F(0x15,4,3,323),_F(0x06,0,0,0x7FFF0000),"
+        "_F(0x20,0,0,0),_F(0x15,1,0,374),_F(0x06,0,0,0x7FFF0000),_F(0x06,0,0,0x00050001)]\n"
+        "_a=(_F*len(_ins))(*_ins)\n"
+        "_p=_P(len(_ins),_a)\n"
+        "libc.prctl(22, 2, _c.byref(_p), 0, 0)\n"
+    )
+
+
+def _read_sysctl(path: str) -> Optional[str]:
+    try:
+        return Path(path).read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
+        return None
+
+
+def _write_sysctl(path: str, value: str) -> bool:
+    try:
+        Path(path).write_text(f"{value}\n", encoding="utf-8")
+        return True
+    except OSError:
+        return False
+
+
 def _cmd_launch(args: argparse.Namespace) -> int:
     if os.geteuid() != 0:
         return _emit({"ok": False, "error": "launch requires root for unshare --mount --pid"}, 1)
@@ -153,6 +190,11 @@ def _cmd_launch(args: argparse.Namespace) -> int:
     # with --mount-proc so PID 1 = bash reaper and PID 2 = target game (marked PR_SET_CHILD_SUBREAPER
     # so Proton's wineserver, services.exe, and the Windows game .exe all reparent into --tree 2,
     # and given its own child CLONE_NEWIPC namespace so CRIU dumps/restores SysV shmem cleanly!).
+    seccomp_part = (
+        _build_userfaultfd_seccomp_snippet()
+        if child_env.get("SQR_DISABLE_USERFAULTFD") == "1"
+        else ""
+    )
     subreaper_trampoline = (
         "import ctypes, os, sys; "
         "uid, gid = sys.argv[1], sys.argv[2]; "
@@ -160,7 +202,8 @@ def _cmd_launch(args: argparse.Namespace) -> int:
         'libc = ctypes.CDLL("libc.so.6"); '
         "libc.prctl(36, 1, 0, 0, 0); "
         "libc.unshare(0x08000000); "
-        'os.execvp("setpriv", ["setpriv", f"--reuid={uid}", f"--regid={gid}", "--init-groups", "--", *sys.argv[3:]])'
+        + seccomp_part
+        + 'os.execvp("setpriv", ["setpriv", f"--reuid={uid}", f"--regid={gid}", "--init-groups", "--", *sys.argv[3:]])'
     )
     inner_pidns_script = (
         'workdir="$1"; logfile="$2"; uid="$3"; gid="$4"; meta="$5"; tramp="$6"; shift 6; '
@@ -556,8 +599,23 @@ def _cmd_restore(args: argparse.Namespace) -> int:
     inherit_args: List[str] = []
     status_file = Path(tempfile.mktemp(prefix="sqr-restore-rc-", dir="/tmp"))
     stderr_file = Path(tempfile.mktemp(prefix="sqr-restore-err-", dir="/tmp"))
+    saved_nonlocal_sysctls: List[tuple[str, str]] = []
 
     try:
+        # Temporarily enable IPv4/IPv6 ip_nonlocal_bind during `--tcp-established` restore so
+        # dead pre-reboot internet sockets (e.g. rotated RFC 4941 IPv6 privacy addresses or
+        # changed Wi-Fi DHCP IPs) don't abort `soccr` with EADDRNOTAVAIL while preserving
+        # live `127.0.0.1` SteamIpcProxy TCP sockets!
+        if not getattr(args, "tcp_close", False):
+            for spath in (
+                "/proc/sys/net/ipv4/ip_nonlocal_bind",
+                "/proc/sys/net/ipv6/ip_nonlocal_bind",
+            ):
+                orig_val = _read_sysctl(spath)
+                if orig_val is not None and orig_val != "1":
+                    if _write_sysctl(spath, "1"):
+                        saved_nonlocal_sysctls.append((spath, orig_val))
+
         if args.fd_handoff:
             inodes, received_fds = receive_handoff_fds(Path(args.fd_handoff))
             for ino, fd in zip(inodes, received_fds):
@@ -705,6 +763,8 @@ def _cmd_restore(args: argparse.Namespace) -> int:
         if rc == 0:
             reaper_host_pid, restored_host_pid = _find_game_host_pid_from_unshare(proc.pid, timeout=5.0)
     finally:
+        for spath, orig_val in saved_nonlocal_sysctls:
+            _write_sysctl(spath, orig_val)
         for fd in received_fds:
             try:
                 os.close(fd)

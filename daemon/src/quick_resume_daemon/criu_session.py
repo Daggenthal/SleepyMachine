@@ -2837,14 +2837,10 @@ class CriuGameSession:
             empty_plugins_dir = images_dir.parent / "empty_plugins"
             empty_plugins_dir.mkdir(parents=True, exist_ok=True)
 
-        # 2. Prepare exact 1-to-1 socketpairs (preserving O_NONBLOCK!) & start SCM_RIGHTS fd handoff server
-        inode_to_sock, _criu_args, _pass_fds = self.bundle.prepare_restore_inherit_fds(
-            allowed_inodes=self.dumped_inodes if self.dumped_inodes else None,
-            nonblock_inodes=self.dumped_nonblock_inodes,
-        )
-        handoff_path, handoff_thread = self.bundle.start_fd_handoff_server(inode_to_sock)
-
-        # 3. Compute exact CLONE_NEWTIME clock offsets (both CLOCK_MONOTONIC & CLOCK_BOOTTIME for system sleep!)
+        # 2-4. Compute exact CLONE_NEWTIME clock offsets and run privileged `criu restore`
+        #      with exact `--inherit-fd fd[N]:socket:[INO]`. If an external TCP/inet socket
+        #      still fails restore (e.g., port collision or offline network after reboot),
+        #      automatically retry once with `--tcp-close`!
         if os.environ.get("SQR_OFFSET_ZERO") == "1":
             offset_sec = 0
             boottime_offset_sec = 0
@@ -2856,25 +2852,65 @@ class CriuGameSession:
             offset_sec = offset.monotonic_offset_sec if offset.monotonic_offset_sec != 0 else -1
             boottime_offset_sec = offset.boottime_offset_sec if offset.boottime_offset_sec != 0 else offset_sec
 
-        # 4. Run privileged `criu restore` with exact `--inherit-fd fd[N]:socket:[INO]`
-        restore_args = [
-            "restore",
-            "--images-dir", str(images_dir),
-            "--empty-plugins-dir", str(empty_plugins_dir),
-            "--offset-sec", str(offset_sec),
-            "--boottime-offset-sec", str(boottime_offset_sec),
-            "--ns-pid", str(self.ns_pid),
-            "--fd-handoff", str(handoff_path),
-            "--chown-uid", str(self.uid),
-            "--chown-gid", str(self.gid),
-        ]
-        if self.had_unproxied_sockets:
-            restore_args.append("--ext-unix-sk")
-        if self.used_tcp_close_fallback:
-            restore_args.append("--tcp-close")
-        restore_res = self.runner.run(restore_args, timeout=120.0)
-        handoff_thread.join(timeout=3.0)
-        slot.timings.criu_restore_ms = float(restore_res.get("criu_restore_ms", 0.0))
+        use_tcp_close = bool(self.used_tcp_close_fallback)
+        restore_res: Dict[str, Any] = {}
+        for restore_attempt in (1, 2):
+            inode_to_sock, _criu_args, _pass_fds = self.bundle.prepare_restore_inherit_fds(
+                allowed_inodes=self.dumped_inodes if self.dumped_inodes else None,
+                nonblock_inodes=self.dumped_nonblock_inodes,
+            )
+            handoff_path, handoff_thread = self.bundle.start_fd_handoff_server(inode_to_sock)
+
+            restore_args = [
+                "restore",
+                "--images-dir", str(images_dir),
+                "--empty-plugins-dir", str(empty_plugins_dir),
+                "--offset-sec", str(offset_sec),
+                "--boottime-offset-sec", str(boottime_offset_sec),
+                "--ns-pid", str(self.ns_pid),
+                "--fd-handoff", str(handoff_path),
+                "--chown-uid", str(self.uid),
+                "--chown-gid", str(self.gid),
+            ]
+            if self.had_unproxied_sockets:
+                restore_args.append("--ext-unix-sk")
+            if use_tcp_close:
+                restore_args.append("--tcp-close")
+            restore_res = self.runner.run(restore_args, timeout=120.0)
+            handoff_thread.join(timeout=3.0)
+            slot.timings.criu_restore_ms = float(restore_res.get("criu_restore_ms", 0.0))
+
+            if restore_res.get("ok"):
+                if use_tcp_close and not self.used_tcp_close_fallback:
+                    self.used_tcp_close_fallback = True
+                    self._log("CRIU restore succeeded on retry using --tcp-close fallback.")
+                break
+
+            err_probe = str(
+                restore_res.get("restore_log_errors")
+                or restore_res.get("stderr")
+                or restore_res.get("error")
+                or ""
+            )
+            is_inet_tcp_err = any(
+                tok in err_probe
+                for tok in (
+                    "soccr",
+                    "sk-inet.c",
+                    "sk-tcp.c",
+                    "Can't bind inet socket",
+                    "Cannot assign requested address",
+                    "Address already in use",
+                    "Network is unreachable",
+                )
+            )
+            if restore_attempt == 1 and not use_tcp_close and is_inet_tcp_err:
+                self._log(
+                    "CRIU restore hit external TCP/inet socket error — retrying once with --tcp-close fallback…"
+                )
+                use_tcp_close = True
+                continue
+            break
 
         if not restore_res.get("ok"):
             err_detail = str(

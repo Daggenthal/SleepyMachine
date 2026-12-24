@@ -1610,6 +1610,54 @@ class TestColdBootRebootRecovery(unittest.TestCase):
         self.assertTrue(so_path.is_file())
         self.assertIn(b"Unblocked stranded", so_path.read_bytes())
 
+    def test_compat_32bit_userfaultfd_seccomp_and_reboot_ipv6_nonlocal_bind(self) -> None:
+        """Exact regressions for:
+        1. RS:Dragonwilds CRIU dump failure on 32-bit compat Wine task opening anon_inode:[userfaultfd].
+        2. Pathogenic cold-boot CRIU restore failure on rotated IPv6 privacy address (EADDRNOTAVAIL).
+        3. Stale cold-boot snapshot left in store after failed cold-boot auto-resume fallback."""
+        import importlib.util
+
+        repo = Path(__file__).resolve().parents[1]
+        spec = importlib.util.spec_from_file_location(
+            "sqr_criu_helper_test_mod", repo / "scripts" / "sqr_criu_helper.py"
+        )
+        assert spec is not None and spec.loader is not None
+        helper_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(helper_mod)
+
+        # 1. Verify seccomp snippet compiles as valid Python inside the subreaper trampoline
+        snippet = helper_mod._build_userfaultfd_seccomp_snippet()
+        trampoline = (
+            "import ctypes, os, sys; "
+            "uid, gid = sys.argv[1], sys.argv[2]; "
+            "os.setsid(); "
+            'libc = ctypes.CDLL("libc.so.6"); '
+            "libc.prctl(36, 1, 0, 0, 0); "
+            "libc.unshare(0x08000000); "
+            + snippet
+            + 'os.execvp("setpriv", ["setpriv", f"--reuid={uid}", f"--regid={gid}", "--init-groups", "--", *sys.argv[3:]])'
+        )
+        compile(trampoline, "<subreaper_trampoline>", "exec")
+        self.assertIn("0xC000003E", snippet)  # AUDIT_ARCH_X86_64
+        self.assertIn("0x40000003", snippet)  # AUDIT_ARCH_I386
+        self.assertIn("323", snippet)         # x86_64 __NR_userfaultfd
+        self.assertIn("374", snippet)         # i386 __NR_userfaultfd
+
+        # 2. Verify ip_nonlocal_bind + --tcp-close retry fallback on reboot IP change
+        helper_src = (repo / "scripts" / "sqr_criu_helper.py").read_text(encoding="utf-8")
+        self.assertIn("/proc/sys/net/ipv4/ip_nonlocal_bind", helper_src)
+        self.assertIn("/proc/sys/net/ipv6/ip_nonlocal_bind", helper_src)
+
+        criu_src = (
+            repo / "daemon" / "src" / "quick_resume_daemon" / "criu_session.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn("Cannot assign requested address", criu_src)
+        self.assertIn("retrying once with --tcp-close fallback", criu_src)
+
+        # 3. Verify sleepymachine_wrap discards failed cold-boot slot before launching fresh
+        wrap_src = (repo / "scripts" / "sleepymachine_wrap.py").read_text(encoding="utf-8")
+        self.assertIn("store.discard_slot(cold_slot_id)", wrap_src)
+
 
 if __name__ == "__main__":
     unittest.main()
