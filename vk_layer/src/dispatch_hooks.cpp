@@ -14,6 +14,7 @@
 #include <limits.h>
 #include <shared_mutex>
 #include <sys/mman.h>
+#include <thread>
 #include <unistd.h>
 
 namespace sqr {
@@ -613,8 +614,13 @@ void LayerRuntime::populate_device_dispatch(
     dt.DestroySemaphore = reinterpret_cast<PFN_vkDestroySemaphore>(load("vkDestroySemaphore"));
     dt.CreateQueryPool = reinterpret_cast<PFN_vkCreateQueryPool>(load("vkCreateQueryPool"));
     dt.DestroyQueryPool = reinterpret_cast<PFN_vkDestroyQueryPool>(load("vkDestroyQueryPool"));
+    dt.GetQueryPoolResults = reinterpret_cast<PFN_vkGetQueryPoolResults>(load("vkGetQueryPoolResults"));
     dt.CmdResetQueryPool = reinterpret_cast<PFN_vkCmdResetQueryPool>(load("vkCmdResetQueryPool"));
     dt.CmdWriteTimestamp = reinterpret_cast<PFN_vkCmdWriteTimestamp>(load("vkCmdWriteTimestamp"));
+    dt.CmdWriteTimestamp2 = reinterpret_cast<PFN_vkCmdWriteTimestamp2>(load("vkCmdWriteTimestamp2"));
+    if (!dt.CmdWriteTimestamp2) {
+        dt.CmdWriteTimestamp2 = reinterpret_cast<PFN_vkCmdWriteTimestamp2>(load("vkCmdWriteTimestamp2KHR"));
+    }
     dt.CmdBeginQuery = reinterpret_cast<PFN_vkCmdBeginQuery>(load("vkCmdBeginQuery"));
     dt.CmdEndQuery = reinterpret_cast<PFN_vkCmdEndQuery>(load("vkCmdEndQuery"));
     dt.CreateEvent = reinterpret_cast<PFN_vkCreateEvent>(load("vkCreateEvent"));
@@ -1440,6 +1446,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueueSubmit(
     std::vector<std::vector<VkPipelineStageFlags>> wait_stages(submitCount);
     std::vector<std::vector<VkCommandBuffer>> cmd_bufs(submitCount);
     std::vector<std::vector<VkSemaphore>> sig_sems(submitCount);
+    std::vector<RecordedQueryUse> all_dropped_queries;
     VkFence real_fence = VK_NULL_HANDLE;
 
     {
@@ -1516,6 +1523,11 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueueSubmit(
                 auto* wcb = unwrap_cmd(pSubmits[i].pCommandBuffers[j]);
                 if (!drop_entire_batch) {
                     cmd_bufs[i].push_back(wcb->real);
+                } else if (!wcb->recorded_queries.empty()) {
+                    all_dropped_queries.insert(
+                        all_dropped_queries.end(),
+                        wcb->recorded_queries.begin(),
+                        wcb->recorded_queries.end());
                 }
                 wcb->submitted_since_begin = true;
                 if ((wcb->begin_flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) ||
@@ -1546,6 +1558,9 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueueSubmit(
     }
 
     VkResult res = dev.dispatch.QueueSubmit(wq->real, submitCount, translated_submits.data(), real_fence);
+    if (res == VK_SUCCESS && !all_dropped_queries.empty()) {
+        complete_dropped_query_slots(dev, wq->real, wq->family_index, all_dropped_queries);
+    }
     auto& tel = LayerRuntime::instance().telemetry();
     tel.submits.fetch_add(1, std::memory_order_relaxed);
     tel.last_submit_res.store(static_cast<int32_t>(res), std::memory_order_relaxed);
@@ -1568,6 +1583,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueueSubmit2(
     std::vector<std::vector<VkSemaphoreSubmitInfo>> wait_infos(submitCount);
     std::vector<std::vector<VkCommandBufferSubmitInfo>> cb_infos(submitCount);
     std::vector<std::vector<VkSemaphoreSubmitInfo>> sig_infos(submitCount);
+    std::vector<RecordedQueryUse> all_dropped_queries;
     VkFence real_fence = VK_NULL_HANDLE;
 
     {
@@ -1642,6 +1658,11 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueueSubmit2(
                 if (!drop_entire_batch) {
                     ci.commandBuffer = wcb->real;
                     cb_infos[i].push_back(ci);
+                } else if (!wcb->recorded_queries.empty()) {
+                    all_dropped_queries.insert(
+                        all_dropped_queries.end(),
+                        wcb->recorded_queries.begin(),
+                        wcb->recorded_queries.end());
                 }
                 wcb->submitted_since_begin = true;
                 if ((wcb->begin_flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) ||
@@ -1673,6 +1694,9 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueueSubmit2(
     }
 
     VkResult res = dev.dispatch.QueueSubmit2(wq->real, submitCount, translated_submits.data(), real_fence);
+    if (res == VK_SUCCESS && !all_dropped_queries.empty()) {
+        complete_dropped_query_slots(dev, wq->real, wq->family_index, all_dropped_queries);
+    }
     auto& tel = LayerRuntime::instance().telemetry();
     tel.submits.fetch_add(1, std::memory_order_relaxed);
     tel.last_submit_res.store(static_cast<int32_t>(res), std::memory_order_relaxed);
@@ -4143,6 +4167,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkResetCommandPool(
                 cb->inside_render_pass = false;
                 cb->discard_until_reset = false;
                 cb->recorded_cmds.clear();
+                cb->recorded_queries.clear();
                 cb->replay_ops.clear();
             }
         }
@@ -4227,6 +4252,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkResetCommandBuffer(
     wcb->inside_render_pass = false;
     wcb->discard_until_reset = false;
     wcb->recorded_cmds.clear();
+    wcb->recorded_queries.clear();
     wcb->replay_ops.clear();
     return wcb->device_data->dispatch.ResetCommandBuffer(wcb->real, flags);
 }
@@ -4243,6 +4269,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkBeginCommandBuffer(
     wcb->inside_render_pass = false;
     wcb->discard_until_reset = false;
     wcb->recorded_cmds.clear();
+    wcb->recorded_queries.clear();
     wcb->replay_ops.clear();
     wcb->begin_flags = pBeginInfo ? pBeginInfo->flags : 0;
     // Record replayable streams for:
@@ -5391,9 +5418,213 @@ VKAPI_ATTR void VKAPI_CALL hook_vkDestroyQueryPool(
             real_h = it->second.real_handle;
             dev.query_pools.erase(it);
         }
+        dev.query_not_ready_since.clear();
     }
     if (!dev.torn_down_for_freeze && dev.dispatch.DestroyQueryPool) {
         dev.dispatch.DestroyQueryPool(wdev->real, real_h, pAllocator);
+    }
+}
+
+static uint64_t make_query_wait_key(VkQueryPool app_pool, uint32_t first_query) {
+    const uint64_t p = reinterpret_cast<uint64_t>(app_pool);
+    return (p * 0x9E3779B97F4A7C15ULL) ^ static_cast<uint64_t>(first_query);
+}
+
+static void fill_synthetic_available_query_results(
+    const VkQueryPoolCreateInfo& ci,
+    uint32_t queryCount,
+    size_t dataSize,
+    void* pData,
+    VkDeviceSize stride,
+    VkQueryResultFlags flags) {
+    if (!pData || dataSize == 0) {
+        return;
+    }
+    std::memset(pData, 0, dataSize);
+    if ((flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) == 0) {
+        return;
+    }
+    uint32_t value_elems = 1;
+    if (ci.queryType == VK_QUERY_TYPE_PIPELINE_STATISTICS) {
+        value_elems = static_cast<uint32_t>(__builtin_popcount(ci.pipelineStatistics));
+    } else if (ci.queryType == VK_QUERY_TYPE_TRANSFORM_FEEDBACK_STREAM_EXT) {
+        value_elems = 2;
+    }
+    const bool is_64 = (flags & VK_QUERY_RESULT_64_BIT) != 0;
+    const size_t elem_sz = is_64 ? sizeof(uint64_t) : sizeof(uint32_t);
+    const size_t avail_off = static_cast<size_t>(value_elems) * elem_sz;
+    const size_t eff_stride = (stride > 0) ? static_cast<size_t>(stride) : (avail_off + elem_sz);
+    auto* base = static_cast<uint8_t*>(pData);
+    for (uint32_t i = 0; i < queryCount; ++i) {
+        const size_t pos = static_cast<size_t>(i) * eff_stride + avail_off;
+        if (pos + elem_sz > dataSize) {
+            break;
+        }
+        if (is_64) {
+            const uint64_t one = 1;
+            std::memcpy(base + pos, &one, sizeof(one));
+        } else {
+            const uint32_t one = 1;
+            std::memcpy(base + pos, &one, sizeof(one));
+        }
+    }
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkGetQueryPoolResults(
+    VkDevice device, VkQueryPool queryPool, uint32_t firstQuery, uint32_t queryCount,
+    size_t dataSize, void* pData, VkDeviceSize stride, VkQueryResultFlags flags) {
+    auto* wdev = unwrap_dev(device);
+    auto& dev = *wdev->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkQueryPool real_qp = queryPool;
+    VkQueryPoolCreateInfo ci{};
+    bool in_post_thaw_window = false;
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        auto it = dev.query_pools.find(queryPool);
+        if (it != dev.query_pools.end()) {
+            real_qp = it->second.real_handle;
+            ci = it->second.create_info;
+        }
+        if (dev.has_thawed_once) {
+            const auto elapsed = std::chrono::steady_clock::now() - dev.last_thaw_time;
+            in_post_thaw_window = (elapsed < std::chrono::seconds(30));
+        }
+    }
+
+    auto fn = dev.dispatch.GetQueryPoolResults;
+    if (!fn) {
+        fn = resolve_device_fn<PFN_vkGetQueryPoolResults>(dev, "vkGetQueryPoolResults");
+    }
+    if (!fn) {
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+
+    if (!in_post_thaw_window) {
+        return fn(wdev->real, real_qp, firstQuery, queryCount, dataSize, pData, stride, flags);
+    }
+
+    // Inside the 30s post-THAW grace window: protect against queries stranded as VK_NOT_READY
+    // by a FREEZE or dropped torn-frame submit (which otherwise spin-lock RenderThread forever!).
+    constexpr auto kStrandedQueryTimeout = std::chrono::milliseconds(400);
+    if ((flags & VK_QUERY_RESULT_WAIT_BIT) != 0) {
+        const VkQueryResultFlags poll_flags = flags & ~VK_QUERY_RESULT_WAIT_BIT;
+        const auto start = std::chrono::steady_clock::now();
+        while (true) {
+            VkResult r = fn(wdev->real, real_qp, firstQuery, queryCount, dataSize, pData, stride, poll_flags);
+            if (r != VK_NOT_READY) {
+                return r;
+            }
+            if (std::chrono::steady_clock::now() - start >= kStrandedQueryTimeout) {
+                fill_synthetic_available_query_results(ci, queryCount, dataSize, pData, stride, flags);
+                if (dev.query_unblock_log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
+                    SQR_LOG_WARN(
+                        "[POST-THAW] Unblocked stranded WAIT vkGetQueryPoolResults(qp=%p, first=%u, count=%u, flags=0x%x) after 400ms",
+                        static_cast<void*>(queryPool), firstQuery, queryCount, static_cast<unsigned>(flags));
+                }
+                return VK_SUCCESS;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+
+    VkResult res = fn(wdev->real, real_qp, firstQuery, queryCount, dataSize, pData, stride, flags);
+    const uint64_t qkey = make_query_wait_key(queryPool, firstQuery);
+    if (res == VK_SUCCESS) {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        dev.query_not_ready_since.erase(qkey);
+        return VK_SUCCESS;
+    }
+    if (res == VK_NOT_READY) {
+        const auto now = std::chrono::steady_clock::now();
+        bool stranded = false;
+        long long waited_ms = 0;
+        {
+            std::lock_guard<std::mutex> lock(dev.state_mutex);
+            auto it = dev.query_not_ready_since.find(qkey);
+            if (it == dev.query_not_ready_since.end()) {
+                if (dev.query_not_ready_since.size() < 256) {
+                    dev.query_not_ready_since[qkey] = now;
+                }
+            } else {
+                const auto dt = now - it->second;
+                if (dt >= kStrandedQueryTimeout) {
+                    stranded = true;
+                    waited_ms = std::chrono::duration_cast<std::chrono::milliseconds>(dt).count();
+                    dev.query_not_ready_since.erase(it);
+                }
+            }
+        }
+        if (stranded) {
+            fill_synthetic_available_query_results(ci, queryCount, dataSize, pData, stride, flags);
+            if (dev.query_unblock_log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
+                SQR_LOG_WARN(
+                    "[POST-THAW] Unblocked stranded poll vkGetQueryPoolResults(qp=%p, first=%u, count=%u, flags=0x%x) after %lld ms",
+                    static_cast<void*>(queryPool), firstQuery, queryCount, static_cast<unsigned>(flags), waited_ms);
+            }
+            return VK_SUCCESS;
+        }
+    }
+    return res;
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkCmdEndQuery(
+    VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint32_t query) {
+    auto* wcb = unwrap_cmd(commandBuffer);
+    auto& dev = *wcb->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkQueryPool real_qp = queryPool;
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        real_qp = translate_handle(dev.query_pools, queryPool);
+        if (wcb->recorded_queries.size() < WrappedCommandBuffer::kMaxRecordedQueries) {
+            wcb->recorded_queries.push_back({queryPool, query});
+        }
+    }
+    if (dev.dispatch.CmdEndQuery) {
+        dev.dispatch.CmdEndQuery(wcb->real, real_qp, query);
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkCmdWriteTimestamp(
+    VkCommandBuffer commandBuffer, VkPipelineStageFlagBits pipelineStage,
+    VkQueryPool queryPool, uint32_t query) {
+    auto* wcb = unwrap_cmd(commandBuffer);
+    auto& dev = *wcb->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkQueryPool real_qp = queryPool;
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        real_qp = translate_handle(dev.query_pools, queryPool);
+        if (wcb->recorded_queries.size() < WrappedCommandBuffer::kMaxRecordedQueries) {
+            wcb->recorded_queries.push_back({queryPool, query});
+        }
+    }
+    if (dev.dispatch.CmdWriteTimestamp) {
+        dev.dispatch.CmdWriteTimestamp(wcb->real, pipelineStage, real_qp, query);
+    }
+}
+
+VKAPI_ATTR void VKAPI_CALL hook_vkCmdWriteTimestamp2(
+    VkCommandBuffer commandBuffer, VkPipelineStageFlags2 stage,
+    VkQueryPool queryPool, uint32_t query) {
+    auto* wcb = unwrap_cmd(commandBuffer);
+    auto& dev = *wcb->device_data;
+    std::shared_lock<std::shared_mutex> gate(LayerRuntime::instance().freeze_gate());
+
+    VkQueryPool real_qp = queryPool;
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        real_qp = translate_handle(dev.query_pools, queryPool);
+        if (wcb->recorded_queries.size() < WrappedCommandBuffer::kMaxRecordedQueries) {
+            wcb->recorded_queries.push_back({queryPool, query});
+        }
+    }
+    if (dev.dispatch.CmdWriteTimestamp2) {
+        dev.dispatch.CmdWriteTimestamp2(wcb->real, stage, real_qp, query);
     }
 }
 

@@ -139,7 +139,10 @@ class _XImage(ctypes.Structure):
         ("height", ctypes.c_int),
         ("xoffset", ctypes.c_int),
         ("format", ctypes.c_int),
-        ("data", ctypes.c_char_p),
+        # MUST be c_void_p (NEVER c_char_p!): c_char_p stops at the first 0x00 pixel byte
+        # and returns a tiny Python bytes object, making ctypes.string_at(img.data, total_bytes)
+        # read 15-33 MiB past the end of the Python heap and SIGSEGV!
+        ("data", ctypes.c_void_p),
         ("byte_order", ctypes.c_int),
         ("bitmap_unit", ctypes.c_int),
         ("bitmap_bit_order", ctypes.c_int),
@@ -333,12 +336,10 @@ class _LibX11:
         ]
         lib.XGetImage.restype = ctypes.POINTER(_XImage)
 
-        lib.XDestroyImage = None
-        try:
-            lib.XDestroyImage.argtypes = [ctypes.POINTER(_XImage)]
-            lib.XDestroyImage.restype = ctypes.c_int
-        except AttributeError:
-            pass
+        self.x_destroy_image = getattr(lib, "XDestroyImage", None)
+        if self.x_destroy_image is not None:
+            self.x_destroy_image.argtypes = [ctypes.POINTER(_XImage)]
+            self.x_destroy_image.restype = ctypes.c_int
 
 
 _X11_SINGLETON: Optional[_LibX11] = None
@@ -692,7 +693,9 @@ def capture_window_thumbnail(
         bpl = int(img.bytes_per_line)
         bytes_per_px = bpp // 8
         total_bytes = bpl * src_h
-        raw = ctypes.string_at(img.data, total_bytes)
+        if bpl < src_w * bytes_per_px or total_bytes <= 0:
+            return None
+        raw = ctypes.string_at(int(img.data), total_bytes)
 
         out_w = min(max_width, src_w)
         out_h = max(1, int(round(src_h * (out_w / float(src_w)))))
@@ -746,8 +749,8 @@ def capture_window_thumbnail(
     finally:
         if img_ptr:
             try:
-                if x11.lib.XDestroyImage is not None:
-                    x11.lib.XDestroyImage(img_ptr)
+                if x11.x_destroy_image is not None:
+                    x11.x_destroy_image(img_ptr)
                 else:
                     x11.lib.XFree(img_ptr)
             except Exception:
@@ -909,175 +912,3 @@ def show_windows(
     finally:
         _close_display(x11, dpy, xauthority, old_xauth)
 
-
-def _encode_rgb_png(width: int, height: int, rgb_bytes: bytes) -> bytes:
-    """Zero-dependency pure-stdlib PNG encoder for small RGB thumbnails."""
-    def _chunk(tag: bytes, payload: bytes) -> bytes:
-        crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
-        return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
-
-    stride = width * 3
-    raw_rows = bytearray()
-    for y in range(height):
-        raw_rows.append(0)  # Filter type 0 (None)
-        row_start = y * stride
-        raw_rows.extend(rgb_bytes[row_start : row_start + stride])
-
-    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
-    idat = zlib.compress(bytes(raw_rows), level=6)
-    return (
-        b"\x89PNG\r\n\x1a\n"
-        + _chunk(b"IHDR", ihdr)
-        + _chunk(b"IDAT", idat)
-        + _chunk(b"IEND", b"")
-    )
-
-
-def _mask_shift(mask: int) -> int:
-    if mask == 0:
-        return 0
-    shift = 0
-    while (mask & 1) == 0:
-        mask >>= 1
-        shift += 1
-    return shift
-
-
-def capture_window_thumbnail(
-    window_ids: Sequence[int],
-    dest_path: Path,
-    display: str = ":0",
-    xauthority: Optional[str] = None,
-    max_width: int = 320,
-) -> Optional[Path]:
-    """Capture a crisp downsampled last-frame thumbnail (JPEG if Pillow available, else PNG) before FREEZE.
-
-    Never raises; returns the saved thumbnail Path on success or None if unavailable.
-    """
-    dest = Path(dest_path)
-    x11, dpy, old_xauth = _open_display(display, xauthority)
-    if x11 is None or not dpy:
-        return None
-    img_ptr = None
-    try:
-        target_win = 0
-        target_w = 0
-        target_h = 0
-        best_area = 0
-        for wid in _dedupe_win_ids(window_ids):
-            attrs = _get_window_attrs(x11, dpy, wid)
-            if attrs is None or attrs.c_class == _INPUT_ONLY or attrs.map_state == _IS_UNMAPPED:
-                continue
-            area = attrs.width * attrs.height
-            if attrs.width >= 64 and attrs.height >= 64 and area > best_area:
-                best_area = area
-                target_win = wid
-                target_w = attrs.width
-                target_h = attrs.height
-        if target_win == 0:
-            # Fallback to root window if specific game window attributes weren't readable
-            screen = x11.lib.XDefaultScreen(dpy)
-            root = x11.lib.XRootWindow(dpy, screen)
-            attrs = _get_window_attrs(x11, dpy, root)
-            if attrs is None or attrs.width < 64 or attrs.height < 64:
-                return None
-            target_win = root
-            target_w = attrs.width
-            target_h = attrs.height
-
-        x11.last_error_code = 0
-        img_ptr = x11.lib.XGetImage(
-            dpy, target_win, 0, 0, int(target_w), int(target_h), _ALL_PLANES, _ZPIXMAP
-        )
-        if not img_ptr or x11.last_error_code != 0:
-            return None
-
-        img = img_ptr.contents
-        bpp = int(img.bits_per_pixel)
-        if bpp not in (24, 32) or img.width <= 0 or img.height <= 0 or not img.data:
-            return None
-
-        src_w = int(img.width)
-        src_h = int(img.height)
-        bpl = int(img.bytes_per_line)
-        bytes_per_px = bpp // 8
-        total_bytes = bpl * src_h
-        raw = ctypes.string_at(img.data, total_bytes)
-
-        out_w = min(max_width, src_w)
-        out_h = max(1, int(round(src_h * (out_w / float(src_w)))))
-
-        r_mask = int(img.red_mask) or 0xFF0000
-        g_mask = int(img.green_mask) or 0x00FF00
-        b_mask = int(img.blue_mask) or 0x0000FF
-        r_sh = _mask_shift(r_mask)
-        g_sh = _mask_shift(g_mask)
-        b_sh = _mask_shift(b_mask)
-
-        rgb = bytearray(out_w * out_h * 3)
-        dst_idx = 0
-        # Nearest-neighbor downsample with direct slice lookup (fast: ~5-12ms for 320x180)
-        x_offsets = [int((x * src_w) / out_w) * bytes_per_px for x in range(out_w)]
-        is_bgra32 = (bpp == 32 and r_mask == 0xFF0000 and g_mask == 0x00FF00 and b_mask == 0x0000FF)
-        for y in range(out_h):
-            sy = int((y * src_h) / out_h)
-            row_off = sy * bpl
-            if is_bgra32:
-                for xo in x_offsets:
-                    p = row_off + xo
-                    rgb[dst_idx] = raw[p + 2]
-                    rgb[dst_idx + 1] = raw[p + 1]
-                    rgb[dst_idx + 2] = raw[p]
-                    dst_idx += 3
-            else:
-                for xo in x_offsets:
-                    p = row_off + xo
-                    px = int.from_bytes(raw[p : p + bytes_per_px], "little")
-                    rgb[dst_idx] = (px & r_mask) >> r_sh
-                    rgb[dst_idx + 1] = (px & g_mask) >> g_sh
-                    rgb[dst_idx + 2] = (px & b_mask) >> b_sh
-                    dst_idx += 3
-
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        # Prefer compact JPEG if Pillow is installed, otherwise pure-stdlib PNG
-        try:
-            from PIL import Image  # type: ignore
-
-            pil_img = Image.frombytes("RGB", (out_w, out_h), bytes(rgb))
-            jpg_dest = dest.with_suffix(".jpg")
-            pil_img.save(jpg_dest, format="JPEG", quality=80, optimize=True)
-            return jpg_dest
-        except Exception:
-            png_dest = dest.with_suffix(".png")
-            png_dest.write_bytes(_encode_rgb_png(out_w, out_h, bytes(rgb)))
-            return png_dest
-    except Exception:
-        return None
-    finally:
-        if img_ptr:
-            try:
-                if x11.lib.XDestroyImage is not None:
-                    x11.lib.XDestroyImage(img_ptr)
-                else:
-                    x11.lib.XFree(img_ptr)
-            except Exception:
-                pass
-        _close_display(x11, dpy, xauthority, old_xauth)
-
-
-def thumbnail_to_data_url(thumb_path: Optional[Path], max_bytes: int = 160 * 1024) -> str:
-    """Encode a saved thumbnail file as a `data:image/...;base64,...` URI for Decky QAM cards."""
-    if not thumb_path:
-        return ""
-    p = Path(thumb_path)
-    if not p.is_file():
-        return ""
-    try:
-        data = p.read_bytes()
-        if not data or len(data) > max_bytes:
-            return ""
-        mime = "image/jpeg" if p.suffix.lower() in (".jpg", ".jpeg") else "image/png"
-        b64 = base64.b64encode(data).decode("ascii")
-        return f"data:{mime};base64,{b64}"
-    except OSError:
-        return ""

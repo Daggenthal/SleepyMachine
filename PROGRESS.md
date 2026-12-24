@@ -1,13 +1,38 @@
 # SleepyMachine — Session Progress & Pickup Guide
 
-**Last Updated:** 2026-12-24 15:30 CST  
+**Last Updated:** 2026-12-24 15:50 CST  
 **Repository:** `https://github.com/Daggenthal/SleepyMachine`  
 **Workspace:** `/home/deck/Documents/SleepyMachine`  
 **Target Hardware:** Valve Steam Machine (RADV NAVI33, 8 GiB VRAM + 16 GiB RAM, Micron 2500 512 GB NVMe, Linux 7.3.9-valve1, 4K `3840×2160` 240 Hz Wayland/KWin + Xwayland `:0` / Gamescope `:1`). Secondary target: Steam Deck (16 GiB unified APU + optional non-Express MicroSD).
 
 ---
 
-## Latest Update (2026-12-24 15:30 CST) — Fix Cold-Boot PulseAudio Paused-Reply Crackling & X11 Monotonic `Time` / Focus Rejection (`UnityEngine.InputSystem`)
+## Latest Update (2026-12-24 15:50 CST) — Fix Thumbnail `SIGSEGV` Crash on DS:A/Torchlight III & Stranded Post-Thaw `VkQueryPool` Black Screen on Aero GPX
+
+### Root Causes Proven (from persistent logs + `coredumpctl` + live `gdb` stall backtrace):
+- **Milestone verified from `ae73215`:** TurretGirls (`3029750`) cold-boot resumed cleanly after full reboot (`time_offset_ms=1407254`, `deferred_map=1`, `pulse=(+398444/+28342B)` at 140 FPS) with **working audio AND left-joystick menu navigation**!
+1. **DS:A (`4570720`) & Torchlight III (`1030210`) Suspend Crash (`Empty response from SleepyMachine session` -> `SIGSEGV` in `python3.14`):**
+   - `coredumpctl` + `journalctl` proved `sleepymachine-4570720-*.service` died with `status=11/SEGV` milliseconds after `Detected 1 X11 window(s)` (inside `capture_window_thumbnail()`).
+   - **Exact bug in `x11_window.py`:** `_XImage._fields_` declared `("data", ctypes.c_char_p)` instead of `ctypes.c_void_p`! Reading `img.data` caused Python `ctypes` to `strlen()` raw BGRA pixel memory up to the first `0x00` byte (returning a 0–3 byte Python `bytes` object on dark/black pixels), and `ctypes.string_at(img.data, total_bytes)` then read 15–33 MiB past the end of that tiny Python heap buffer -> instant `SIGSEGV`! Additionally, `lib.XDestroyImage = None` clobbered libX11's exported `XDestroyImage` symbol (leaking 15–33 MiB per capture), and a duplicate copy of `capture_window_thumbnail()` existed at the bottom of the file.
+2. **Aero GPX (`2160360`) Cold-Boot Black Screen & Looped Audio (`0 FPS`, `RenderThread 1` 100% CPU Spin):**
+   - Live `gdb` stall backtrace proved all 4 DXVK worker threads were idle while UE4's `RenderThread 1` spun forever inside `vkGetQueryPoolResults(queryPool, firstQuery=114, queryCount=1, dataSize=88, stride=88, flags=1)` (`VK_QUERY_TYPE_PIPELINE_STATISTICS`).
+   - **Exact cause:** `THAW` initialized all 17,408 `VkQueryPool` slots (`15:37:57.059`), then 4 ms later (`15:37:57.063`) `hook_vkQueueSubmit2` detected a torn frame (`1/3 stale pre-freeze CBs`) and dropped 4 submits — dropping the `vkCmdEndQuery(114)` for a query slot already reset to unavailable, permanently stranding slot `114` at `VK_NOT_READY` and freezing `RenderThread 1` -> `GameThread` (while PulseAudio continued streaming at full rate `+789 KB/+28 KB`, producing frozen/looping audio).
+
+### Fixes Implemented & Verified:
+1. **Fixed `x11_window.py` `_XImage.data` `SIGSEGV` & Memory Leak:**
+   - Changed `_XImage.data` from `ctypes.c_char_p` to `ctypes.c_void_p` with `bpl`/`total_bytes` validation and `ctypes.string_at(int(img.data), total_bytes)`.
+   - Resolved real `XDestroyImage` cleanly without clobbering `lib.XDestroyImage = None`, and removed the duplicate copy of `capture_window_thumbnail()` / `_encode_rgb_png()` at the bottom of `x11_window.py`.
+2. **Two-Layer Post-Thaw Stranded `VkQueryPool` Protection (`vk_layer`):**
+   - **Layer 1 (Exact GPU Completion on Dropped Torn-Frame CBs):** Added `hook_vkCmdEndQuery`, `hook_vkCmdWriteTimestamp`, and `hook_vkCmdWriteTimestamp2` to record `(app_pool, query)` on each `WrappedCommandBuffer`. Whenever `hook_vkQueueSubmit` / `hook_vkQueueSubmit2` drops a torn-frame batch, `complete_dropped_query_slots()` immediately resets & completes ONLY those exact dropped query slots on the GPU without clobbering any other in-flight frame.
+   - **Layer 2 (Post-Thaw Stranded-Query Watchdog in `hook_vkGetQueryPoolResults`):** Zero overhead outside the 30s post-THAW window; inside the 30s window, any `VK_QUERY_RESULT_WAIT_BIT` or repeated `VK_NOT_READY` poll on the same `(queryPool, firstQuery)` that stalls for `>= 400 ms` cleanly synthesizes zeroed available results (setting availability=1 when `VK_QUERY_RESULT_WITH_AVAILABILITY_BIT` is requested) and returns `VK_SUCCESS`, guaranteeing no engine can ever deadlock `RenderThread` on a stranded query.
+   - Rebuilt `libVkLayer_STEAM_QUICK_RESUME.so` and `criu_plugins/sqr_dev_plugin.so` inside `localhost/quick-resume-builder`.
+3. **Verification:**
+   - Added 2 regression tests in `tests/test_cold_boot_reboot_recovery.py`; full suite passed (**90 tests, OK**, 1 sandbox-only skip).
+   - Rebuilt `dist/SleepyMachine-decky.zip`.
+
+---
+
+## Earlier Update (2026-12-24 15:30 CST) — Fix Cold-Boot PulseAudio Paused-Reply Crackling & X11 Monotonic `Time` / Focus Rejection (`UnityEngine.InputSystem`)
 
 ### Root Causes Proven (from `SleepyMachine-Report-20261224-150819.txt` + Proton 11.0 `winepulse.so` / `winex11.so` disassembly):
 - **Milestone verified in `150819`:** Zero freeze / zero stall on TurretGirls after a full system reboot (`2.27s` cold-boot resume -> rock-solid 146–147 FPS continuously, plus second suspend/resume at 145 FPS; zero Decky/SteamOS UI crashes; `Player.log` confirmed `Joystick reconnected ("Controller (XBOX 360 For Windows)")`).

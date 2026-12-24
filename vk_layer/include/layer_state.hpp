@@ -4,6 +4,7 @@
 #include "ipc_protocol.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -147,8 +148,10 @@ struct DeviceDispatchTable {
     PFN_vkDestroySemaphore DestroySemaphore = nullptr;
     PFN_vkCreateQueryPool CreateQueryPool = nullptr;
     PFN_vkDestroyQueryPool DestroyQueryPool = nullptr;
+    PFN_vkGetQueryPoolResults GetQueryPoolResults = nullptr;
     PFN_vkCmdResetQueryPool CmdResetQueryPool = nullptr;
     PFN_vkCmdWriteTimestamp CmdWriteTimestamp = nullptr;
+    PFN_vkCmdWriteTimestamp2 CmdWriteTimestamp2 = nullptr;
     PFN_vkCmdBeginQuery CmdBeginQuery = nullptr;
     PFN_vkCmdEndQuery CmdEndQuery = nullptr;
     PFN_vkCreateEvent CreateEvent = nullptr;
@@ -396,6 +399,10 @@ struct DeviceData {
     // (preserving all wait/signal semaphores & fences) until the torn frame ends at vkQueuePresentKHR.
     bool dropping_torn_frame = false;
     uint32_t torn_frame_submits_dropped = 0;
+    bool has_thawed_once = false;
+    std::chrono::steady_clock::time_point last_thaw_time{};
+    std::unordered_map<uint64_t, std::chrono::steady_clock::time_point> query_not_ready_since;
+    std::atomic<uint32_t> query_unblock_log_budget{16};
     std::atomic<uint32_t> wait_present_err_log_budget{4};
 };
 
@@ -888,6 +895,17 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateQueryPool(
     const VkAllocationCallbacks* pAllocator, VkQueryPool* pQueryPool);
 VKAPI_ATTR void VKAPI_CALL hook_vkDestroyQueryPool(
     VkDevice device, VkQueryPool queryPool, const VkAllocationCallbacks* pAllocator);
+VKAPI_ATTR VkResult VKAPI_CALL hook_vkGetQueryPoolResults(
+    VkDevice device, VkQueryPool queryPool, uint32_t firstQuery, uint32_t queryCount,
+    size_t dataSize, void* pData, VkDeviceSize stride, VkQueryResultFlags flags);
+VKAPI_ATTR void VKAPI_CALL hook_vkCmdEndQuery(
+    VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint32_t query);
+VKAPI_ATTR void VKAPI_CALL hook_vkCmdWriteTimestamp(
+    VkCommandBuffer commandBuffer, VkPipelineStageFlagBits pipelineStage,
+    VkQueryPool queryPool, uint32_t query);
+VKAPI_ATTR void VKAPI_CALL hook_vkCmdWriteTimestamp2(
+    VkCommandBuffer commandBuffer, VkPipelineStageFlags2 stage,
+    VkQueryPool queryPool, uint32_t query);
 
 VKAPI_ATTR VkResult VKAPI_CALL hook_vkCreateEvent(
     VkDevice device, const VkEventCreateInfo* pCreateInfo,

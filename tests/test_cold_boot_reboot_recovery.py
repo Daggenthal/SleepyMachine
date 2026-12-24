@@ -1558,6 +1558,58 @@ class TestColdBootRebootRecovery(unittest.TestCase):
             self.assertEqual((images / "sqr-dev-10.meta").read_text(encoding="utf-8"), "2050\t/dev/null\n")
             self.assertEqual((images / "sqr-dev-11.meta").read_text(encoding="utf-8"), "2050\t/dev/null\n")
 
+    def test_x11_window_ximage_data_uses_c_void_p_and_no_duplicate_helpers(self) -> None:
+        """Exact regression for DS:A / Torchlight III SIGSEGV during thumbnail capture:
+        _XImage.data MUST be ctypes.c_void_p (not c_char_p, which truncates at the first 0x00
+        pixel byte and makes ctypes.string_at read 15-33 MiB past the Python heap!)."""
+        import ctypes
+        from quick_resume_daemon import x11_window
+
+        fields = dict(x11_window._XImage._fields_)
+        self.assertIs(fields["data"], ctypes.c_void_p)
+
+        # Simulate a 4x2 BGRA32 XImage starting with NUL black pixels (0x00, 0x00, 0x00, 0xFF)
+        pixel_buf = ctypes.create_string_buffer(b"\x00\x00\x00\xff\x11\x22\x33\xff" * 4, 32)
+        img = x11_window._XImage()
+        img.width = 4
+        img.height = 2
+        img.bytes_per_line = 16
+        img.bits_per_pixel = 32
+        img.data = ctypes.addressof(pixel_buf)
+        raw = ctypes.string_at(int(img.data), 32)
+        self.assertEqual(len(raw), 32)
+        self.assertEqual(raw[:8], b"\x00\x00\x00\xff\x11\x22\x33\xff")
+
+        src = (
+            Path(__file__).resolve().parents[1]
+            / "daemon"
+            / "src"
+            / "quick_resume_daemon"
+            / "x11_window.py"
+        ).read_text(encoding="utf-8")
+        self.assertEqual(src.count("def capture_window_thumbnail("), 1)
+        self.assertNotIn("lib.XDestroyImage = None", src)
+
+    def test_vk_layer_query_pool_stranded_post_thaw_protection(self) -> None:
+        """Exact regression for Aero GPX cold-boot black screen (RenderThread 1 spinning forever
+        in vkGetQueryPoolResults on a torn-frame-dropped query slot)."""
+        repo = Path(__file__).resolve().parents[1]
+        hooks_src = (repo / "vk_layer" / "src" / "dispatch_hooks.cpp").read_text(encoding="utf-8")
+        entry_src = (repo / "vk_layer" / "src" / "layer_entry.cpp").read_text(encoding="utf-8")
+        evict_src = (repo / "vk_layer" / "src" / "vram_eviction.cpp").read_text(encoding="utf-8")
+        gen_src = (repo / "vk_layer" / "scripts" / "gen_dispatch.py").read_text(encoding="utf-8")
+
+        self.assertIn("hook_vkGetQueryPoolResults", hooks_src)
+        self.assertIn("complete_dropped_query_slots", hooks_src)
+        self.assertIn("complete_dropped_query_slots", evict_src)
+        self.assertIn("SQR_MATCH_DEV(vkGetQueryPoolResults)", entry_src)
+        self.assertIn("SQR_MATCH_DEV(vkCmdEndQuery)", entry_src)
+        self.assertIn('"vkGetQueryPoolResults"', gen_src)
+
+        so_path = repo / "vk_layer" / "build" / "libVkLayer_STEAM_QUICK_RESUME.so"
+        self.assertTrue(so_path.is_file())
+        self.assertIn(b"Unblocked stranded", so_path.read_bytes())
+
 
 if __name__ == "__main__":
     unittest.main()

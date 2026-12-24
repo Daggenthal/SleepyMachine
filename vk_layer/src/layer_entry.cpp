@@ -186,6 +186,12 @@ PFN_vkVoidFunction lookup_device_hook(const char* pName) {
     SQR_MATCH_DEV(vkCmdEndRendering2KHR);
     SQR_MATCH_DEV(vkCreateQueryPool);
     SQR_MATCH_DEV(vkDestroyQueryPool);
+    SQR_MATCH_DEV(vkGetQueryPoolResults);
+    SQR_MATCH_DEV(vkCmdEndQuery);
+    SQR_MATCH_DEV(vkCmdWriteTimestamp);
+    SQR_MATCH_DEV(vkCmdWriteTimestamp2);
+    if (std::strcmp(pName, "vkCmdWriteTimestamp2KHR") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(sqr::hook_vkCmdWriteTimestamp2);
     SQR_MATCH_DEV(vkCreateEvent);
     SQR_MATCH_DEV(vkDestroyEvent);
 

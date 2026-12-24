@@ -497,6 +497,122 @@ uint32_t remap_x11_window_id(uint32_t old_win) {
     return (it != g_window_remap.end() && it->second != 0) ? it->second : old_win;
 }
 
+void complete_dropped_query_slots(
+    DeviceData& dev,
+    VkQueue real_queue,
+    uint32_t queue_family_index,
+    const std::vector<RecordedQueryUse>& dropped_queries) {
+    if (dropped_queries.empty() || real_queue == VK_NULL_HANDLE || dev.real_device == VK_NULL_HANDLE ||
+        !dev.dispatch.CreateCommandPool || !dev.dispatch.AllocateCommandBuffers ||
+        !dev.dispatch.BeginCommandBuffer || !dev.dispatch.EndCommandBuffer ||
+        !dev.dispatch.QueueSubmit || !dev.dispatch.QueueWaitIdle ||
+        !dev.dispatch.DestroyCommandPool || !dev.dispatch.CmdResetQueryPool) {
+        return;
+    }
+
+    struct ResolvedQuerySlot {
+        VkQueryPool real_pool = VK_NULL_HANDLE;
+        VkQueryType query_type = VK_QUERY_TYPE_OCCLUSION;
+        uint32_t query = 0;
+    };
+    std::vector<ResolvedQuerySlot> resolved;
+    bool is_graphics = true;
+    bool ts_valid = true;
+    {
+        std::lock_guard<std::mutex> lock(dev.state_mutex);
+        if (dev.torn_down_for_freeze) {
+            return;
+        }
+        is_graphics = (queue_family_index < dev.queue_family_props.size())
+                          ? ((dev.queue_family_props[queue_family_index].queueFlags & VK_QUEUE_GRAPHICS_BIT) != 0)
+                          : true;
+        ts_valid = (queue_family_index < dev.queue_family_props.size())
+                       ? (dev.queue_family_props[queue_family_index].timestampValidBits > 0)
+                       : true;
+        resolved.reserve(dropped_queries.size());
+        for (const auto& dq : dropped_queries) {
+            auto it = dev.query_pools.find(dq.app_pool);
+            if (it == dev.query_pools.end() || it->second.real_handle == VK_NULL_HANDLE ||
+                dq.query >= it->second.create_info.queryCount) {
+                continue;
+            }
+            // Deduplicate identical (real_pool, query) slots
+            bool dup = false;
+            for (const auto& r : resolved) {
+                if (r.real_pool == it->second.real_handle && r.query == dq.query) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                resolved.push_back({it->second.real_handle, it->second.create_info.queryType, dq.query});
+            }
+        }
+    }
+    if (resolved.empty()) {
+        return;
+    }
+
+    VkCommandPoolCreateInfo pool_ci{};
+    pool_ci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    pool_ci.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+    pool_ci.queueFamilyIndex = queue_family_index;
+    VkCommandPool tmp_pool = VK_NULL_HANDLE;
+    if (dev.dispatch.CreateCommandPool(dev.real_device, &pool_ci, nullptr, &tmp_pool) != VK_SUCCESS ||
+        tmp_pool == VK_NULL_HANDLE) {
+        return;
+    }
+
+    VkCommandBufferAllocateInfo cb_ai{};
+    cb_ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cb_ai.commandPool = tmp_pool;
+    cb_ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cb_ai.commandBufferCount = 1;
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    if (dev.dispatch.AllocateCommandBuffers(dev.real_device, &cb_ai, &cb) != VK_SUCCESS || cb == VK_NULL_HANDLE) {
+        dev.dispatch.DestroyCommandPool(dev.real_device, tmp_pool, nullptr);
+        return;
+    }
+    if (*reinterpret_cast<uintptr_t*>(cb) == ICD_LOADER_MAGIC) {
+        *reinterpret_cast<void**>(cb) = *reinterpret_cast<void**>(dev.real_device);
+    }
+
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    uint32_t completed = 0;
+    if (dev.dispatch.BeginCommandBuffer(cb, &bi) == VK_SUCCESS) {
+        for (const auto& r : resolved) {
+            const bool do_ts = (r.query_type == VK_QUERY_TYPE_TIMESTAMP) && ts_valid && dev.dispatch.CmdWriteTimestamp;
+            const bool do_be =
+                (r.query_type == VK_QUERY_TYPE_OCCLUSION || r.query_type == VK_QUERY_TYPE_PIPELINE_STATISTICS) &&
+                is_graphics && dev.dispatch.CmdBeginQuery && dev.dispatch.CmdEndQuery;
+            if (!do_ts && !do_be) {
+                continue;
+            }
+            dev.dispatch.CmdResetQueryPool(cb, r.real_pool, r.query, 1);
+            if (do_ts) {
+                dev.dispatch.CmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, r.real_pool, r.query);
+            } else {
+                dev.dispatch.CmdBeginQuery(cb, r.real_pool, r.query, 0);
+                dev.dispatch.CmdEndQuery(cb, r.real_pool, r.query);
+            }
+            ++completed;
+        }
+        if (completed > 0 && dev.dispatch.EndCommandBuffer(cb) == VK_SUCCESS) {
+            VkSubmitInfo si{};
+            si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+            si.commandBufferCount = 1;
+            si.pCommandBuffers = &cb;
+            if (dev.dispatch.QueueSubmit(real_queue, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS) {
+                dev.dispatch.QueueWaitIdle(real_queue);
+                SQR_LOG_INFO("[POST-THAW] Completed %u dropped torn-frame VkQueryPool slot(s) on GPU", completed);
+            }
+        }
+    }
+    dev.dispatch.DestroyCommandPool(dev.real_device, tmp_pool, nullptr);
+}
+
 void close_owned_surface_connections(void*& owned_xcb, void*& owned_xlib) {
     if (owned_xcb) {
         void* xcb_lib = dlopen("libxcb.so.1", RTLD_LAZY | RTLD_NOLOAD);
@@ -1560,6 +1676,7 @@ void VramEvictionController::teardown_device_for_criu(DeviceData& dev) {
             }
         }
     }
+    dev.query_not_ready_since.clear();
     if (dev.dispatch.DestroyEvent) {
         for (auto& [_, rec] : dev.events) {
             if (rec.real_handle != VK_NULL_HANDLE) {
@@ -3465,6 +3582,10 @@ sqr_ipc_status_t VramEvictionController::restore_device(
         if (res != VK_SUCCESS) return SQR_STATUS_ERR_VULKAN;
     }
     initialize_restored_query_pools(dev);
+    dev.has_thawed_once = true;
+    dev.last_thaw_time = std::chrono::steady_clock::now();
+    dev.query_not_ready_since.clear();
+    dev.query_unblock_log_budget.store(16, std::memory_order_relaxed);
 
     for (auto& [_, evrec] : dev.events) {
         res = dev.dispatch.CreateEvent(new_dev, &evrec.create_info, nullptr, &evrec.real_handle);

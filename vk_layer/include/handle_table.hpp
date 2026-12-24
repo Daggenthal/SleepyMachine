@@ -181,6 +181,11 @@ struct RecordedCmd {
     std::vector<VkBufferImageCopy> buffer_image_regions;
 };
 
+struct RecordedQueryUse {
+    VkQueryPool app_pool = VK_NULL_HANDLE;
+    uint32_t query = 0;
+};
+
 struct WrappedCommandBuffer {
     VK_LOADER_DATA loader_data{};
     VkCommandBuffer real = VK_NULL_HANDLE;
@@ -189,6 +194,7 @@ struct WrappedCommandBuffer {
     std::shared_ptr<DeviceData> device_data;
 
     static constexpr size_t kMaxReplayOps = 256;
+    static constexpr size_t kMaxRecordedQueries = 512;
 
     bool is_recording = false;
     bool is_executable = false;
@@ -200,6 +206,7 @@ struct WrappedCommandBuffer {
     bool discard_until_reset = false;
     VkCommandBufferUsageFlags begin_flags = 0;
     std::vector<RecordedCmd> recorded_cmds;
+    std::vector<RecordedQueryUse> recorded_queries;
     std::vector<std::function<bool(DeviceData&, VkCommandBuffer)>> replay_ops;
 
     void invalidate_replay() {

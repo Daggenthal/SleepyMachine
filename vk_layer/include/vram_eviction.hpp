@@ -12,6 +12,11 @@ void close_owned_surface_connections(void*& owned_xcb, void*& owned_xlib);
 void* open_private_xcb_connection();
 void reload_x11_window_remap();
 uint32_t remap_x11_window_id(uint32_t old_win);
+void complete_dropped_query_slots(
+    DeviceData& dev,
+    VkQueue real_queue,
+    uint32_t queue_family_index,
+    const std::vector<RecordedQueryUse>& dropped_queries);
 
 class VramEvictionController {
 public:
