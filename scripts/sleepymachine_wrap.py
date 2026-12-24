@@ -176,14 +176,20 @@ def _unwrap_for_criu(cmd: List[str]) -> tuple[List[str], bool]:
         if Path(arg).name == "proton" and Path(arg).is_file():
             return list(cmd[idx:]), True
 
-    # Native Linux: strip leading `reaper ... --` and `steam-launch-wrapper --` wrappers
-    # (and `SteamLinuxRuntime*/_v2-entry-point ... --` if present)
+    # Native Linux: strip leading `reaper ... --`, `steam-launch-wrapper --`, and
+    # Steam Linux Runtime pressure-vessel wrappers (`_v2-entry-point`,
+    # `scout-on-soldier-entry-point-v2`, `run`, etc.) so CRIU isn't blocked by bwrap!
     out = list(cmd)
-    for _ in range(4):
+    for _ in range(6):
         if not out:
             break
         head = Path(out[0]).name
-        if head in ("reaper", "steam-launch-wrapper", "_v2-entry-point", "run") and "--" in out:
+        is_slr_wrapper = (
+            head in ("reaper", "steam-launch-wrapper", "_v2-entry-point", "run", "pressure-vessel-wrap")
+            or head.endswith("-entry-point-v2")
+            or head.endswith("-entry-point")
+        )
+        if is_slr_wrapper and "--" in out:
             sep = out.index("--")
             if sep + 1 < len(out):
                 out = out[sep + 1 :]
@@ -311,7 +317,7 @@ def _serve_session(spec_path: Path) -> int:
         elif launch_cmd != cmd:
             _log(f"Stripped Steam launcher wrapper(s) for CRIU: {launch_cmd[0]}")
 
-        session.launch(cmd=launch_cmd, use_zink=use_zink, wait_ipc_timeout=60.0)
+        session.launch(cmd=launch_cmd, use_zink=use_zink, wait_ipc_timeout=60.0, is_proton=is_proton)
         if store.config.live_logging:
             session.set_live_logging(True)
 

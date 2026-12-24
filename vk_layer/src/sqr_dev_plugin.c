@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -28,6 +29,186 @@ struct sqr_cr_plugin_desc {
 
 /* Exported by the criu binary itself */
 extern int criu_get_image_dir(void);
+
+struct dev_identity {
+    char kind[16];    /* "hidraw", "event", or "" */
+    char id_str[64];  /* HID_ID or bustype:vendor:product */
+    char name[160];   /* HID_NAME or input device/name */
+    char phys[160];   /* HID_PHYS or input device/phys */
+};
+
+static void sanitize_field(char *s) {
+    for (; *s; ++s) {
+        if (*s == '\t' || *s == '\n' || *s == '\r') {
+            *s = ' ';
+        }
+    }
+}
+
+static int read_small_sysfs_file(const char *path, char *out, size_t out_sz) {
+    if (out_sz == 0) return -1;
+    out[0] = '\0';
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    ssize_t n = read(fd, out, out_sz - 1);
+    close(fd);
+    if (n <= 0) {
+        out[0] = '\0';
+        return -1;
+    }
+    out[n] = '\0';
+    while (n > 0 && (out[n - 1] == '\n' || out[n - 1] == '\r')) {
+        out[--n] = '\0';
+    }
+    sanitize_field(out);
+    return 0;
+}
+
+static int query_hidraw_identity(const char *dev_name, struct dev_identity *ident) {
+    memset(ident, 0, sizeof(*ident));
+    snprintf(ident->kind, sizeof(ident->kind), "hidraw");
+
+    char uevent_path[PATH_MAX];
+    snprintf(uevent_path, sizeof(uevent_path), "/sys/class/hidraw/%s/device/uevent", dev_name);
+    int fd = open(uevent_path, O_RDONLY);
+    if (fd < 0) return -1;
+    char buf[2048];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return -1;
+    buf[n] = '\0';
+
+    char *saveptr = NULL;
+    for (char *line = strtok_r(buf, "\n", &saveptr); line; line = strtok_r(NULL, "\n", &saveptr)) {
+        if (strncmp(line, "HID_ID=", 7) == 0) {
+            snprintf(ident->id_str, sizeof(ident->id_str), "%s", line + 7);
+            sanitize_field(ident->id_str);
+        } else if (strncmp(line, "HID_NAME=", 9) == 0) {
+            snprintf(ident->name, sizeof(ident->name), "%s", line + 9);
+            sanitize_field(ident->name);
+        } else if (strncmp(line, "HID_PHYS=", 9) == 0) {
+            snprintf(ident->phys, sizeof(ident->phys), "%s", line + 9);
+            sanitize_field(ident->phys);
+        }
+    }
+    return (ident->id_str[0] != '\0' || ident->name[0] != '\0') ? 0 : -1;
+}
+
+static int query_evdev_identity(const char *dev_name, struct dev_identity *ident) {
+    memset(ident, 0, sizeof(*ident));
+    snprintf(ident->kind, sizeof(ident->kind), "event");
+
+    char p[PATH_MAX];
+    char bustype[16] = "", vendor[16] = "", product[16] = "";
+    snprintf(p, sizeof(p), "/sys/class/input/%s/device/name", dev_name);
+    read_small_sysfs_file(p, ident->name, sizeof(ident->name));
+    snprintf(p, sizeof(p), "/sys/class/input/%s/device/phys", dev_name);
+    read_small_sysfs_file(p, ident->phys, sizeof(ident->phys));
+    snprintf(p, sizeof(p), "/sys/class/input/%s/device/id/bustype", dev_name);
+    read_small_sysfs_file(p, bustype, sizeof(bustype));
+    snprintf(p, sizeof(p), "/sys/class/input/%s/device/id/vendor", dev_name);
+    read_small_sysfs_file(p, vendor, sizeof(vendor));
+    snprintf(p, sizeof(p), "/sys/class/input/%s/device/id/product", dev_name);
+    read_small_sysfs_file(p, product, sizeof(product));
+    if (bustype[0] || vendor[0] || product[0]) {
+        snprintf(ident->id_str, sizeof(ident->id_str), "%s:%s:%s", bustype, vendor, product);
+    }
+    return (ident->id_str[0] != '\0' || ident->name[0] != '\0') ? 0 : -1;
+}
+
+static int query_dev_identity_for_path(const char *dev_path, struct dev_identity *ident) {
+    memset(ident, 0, sizeof(*ident));
+    if (strncmp(dev_path, "/dev/hidraw", 11) == 0) {
+        return query_hidraw_identity(dev_path + 5, ident);
+    }
+    if (strncmp(dev_path, "/dev/input/event", 16) == 0) {
+        return query_evdev_identity(dev_path + 11, ident);
+    }
+    return -1;
+}
+
+static int score_identity_match(const struct dev_identity *want, const struct dev_identity *cand) {
+    int id_match = (want->id_str[0] && cand->id_str[0] && strcmp(want->id_str, cand->id_str) == 0);
+    int name_match = (want->name[0] && cand->name[0] && strcmp(want->name, cand->name) == 0);
+    int phys_match = (want->phys[0] && cand->phys[0] && strcmp(want->phys, cand->phys) == 0);
+
+    if (id_match && name_match && phys_match) return 4;
+    if (id_match && name_match) return 3;
+    if (id_match && phys_match) return 2;
+    /* Virtual gamepads (e.g. Steam Input "Microsoft X-Box 360 pad") may lack phys */
+    if (name_match && !want->id_str[0]) return 2;
+    if (name_match && id_match == 0 && strncmp(want->name, "Microsoft X-Box", 15) == 0) return 1;
+    return 0;
+}
+
+/* Resolve a hardware-matched device path across reboots when eventN / hidrawM numbers shift. */
+static int resolve_dev_by_identity(
+    const char *orig_path,
+    const struct dev_identity *want,
+    char *resolved_out,
+    size_t resolved_sz
+) {
+    if (!want->kind[0] || (!want->id_str[0] && !want->name[0])) {
+        snprintf(resolved_out, resolved_sz, "%s", orig_path);
+        return 0;
+    }
+
+    /* Fast path: same-boot or identical enumeration order where orig_path still matches! */
+    struct dev_identity cur;
+    if (query_dev_identity_for_path(orig_path, &cur) == 0 && score_identity_match(want, &cur) >= 3) {
+        snprintf(resolved_out, resolved_sz, "%s", orig_path);
+        return 0;
+    }
+
+    int is_hidraw = (strcmp(want->kind, "hidraw") == 0);
+    int is_evdev = (strcmp(want->kind, "event") == 0);
+    if (!is_hidraw && !is_evdev) {
+        snprintf(resolved_out, resolved_sz, "%s", orig_path);
+        return 0;
+    }
+
+    const char *sys_dir = is_hidraw ? "/sys/class/hidraw" : "/sys/class/input";
+    const char *prefix = is_hidraw ? "hidraw" : "event";
+    size_t prefix_len = strlen(prefix);
+    DIR *dp = opendir(sys_dir);
+    if (!dp) {
+        return -1;
+    }
+
+    int best_score = 0;
+    char best_path[PATH_MAX] = "";
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        if (strncmp(de->d_name, prefix, prefix_len) != 0) {
+            continue;
+        }
+        struct dev_identity cand;
+        int ok = is_hidraw ? query_hidraw_identity(de->d_name, &cand)
+                           : query_evdev_identity(de->d_name, &cand);
+        if (ok != 0) {
+            continue;
+        }
+        int sc = score_identity_match(want, &cand);
+        if (sc > best_score) {
+            best_score = sc;
+            if (is_hidraw) {
+                snprintf(best_path, sizeof(best_path), "/dev/%s", de->d_name);
+            } else {
+                snprintf(best_path, sizeof(best_path), "/dev/input/%s", de->d_name);
+            }
+            if (best_score >= 4) {
+                break;
+            }
+        }
+    }
+    closedir(dp);
+
+    if (best_score > 0 && best_path[0] != '\0') {
+        snprintf(resolved_out, resolved_sz, "%s", best_path);
+        return 0;
+    }
+    return -1;
+}
 
 static int is_supported_input_chr(const char *path) {
     return (strncmp(path, "/dev/hidraw", 11) == 0) ||
@@ -78,6 +259,9 @@ static int sqr_dump_file(int fd, int id) {
         flags = O_RDWR | O_NONBLOCK;
     }
 
+    struct dev_identity ident;
+    query_dev_identity_for_path(dev_path, &ident);
+
     int img_dir_fd = criu_get_image_dir();
     if (img_dir_fd < 0) {
         return -EIO;
@@ -90,14 +274,37 @@ static int sqr_dump_file(int fd, int id) {
         return -errno;
     }
 
-    char buf[PATH_MAX + 32];
-    int n = snprintf(buf, sizeof(buf), "%d\t%s\n", flags, dev_path);
+    char buf[PATH_MAX + 512];
+    int n = snprintf(
+        buf,
+        sizeof(buf),
+        "%d\t%s\t%s\t%s\t%s\t%s\n",
+        flags,
+        dev_path,
+        ident.kind,
+        ident.id_str,
+        ident.name,
+        ident.phys
+    );
     ssize_t written = (n > 0) ? write(mfd, buf, (size_t)n) : -1;
     close(mfd);
     if (written != n) {
         return -EIO;
     }
     return 0;
+}
+
+static char *next_tab_field(char **cursor) {
+    if (!cursor || !*cursor) return "";
+    char *start = *cursor;
+    char *tab = strchr(start, '\t');
+    if (tab) {
+        *tab = '\0';
+        *cursor = tab + 1;
+    } else {
+        *cursor = NULL;
+    }
+    return start;
 }
 
 static int sqr_restore_file(int id) {
@@ -113,32 +320,48 @@ static int sqr_restore_file(int id) {
         return -ENOTSUP;
     }
 
-    char buf[PATH_MAX + 32];
+    char buf[PATH_MAX + 512];
     ssize_t n = read(mfd, buf, sizeof(buf) - 1);
     close(mfd);
     if (n <= 0) {
         return -EIO;
     }
     buf[n] = '\0';
-
-    char *tab = strchr(buf, '\t');
-    if (!tab) {
-        return -EINVAL;
-    }
-    *tab = '\0';
-    int orig_flags = (int)strtol(buf, NULL, 10);
-    char *dev_path = tab + 1;
-    char *nl = strchr(dev_path, '\n');
+    char *nl = strchr(buf, '\n');
     if (nl) {
         *nl = '\0';
     }
 
+    char *cur = buf;
+    char *flags_s = next_tab_field(&cur);
+    char *dev_path = next_tab_field(&cur);
+    if (!dev_path || !dev_path[0]) {
+        return -EINVAL;
+    }
+    int orig_flags = (int)strtol(flags_s, NULL, 10);
+
+    struct dev_identity want;
+    memset(&want, 0, sizeof(want));
+    if (cur) {
+        snprintf(want.kind, sizeof(want.kind), "%s", next_tab_field(&cur));
+        snprintf(want.id_str, sizeof(want.id_str), "%s", next_tab_field(&cur));
+        snprintf(want.name, sizeof(want.name), "%s", next_tab_field(&cur));
+        snprintf(want.phys, sizeof(want.phys), "%s", next_tab_field(&cur));
+    }
+
+    char resolved_path[PATH_MAX] = "";
+    int rfd = -1;
     int open_flags = (orig_flags & (O_ACCMODE | O_NONBLOCK));
-    int rfd = open(dev_path, open_flags);
-    if (rfd < 0) {
-        rfd = open(dev_path, O_RDONLY | O_NONBLOCK);
+    if (resolve_dev_by_identity(dev_path, &want, resolved_path, sizeof(resolved_path)) == 0 &&
+        resolved_path[0] != '\0') {
+        rfd = open(resolved_path, open_flags);
+        if (rfd < 0) {
+            rfd = open(resolved_path, O_RDONLY | O_NONBLOCK);
+        }
     }
     if (rfd < 0) {
+        /* If a previous-boot device no longer exists (e.g. disconnected virtual gamepad),
+           fall back cleanly to /dev/null rather than binding an unrelated device node! */
         rfd = open("/dev/null", O_RDWR);
     }
     if (rfd < 0) {

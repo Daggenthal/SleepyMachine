@@ -384,6 +384,10 @@ class _PulseChannelProto:
     sidx_to_chan: Dict[int, int] = field(default_factory=dict)
     # pending requests by tag -> (kind, meta)
     pending_obs: Dict[int, Tuple[str, Any]] = field(default_factory=dict)
+    # ALL in-flight client->server control requests awaiting REPLY/ERROR:
+    # tag -> (cmd, raw_client_payload). Preserved across cold boot so libpulse/winepulse
+    # NEVER stalls forever waiting for an orphaned in-flight GET_PLAYBACK_LATENCY / CORK tag!
+    pending_inflight: Dict[int, Tuple[int, bytes]] = field(default_factory=dict)
 
     # Active cold-boot translation tables (only when translating=True)
     translating: bool = False
@@ -593,6 +597,10 @@ class PulseProtocolProxy(UnixStreamProxy):
         if hdr is None:
             return
         cmd, tag = hdr
+        # Track every client->server control request that expects a REPLY/ERROR so if criu dump
+        # freezes the process while e.g. GET_PLAYBACK_LATENCY is in flight, cold boot replays it!
+        if tag != _PA_INVALID_INDEX and cmd not in (_PA_CMD_AUTH, _PA_CMD_SET_CLIENT_NAME):
+            proto.pending_inflight[tag] = (cmd, payload)
         if cmd == _PA_CMD_AUTH:
             ver_info = _read_tag_u32(payload, 10)
             if ver_info is not None:
@@ -655,6 +663,8 @@ class PulseProtocolProxy(UnixStreamProxy):
         if hdr is None:
             return
         cmd, tag = hdr
+        if cmd in (_PA_CMD_REPLY, _PA_CMD_ERROR):
+            proto.pending_inflight.pop(tag, None)
         if cmd == _PA_CMD_ERROR:
             proto.pending_obs.pop(tag, None)
             return
@@ -789,11 +799,13 @@ class PulseProtocolProxy(UnixStreamProxy):
         buf = bytearray(payload)
 
         if cmd == _PA_CMD_ERROR:
+            proto.pending_inflight.pop(tag, None)
             proto.pending_trans.pop(tag, None)
             proto.pending_obs.pop(tag, None)
             return _pack_pstream_frame(chan, bytes(buf), ohi, olo, flags)
 
         if cmd == _PA_CMD_REPLY:
+            proto.pending_inflight.pop(tag, None)
             pend = proto.pending_trans.pop(tag, None)
             if pend is not None:
                 kind, meta = pend
@@ -893,6 +905,19 @@ class PulseProtocolProxy(UnixStreamProxy):
                             "last_read_index": st.last_read_index,
                         }
                     )
+                inflight_out: List[Dict[str, Any]] = []
+                for itag in sorted(proto.pending_inflight):
+                    icmd, ipayload = proto.pending_inflight[itag]
+                    # Skip stream-creation requests (already handled cleanly if replied; rare mid-create)
+                    if icmd in (_PA_CMD_CREATE_PLAYBACK_STREAM, _PA_CMD_CREATE_RECORD_STREAM):
+                        continue
+                    inflight_out.append(
+                        {
+                            "tag": int(itag),
+                            "cmd": int(icmd),
+                            "payload": base64.b64encode(ipayload).decode("ascii"),
+                        }
+                    )
                 channels_out.append(
                     {
                         "channel_id": cid,
@@ -906,6 +931,7 @@ class PulseProtocolProxy(UnixStreamProxy):
                         "old_client_idx": proto.old_client_idx,
                         "subscribe_mask": proto.subscribe_mask,
                         "streams": streams_out,
+                        "pending_inflight": inflight_out,
                     }
                 )
             return {"version": 1, "channels": channels_out}
@@ -1028,10 +1054,15 @@ class PulseProtocolProxy(UnixStreamProxy):
                     proto.sidx_c2s[old_sidx] = new_sidx
                     proto.sidx_s2c[new_sidx] = old_sidx
 
-                    w_bias = int(sspec.get("last_write_index") or 0)
-                    r_bias = int(sspec.get("last_read_index") or 0)
-                    if w_bias > 0 or r_bias > 0:
-                        proto.latency_bias[old_ch] = (w_bias, r_bias)
+                    # Use a SYMMETRIC bias for both write_index and read_index!
+                    # Why: guarantees BOTH write_index and read_index are strictly monotonic across
+                    # reboots while keeping (write_index - read_index) == exact true buffer fill of
+                    # the new stream (preventing stale phantom padding from blocking winepulse!).
+                    last_w = int(sspec.get("last_write_index") or 0)
+                    last_r = int(sspec.get("last_read_index") or 0)
+                    sym_bias = max(last_w, last_r)
+                    if sym_bias > 0:
+                        proto.latency_bias[old_ch] = (sym_bias, sym_bias)
 
                     st = _PulseStreamState(
                         direction=direction,
@@ -1045,8 +1076,8 @@ class PulseProtocolProxy(UnixStreamProxy):
                             else None
                         ),
                         mute_val=sspec.get("mute_val"),
-                        last_write_index=w_bias,
-                        last_read_index=r_bias,
+                        last_write_index=sym_bias,
+                        last_read_index=sym_bias,
                     )
                     proto.streams[old_ch] = st
                     proto.sidx_to_chan[old_sidx] = old_ch
@@ -1097,6 +1128,36 @@ class PulseProtocolProxy(UnixStreamProxy):
 
                     reconnected_streams += 1
 
+                # 5. Re-issue any in-flight client control requests that were awaiting a server
+                #    REPLY when criu dump froze the process (e.g. GET_PLAYBACK_LATENCY). Preserves
+                #    the client's exact original tag so libpulse/winepulse unblocks immediately!
+                inflight_replies: List[bytes] = []
+                for ispec in ch_spec.get("pending_inflight") or []:
+                    try:
+                        itag = int(ispec["tag"])
+                        ipayload = base64.b64decode(str(ispec["payload"]))
+                    except (KeyError, ValueError, TypeError):
+                        continue
+                    try:
+                        t_req = self._translate_c2u_frame_locked(
+                            proto, _PA_PSTREAM_CTRL_CHANNEL, 0, 0, 0, ipayload
+                        )
+                        up.sendall(t_req)
+                        # Wait synchronously for the matching reply on this tag so it is buffered
+                        # immediately for delivery on resume (before any post-restore requests)!
+                        for _ in range(64):
+                            rch, rohi, rolo, rflags, rbody = _read_one_pstream_frame_blocking(up, timeout=2.0)
+                            if rch == _PA_PSTREAM_CTRL_CHANNEL:
+                                rhdr = _parse_ctrl_header(rbody)
+                                if rhdr is not None and rhdr[0] in (_PA_CMD_REPLY, _PA_CMD_ERROR) and rhdr[1] == itag:
+                                    inflight_replies.append(
+                                        self._translate_u2c_frame_locked(proto, rch, rohi, rolo, rflags, rbody)
+                                    )
+                                    break
+                            deferred_events.append((rch, rohi, rolo, rflags, rbody))
+                    except OSError:
+                        break
+
                 up.setblocking(False)
                 ch_obj = _ProxyChannel(
                     channel_id=old_cid,
@@ -1108,6 +1169,8 @@ class PulseProtocolProxy(UnixStreamProxy):
                 for ev_ch, ev_ohi, ev_olo, ev_flags, ev_body in deferred_events:
                     t_frame = self._translate_u2c_frame_locked(proto, ev_ch, ev_ohi, ev_olo, ev_flags, ev_body)
                     ch_obj.buffered_from_upstream.append((t_frame, []))
+                for rframe in inflight_replies:
+                    ch_obj.buffered_from_upstream.append((rframe, []))
                 for kframe in initial_kicks:
                     ch_obj.buffered_from_upstream.append((kframe, []))
 

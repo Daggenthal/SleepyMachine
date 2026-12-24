@@ -820,8 +820,7 @@ def _cmd_diag(args: argparse.Namespace) -> int:
             gdb_cmd = [
                 "nsenter",
                 f"--pid=/proc/{pid}/ns/pid",
-                "--mount=/proc/{pid}/ns/mnt".format(pid=pid),
-                "--fork",
+                f"--mount=/proc/{pid}/ns/mnt",
                 "--",
                 "gdb",
                 "-batch",
@@ -881,6 +880,119 @@ def _cmd_ping(_args: argparse.Namespace) -> int:
     if os.geteuid() != 0:
         return _emit({"ok": False, "euid": os.geteuid(), "error": "helper requires root"}, 1)
     return _emit({"ok": True, "euid": 0}, 0)
+
+
+_GAMEPAD_HID_VENDORS = {
+    "000028DE",  # Valve (Steam Controller / Steam Deck / Steam Virtual)
+    "00002DC8",  # 8BitDo
+    "0000045E",  # Microsoft (Xbox controllers)
+    "0000054C",  # Sony (DualShock / DualSense)
+    "0000057E",  # Nintendo (Switch Pro / Joy-Con)
+    "00000F0D",  # Hori
+    "000020D6",  # PowerA
+    "00000E6F",  # PDP
+}
+_GAMEPAD_NAME_TOKENS = (
+    "controller",
+    "gamepad",
+    "xbox",
+    "x-box",
+    "joystick",
+    "dualsense",
+    "dualshock",
+    "8bitdo",
+    "pro controller",
+    "steam virtual",
+)
+_NON_GAMEPAD_TOKENS = ("mouse", "keyboard", "kbd", "touchpad", "headset", "audio")
+
+
+def _find_gamepad_hidraw_syspaths() -> List[str]:
+    """Return `/sys/class/hidraw/hidrawN` paths belonging to gamepads/controllers (never mice/keyboards)."""
+    out: List[str] = []
+    hid_root = Path("/sys/class/hidraw")
+    if not hid_root.is_dir():
+        return out
+    for entry in sorted(hid_root.iterdir()):
+        if not entry.name.startswith("hidraw"):
+            continue
+        uevent = entry / "device" / "uevent"
+        try:
+            txt = uevent.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        hid_id = ""
+        hid_name = ""
+        for line in txt.splitlines():
+            if line.startswith("HID_ID="):
+                hid_id = line.split("=", 1)[1].strip().upper()
+            elif line.startswith("HID_NAME="):
+                hid_name = line.split("=", 1)[1].strip()
+        low_name = hid_name.lower()
+        if any(tok in low_name for tok in _NON_GAMEPAD_TOKENS):
+            continue
+        vendor = hid_id.split(":")[1] if hid_id.count(":") >= 2 else ""
+        if vendor in _GAMEPAD_HID_VENDORS or any(tok in low_name for tok in _GAMEPAD_NAME_TOKENS):
+            try:
+                out.append(str(entry.resolve()))
+            except OSError:
+                out.append(str(entry))
+    return out
+
+
+def _cmd_trigger_input(_args: argparse.Namespace) -> int:
+    """Re-emit udev `add` events ONLY for joysticks/gamepads so winebus.sys reconnects controllers."""
+    if os.geteuid() != 0:
+        return _emit({"ok": False, "error": "trigger-input requires root"}, 1)
+
+    joystick_ok = False
+    hidraw_paths = _find_gamepad_hidraw_syspaths()
+    errors: List[str] = []
+
+    try:
+        r = subprocess.run(
+            [
+                "udevadm",
+                "trigger",
+                "--action=add",
+                "--subsystem-match=input",
+                "--property-match=ID_INPUT_JOYSTICK=1",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=4.0,
+        )
+        joystick_ok = r.returncode == 0
+        if r.returncode != 0 and r.stderr.strip():
+            errors.append(r.stderr.strip()[:200])
+    except (OSError, subprocess.SubprocessError) as exc:
+        errors.append(str(exc))
+
+    hidraw_triggered = 0
+    if hidraw_paths:
+        try:
+            r2 = subprocess.run(
+                ["udevadm", "trigger", "--action=add", *hidraw_paths],
+                capture_output=True,
+                text=True,
+                timeout=4.0,
+            )
+            if r2.returncode == 0:
+                hidraw_triggered = len(hidraw_paths)
+            elif r2.stderr.strip():
+                errors.append(r2.stderr.strip()[:200])
+        except (OSError, subprocess.SubprocessError) as exc:
+            errors.append(str(exc))
+
+    return _emit(
+        {
+            "ok": joystick_ok or hidraw_triggered > 0 or not errors,
+            "joystick_triggered": joystick_ok,
+            "hidraw_count": hidraw_triggered,
+            "errors": errors,
+        },
+        0,
+    )
 
 
 def _cmd_tcp_snapshot(args: argparse.Namespace) -> int:
@@ -1184,9 +1296,13 @@ def main() -> int:
     p_diag.add_argument("--pid", type=int, required=True)
     p_diag.add_argument("--bt", action="store_true")
 
+    sub.add_parser("trigger-input", help="Re-trigger udev add events for gamepads/joysticks")
+
     args = parser.parse_args()
     if args.action == "ping":
         return _cmd_ping(args)
+    if args.action == "trigger-input":
+        return _cmd_trigger_input(args)
     if args.action == "tcp-snapshot":
         return _cmd_tcp_snapshot(args)
     if args.action == "tcp-restore":

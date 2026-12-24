@@ -1,13 +1,47 @@
 # SleepyMachine — Session Progress & Pickup Guide
 
-**Last Updated:** 2026-12-17 12:40 CST  
+**Last Updated:** 2026-12-24 09:00 CST  
 **Repository:** `https://github.com/Daggenthal/SleepyMachine`  
 **Workspace:** `/home/deck/Documents/SleepyMachine`  
 **Target Hardware:** Valve Steam Machine (RADV NAVI33, 8 GiB VRAM + 16 GiB RAM, Micron 2500 512 GB NVMe, Linux 7.2.15-valve1, 4K `3840×2160` 240 Hz Wayland/KWin + Xwayland `:0`). Secondary target: Steam Deck (16 GiB unified APU + optional non-Express MicroSD).
 
 ---
 
-## Latest Update (2026-12-17 12:40 CST) — Fix Cold-Boot `TCP_REPAIR` Loopback `RST`, Add Stateful PulseAudio Reconnect Proxy, & Eliminate Post-Dump Protocol Races
+## Latest Update (2026-12-24 09:00 CST) — Fix Cold-Boot PulseAudio In-Flight Latency Hang, Proton OpenAL/SDL2 Audio Poisoning, Cross-Reboot Gamepad Discovery, & `scout-on-soldier` Unwrap
+
+### Root Causes Diagnosed (from `SleepyMachine-Report-20261217-125531.txt` + persistent logs):
+- **Milestone verified from previous build (`12ddb40`):** DragonSword: Awakening (6.6 GiB UE5/VKD3D-Proton) resumed cleanly after a **full system reboot** in 9.7s at 65–75 FPS **with working audio AND controller**; TurretGirls and Stardew Valley both resumed without crashing.
+1. **TurretGirls (`3029750`) No Audio & Post-Resume Stall After Cold Boot (`pulse_protocol.py`):**
+   - Logs proved Boot 1 TurretGirls had `pulse=(+398,728 / +28,263 B)` (`GET_PLAYBACK_LATENCY` polling every 10ms) whereas Boot 2 TurretGirls dropped to `pulse=(+390,360 / +7,520 B)` (`7,520 = 188 * 40 B` = ONLY `PA_COMMAND_REQUEST`, zero `GET_PLAYBACK_LATENCY` requests/replies; meanwhile DS:A kept `u2c=+28,366 B` and played audio cleanly).
+   - **Cause A:** When `criu dump` froze TurretGirls while a `GET_PLAYBACK_LATENCY` request was in-flight, `PulseProtocolProxy` did not save/replay `pending_inflight` requests on cold boot — leaving `libpulse` waiting forever on the orphaned tag and freezing `winepulse.drv` / FMOD timing.
+   - **Cause B:** Asymmetric `latency_bias` (`w_bias = last_write_index + pcm_bytes_since_latency > r_bias = last_read_index`) permanently inflated `write_index - read_index` (phantom buffer fill) after cold boot.
+2. **Stardew Valley (`413150`) Zero Audio on Proton 11.0 (`criu_session.py`) + Native `scout-on-soldier` Crash (`sleepymachine_wrap.py`):**
+   - `CriuGameSession.launch()` set `ALSOFT_DRIVERS=pulse` and `SDL_AUDIODRIVER=pulseaudio` unconditionally — even for Proton/Wine launches! Windows `soft_oal.dll` (Stardew Valley) and Windows `SDL2.dll` only recognize Windows backends (`wasapi`/`dsound`/`winmm`, which `winepulse.drv` already routes through `PULSE_SERVER`), so setting Linux-only driver names killed audio completely (`pulse=(+0/+0B)`, zero `mmdevapi`/`winepulse` load).
+   - `_unwrap_for_criu()` did not strip `scout-on-soldier-entry-point-v2`, leaving Steam Linux Runtime's `bwrap` container inside the isolated PID namespace on native Linux launches.
+3. **TurretGirls (`3029750`) Lost Controller Across Reboot (`criu_session.py`, `sqr_criu_helper.py`, `sqr_dev_plugin.c`):**
+   - TurretGirls uses `Windows.Gaming.Input` (`winebus.sys` -> `udev_monitor` + `inotify`). `Player-prev.log` showed `Joystick disconnected ("Controller (XBOX 360 For Windows)")` on suspend, while Boot 2's `Player.log` never saw `Joystick reconnected`: `sqr-dev-*.meta` saved only raw numeric paths (`/dev/hidraw*`, `/dev/input/event*`) that shift across reboots, and Steam Input's virtual Xbox 360 controller was created before `criu restore` finished so `winebus.sys` missed the `udev` `add` event.
+4. **Stall Diagnostic `gdb` Capture Failed (`sqr_criu_helper.py`):**
+   - `_cmd_diag()` passed invalid `--fork` to `nsenter` (`nsenter` forks by default with `--pid=`).
+
+### Fixes Implemented & Verified:
+1. **PulseAudio In-Flight Replay & Symmetric Latency Bias (`pulse_protocol.py`):**
+   - Tracked all in-flight client control requests (`pending_inflight: tag -> (cmd, payload)`), exported them in `export_state()`, and re-issued them (translated to new channel/stream IDs, preserving exact original client tags) during `cold_reconnect_from_state()` so `libpulse`/`winepulse` never stalls on an orphaned tag.
+   - Switched to symmetric `sym_bias = max(last_write_index + pcm_bytes_since_latency, last_read_index)` for both `write_index` and `read_index` so both remain strictly monotonic while `write_index - read_index` matches exact true new-stream buffer fill.
+2. **Proton Audio Env Guard & Native `scout-on-soldier` Unwrap (`criu_session.py`, `sleepymachine_wrap.py`):**
+   - Restricted `ALSOFT_DRIVERS=pulse` and `SDL_AUDIODRIVER=pulseaudio` strictly to native Linux games (`not detected_proton`) and stripped them if inherited on Proton launches.
+   - Extended `_unwrap_for_criu()` to strip `*-entry-point*` (including `scout-on-soldier-entry-point-v2`) and `pressure-vessel-wrap`.
+3. **Cross-Reboot Hardware-Identity Input Remapping & Post-Thaw Gamepad `udev` Re-Trigger (`criu_session.py`, `sqr_criu_helper.py`, `sqr_dev_plugin.c`):**
+   - Added `capture_dev_meta_identities()` (post-dump) and `rewrite_dev_meta_for_current_boot()` (pre-restore on cold boot) to remap `sqr-dev-*.meta` `/dev/hidraw*` and `/dev/input/event*` nodes by sysfs hardware identity (`HID_ID`/`HID_NAME`/`HID_PHYS` and `bustype:vendor:product`/`name`/`phys`), redirecting vanished devices to `/dev/null` rather than binding unrelated mouse/keyboard nodes. Also upgraded `sqr_dev_plugin.c` with native C hardware-identity matching.
+   - Added `sqr_criu_helper.py trigger-input` (`udevadm trigger --action=add` scoped strictly to `ID_INPUT_JOYSTICK=1` and gamepad `hidraw` devices — never mice/keyboards), invoked asynchronously right after `THAW` + `show_windows()` (and again at +1.2s on cold boot) so `winebus.sys` immediately reconnects Steam Virtual Gamepad & physical controllers.
+4. **Fixed `nsenter` Diagnostic Invocation (`sqr_criu_helper.py`):**
+   - Removed invalid `--fork` from `nsenter` in `_cmd_diag()` so gdb backtraces work cleanly if a stall ever occurs.
+5. **Verification:**
+   - Added 5 regression tests in `tests/test_cold_boot_reboot_recovery.py`; full suite passed (**83 tests, OK**, 1 sandbox-only skip).
+   - Rebuilt `dist/SleepyMachine-decky.zip`.
+
+---
+
+## Earlier Update (2026-12-17 12:40 CST) — Fix Cold-Boot `TCP_REPAIR` Loopback `RST`, Add Stateful PulseAudio Reconnect Proxy, & Eliminate Post-Dump Protocol Races
 
 ### Root Causes Diagnosed & Empirically Verified (from `SleepyMachine-Report-20261217-120628.txt`):
 1. **`SteamIpcProxy` `TCP_REPAIR` Premature Window Probe -> Instant Loopback `RST` (`ECONNRESET`):**

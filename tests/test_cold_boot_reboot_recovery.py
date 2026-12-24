@@ -830,8 +830,10 @@ class TestColdBootRebootRecovery(unittest.TestCase):
                 lat2 = _rpc(rcli, _PA_CMD_GET_PLAYBACK_LATENCY, 9, _tag_u32(0) + b"T" + struct.pack(">II", 2, 3))
                 _, w2, _, r2 = _parse_latency_reply_indices(lat2)  # type: ignore[misc]
                 self.assertEqual(srv2.received_pcm, [(3, 9600)])
-                # Monotonic latency indices MUST continue cleanly from Boot 1 (19200 + 9600 = 28800)!
+                # Monotonic latency indices MUST continue cleanly from Boot 1 (19200 + 9600 = 28800)
+                # AND symmetric bias MUST preserve true new-stream buffer fill (w2 - r2 == 4800, no phantom padding)!
                 self.assertEqual(w2, 28800)
+                self.assertEqual(w2 - r2, 4800)
                 self.assertGreaterEqual(r2, r1)
                 rcli.close()
             finally:
@@ -839,6 +841,302 @@ class TestColdBootRebootRecovery(unittest.TestCase):
                 prx2.stop()
                 srv1.stop()
                 srv2.stop()
+
+    def test_pulse_protocol_proxy_replays_inflight_latency_on_cold_boot(self) -> None:
+        """If criu dump freezes a game while GET_PLAYBACK_LATENCY is in-flight, cold boot MUST
+        replay that request with the exact original client tag so libpulse/winepulse never hangs!"""
+        import socket
+        import struct
+        import threading
+
+        from quick_resume_daemon.pulse_protocol import (
+            PulseProtocolProxy,
+            _PA_CMD_AUTH,
+            _PA_CMD_CREATE_PLAYBACK_STREAM,
+            _PA_CMD_GET_PLAYBACK_LATENCY,
+            _PA_CMD_REPLY,
+            _PA_PSTREAM_CTRL_CHANNEL,
+            _pack_pstream_frame,
+            _parse_latency_reply_indices,
+            _read_one_pstream_frame_blocking,
+            _tag_arb,
+            _tag_u32,
+        )
+
+        class _DropLatencyServer:
+            def __init__(self, sock_path: Path, stream_chan: int, stream_idx: int, drop_latency: bool) -> None:
+                self.sock_path = sock_path
+                self.stream_chan = stream_chan
+                self.stream_idx = stream_idx
+                self.drop_latency = drop_latency
+                self.saw_latency_event = threading.Event()
+                self._stop = threading.Event()
+                self._srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                self._srv.bind(str(sock_path))
+                self._srv.listen(4)
+                self._srv.settimeout(0.2)
+                self._th = threading.Thread(target=self._serve, daemon=True)
+                self._th.start()
+
+            def stop(self) -> None:
+                self._stop.set()
+                try:
+                    self._srv.close()
+                except OSError:
+                    pass
+                self.sock_path.unlink(missing_ok=True)
+
+            def _serve(self) -> None:
+                while not self._stop.is_set():
+                    try:
+                        conn, _ = self._srv.accept()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
+
+            def _handle(self, conn: socket.socket) -> None:
+                conn.settimeout(2.0)
+                try:
+                    while not self._stop.is_set():
+                        ch, _ohi, _olo, _fl, body = _read_one_pstream_frame_blocking(conn, timeout=2.0)
+                        if ch != _PA_PSTREAM_CTRL_CHANNEL:
+                            continue
+                        cmd = struct.unpack_from(">I", body, 1)[0]
+                        tag = struct.unpack_from(">I", body, 6)[0]
+                        if cmd == _PA_CMD_AUTH:
+                            rep = _tag_u32(_PA_CMD_REPLY) + _tag_u32(tag) + _tag_u32(35)
+                        elif cmd == _PA_CMD_CREATE_PLAYBACK_STREAM:
+                            rep = (
+                                _tag_u32(_PA_CMD_REPLY)
+                                + _tag_u32(tag)
+                                + _tag_u32(self.stream_chan)
+                                + _tag_u32(self.stream_idx)
+                                + _tag_u32(16384)
+                            )
+                        elif cmd == _PA_CMD_GET_PLAYBACK_LATENCY:
+                            self.saw_latency_event.set()
+                            if self.drop_latency:
+                                # Simulate CRIU freezing the process before the reply arrives!
+                                continue
+                            rep = (
+                                _tag_u32(_PA_CMD_REPLY)
+                                + _tag_u32(tag)
+                                + b"U" + struct.pack(">Q", 5000)
+                                + b"U" + struct.pack(">Q", 0)
+                                + b"1"
+                                + b"T" + struct.pack(">II", 1, 2)
+                                + b"T" + struct.pack(">II", 1, 3)
+                                + b"r" + struct.pack(">q", 4800)
+                                + b"r" + struct.pack(">q", 2400)
+                            )
+                        else:
+                            rep = _tag_u32(_PA_CMD_REPLY) + _tag_u32(tag)
+                        conn.sendall(_pack_pstream_frame(_PA_PSTREAM_CTRL_CHANNEL, rep))
+                except (ConnectionError, OSError):
+                    pass
+                finally:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            srv1 = _DropLatencyServer(root / "pa1", stream_chan=0, stream_idx=10, drop_latency=True)
+            srv2 = _DropLatencyServer(root / "pa2", stream_chan=7, stream_idx=99, drop_latency=False)
+            prx1 = PulseProtocolProxy(root / "pa1", root / "p1.sock", name="PA1")
+            prx2 = PulseProtocolProxy(root / "pa2", root / "p2.sock", name="PA2")
+            try:
+                prx1.start()
+                cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                cli.settimeout(3.0)
+                cli.connect(str(root / "p1.sock"))
+
+                def _rpc(sock: socket.socket, cmd: int, tag: int, args: bytes) -> bytes:
+                    sock.sendall(_pack_pstream_frame(_PA_PSTREAM_CTRL_CHANNEL, _tag_u32(cmd) + _tag_u32(tag) + args))
+                    for _ in range(16):
+                        ch, _ohi, _olo, _fl, body = _read_one_pstream_frame_blocking(sock, timeout=3.0)
+                        if ch == _PA_PSTREAM_CTRL_CHANNEL and struct.unpack_from(">I", body, 1)[0] == _PA_CMD_REPLY:
+                            if struct.unpack_from(">I", body, 6)[0] == tag:
+                                return body
+                    raise AssertionError(f"missing reply for cmd={cmd} tag={tag}")
+
+                _rpc(cli, _PA_CMD_AUTH, 1, _tag_u32(35) + _tag_arb(b"\x00" * 256))
+                create_args = b"a" + struct.pack(">BBI", 3, 2, 48000) + b"m" + bytes([2, 1, 2]) + _tag_u32(0xFFFFFFFF) + b"N"
+                _rpc(cli, _PA_CMD_CREATE_PLAYBACK_STREAM, 2, create_args)
+
+                # Send GET_PLAYBACK_LATENCY on tag=777 and freeze BEFORE Boot 1 server replies!
+                cli.sendall(
+                    _pack_pstream_frame(
+                        _PA_PSTREAM_CTRL_CHANNEL,
+                        _tag_u32(_PA_CMD_GET_PLAYBACK_LATENCY)
+                        + _tag_u32(777)
+                        + _tag_u32(0)
+                        + b"T" + struct.pack(">II", 1, 2),
+                    )
+                )
+                self.assertTrue(srv1.saw_latency_event.wait(timeout=2.0))
+
+                prx1.pause_for_checkpoint()
+                inodes = prx1.get_active_client_peer_inodes()
+                state = prx1.export_state(allowed_inodes=set(inodes))
+                self.assertEqual(len(state["channels"][0]["pending_inflight"]), 1)
+                self.assertEqual(state["channels"][0]["pending_inflight"][0]["tag"], 777)
+                cli.close()
+                prx1.stop()
+
+                # Boot 2 reconnect MUST automatically replay tag=777 and queue its reply for the client!
+                prx2.start()
+                rec = prx2.cold_reconnect_from_state(state)
+                self.assertEqual(rec, {"channels": 1, "streams": 1})
+                pairs = prx2.prepare_restore_inherit_fds(allowed_inodes=set(inodes))
+                rcli = pairs[inodes[0]]
+                rcli.settimeout(3.0)
+                prx2.resume_after_restore()
+
+                got_777 = None
+                for _ in range(8):
+                    ch, _ohi, _olo, _fl, body = _read_one_pstream_frame_blocking(rcli, timeout=3.0)
+                    if ch == _PA_PSTREAM_CTRL_CHANNEL and struct.unpack_from(">I", body, 1)[0] == _PA_CMD_REPLY:
+                        if struct.unpack_from(">I", body, 6)[0] == 777:
+                            got_777 = body
+                            break
+                self.assertIsNotNone(got_777, "Restored libpulse client MUST receive reply for in-flight tag 777!")
+                lat = _parse_latency_reply_indices(got_777)  # type: ignore[arg-type]
+                self.assertIsNotNone(lat)
+                rcli.close()
+            finally:
+                prx1.stop()
+                prx2.stop()
+                srv1.stop()
+                srv2.stop()
+
+    def test_unwrap_for_criu_strips_scout_on_soldier_entry_point(self) -> None:
+        """Native Linux Steam Linux Runtime wrappers like scout-on-soldier-entry-point-v2 must be stripped."""
+        import importlib.util
+
+        wrap_path = Path(__file__).resolve().parents[1] / "scripts" / "sleepymachine_wrap.py"
+        spec = importlib.util.spec_from_file_location("sleepymachine_wrap_test", wrap_path)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        raw_cmd = [
+            "/home/deck/.local/share/Steam/ubuntu12_32/reaper",
+            "SteamLaunch",
+            "AppId=413150",
+            "--",
+            "/home/deck/.local/share/Steam/ubuntu12_32/steam-launch-wrapper",
+            "--",
+            "/home/deck/.local/share/Steam/steamapps/common/SteamLinuxRuntime/scout-on-soldier-entry-point-v2",
+            "--verb=waitforexitandrun",
+            "--",
+            "/home/deck/.local/share/Steam/steamapps/common/Stardew Valley/StardewValley",
+        ]
+        unwrapped, is_proton = mod._unwrap_for_criu(raw_cmd)
+        self.assertFalse(is_proton)
+        self.assertEqual(
+            unwrapped,
+            ["/home/deck/.local/share/Steam/steamapps/common/Stardew Valley/StardewValley"],
+        )
+
+    def test_proton_launch_does_not_poison_windows_openal_or_sdl_audio_env(self) -> None:
+        """Proton launches MUST NOT set ALSOFT_DRIVERS=pulse or SDL_AUDIODRIVER=pulseaudio (breaks Stardew Valley soft_oal.dll!)."""
+        criu_session_src = (
+            Path(__file__).resolve().parents[1]
+            / "daemon"
+            / "src"
+            / "quick_resume_daemon"
+            / "criu_session.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn('if "pulse" in self.bundle.proxies and not detected_proton:', criu_session_src)
+        self.assertIn('env.pop("ALSOFT_DRIVERS", None)', criu_session_src)
+        self.assertIn('env.pop("SDL_AUDIODRIVER", None)', criu_session_src)
+
+    def test_dev_meta_identity_capture_and_cross_reboot_remap(self) -> None:
+        """Shifted /dev/hidraw* and /dev/input/event* numbers across reboots MUST remap by hardware identity
+        and redirect vanished devices to /dev/null instead of binding unrelated mouse/keyboard nodes."""
+        from quick_resume_daemon.criu_session import (
+            capture_dev_meta_identities,
+            rewrite_dev_meta_for_current_boot,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            images = root / "criu_images"
+            images.mkdir()
+
+            # Boot 1 sysfs layout:
+            #   hidraw9  = 8BitDo controller
+            #   event16  = Microsoft X-Box 360 pad (Steam Virtual Gamepad)
+            #   event17  = Disconnected Bluetooth pad
+            sys1 = root / "sys_boot1"
+            (sys1 / "class/hidraw/hidraw9/device").mkdir(parents=True)
+            (sys1 / "class/hidraw/hidraw9/device/uevent").write_text(
+                "HID_ID=0003:00002DC8:00003109\nHID_NAME=8BitDo Ultimate\nHID_PHYS=usb-0000:00:14.0-1/input0\n",
+                encoding="utf-8",
+            )
+            (sys1 / "class/input/event16/device/id").mkdir(parents=True)
+            (sys1 / "class/input/event16/device/name").write_text("Microsoft X-Box 360 pad\n", encoding="utf-8")
+            (sys1 / "class/input/event16/device/id/bustype").write_text("0003\n", encoding="utf-8")
+            (sys1 / "class/input/event16/device/id/vendor").write_text("045e\n", encoding="utf-8")
+            (sys1 / "class/input/event16/device/id/product").write_text("028e\n", encoding="utf-8")
+
+            (sys1 / "class/input/event17/device/id").mkdir(parents=True)
+            (sys1 / "class/input/event17/device/name").write_text("Old BT Controller\n", encoding="utf-8")
+            (sys1 / "class/input/event17/device/id/bustype").write_text("0005\n", encoding="utf-8")
+            (sys1 / "class/input/event17/device/id/vendor").write_text("054c\n", encoding="utf-8")
+            (sys1 / "class/input/event17/device/id/product").write_text("0ce6\n", encoding="utf-8")
+
+            (images / "sqr-dev-1.meta").write_text("2050\t/dev/hidraw9\n", encoding="utf-8")
+            (images / "sqr-dev-2.meta").write_text("2050\t/dev/input/event16\n", encoding="utf-8")
+            (images / "sqr-dev-3.meta").write_text("2050\t/dev/input/event17\n", encoding="utf-8")
+
+            identities = capture_dev_meta_identities(images, sys_root=sys1)
+            self.assertEqual(len(identities), 3)
+
+            # Boot 2 sysfs layout: numbers SHIFTED!
+            #   hidraw9 is now a Mouse! 8BitDo moved to hidraw4!
+            #   event16 is now a Keyboard! Steam Virtual Xbox 360 pad moved to event22!
+            #   Old BT Controller is gone!
+            sys2 = root / "sys_boot2"
+            (sys2 / "class/hidraw/hidraw9/device").mkdir(parents=True)
+            (sys2 / "class/hidraw/hidraw9/device/uevent").write_text(
+                "HID_ID=0003:00001038:0000183A\nHID_NAME=SteelSeries Aerox Mouse\n",
+                encoding="utf-8",
+            )
+            (sys2 / "class/hidraw/hidraw4/device").mkdir(parents=True)
+            (sys2 / "class/hidraw/hidraw4/device/uevent").write_text(
+                "HID_ID=0003:00002DC8:00003109\nHID_NAME=8BitDo Ultimate\nHID_PHYS=usb-0000:00:14.0-1/input0\n",
+                encoding="utf-8",
+            )
+            (sys2 / "class/input/event16/device/id").mkdir(parents=True)
+            (sys2 / "class/input/event16/device/name").write_text("Razer Keyboard\n", encoding="utf-8")
+            (sys2 / "class/input/event16/device/id/bustype").write_text("0003\n", encoding="utf-8")
+            (sys2 / "class/input/event16/device/id/vendor").write_text("1532\n", encoding="utf-8")
+            (sys2 / "class/input/event16/device/id/product").write_text("0298\n", encoding="utf-8")
+
+            (sys2 / "class/input/event22/device/id").mkdir(parents=True)
+            (sys2 / "class/input/event22/device/name").write_text("Microsoft X-Box 360 pad\n", encoding="utf-8")
+            (sys2 / "class/input/event22/device/id/bustype").write_text("0003\n", encoding="utf-8")
+            (sys2 / "class/input/event22/device/id/vendor").write_text("045e\n", encoding="utf-8")
+            (sys2 / "class/input/event22/device/id/product").write_text("028e\n", encoding="utf-8")
+
+            stats = rewrite_dev_meta_for_current_boot(images, identities, sys_root=sys2)
+            self.assertEqual(stats, {"matched_same": 0, "remapped": 2, "nullified": 1})
+            self.assertEqual((images / "sqr-dev-1.meta").read_text(encoding="utf-8"), "2050\t/dev/hidraw4\n")
+            self.assertEqual((images / "sqr-dev-2.meta").read_text(encoding="utf-8"), "2050\t/dev/input/event22\n")
+            self.assertEqual((images / "sqr-dev-3.meta").read_text(encoding="utf-8"), "2050\t/dev/null\n")
+
+    def test_sqr_criu_helper_nsenter_fix_and_trigger_input_command(self) -> None:
+        helper_src = (
+            Path(__file__).resolve().parents[1] / "scripts" / "sqr_criu_helper.py"
+        ).read_text(encoding="utf-8")
+        self.assertNotIn('"--fork"', helper_src)
+        self.assertIn("def _cmd_trigger_input(", helper_src)
+        self.assertIn("ID_INPUT_JOYSTICK=1", helper_src)
 
 
 if __name__ == "__main__":

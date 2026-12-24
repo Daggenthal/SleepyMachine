@@ -488,6 +488,174 @@ def discover_live_display_env(
     return out
 
 
+def _query_sysfs_dev_identity(dev_path: str, sys_root: Path = Path("/sys")) -> Optional[Dict[str, str]]:
+    """Read stable hardware identity (kind, id_str, name, phys) for `/dev/hidrawN` or `/dev/input/eventN`."""
+    if dev_path.startswith("/dev/hidraw"):
+        dev_name = dev_path[5:]
+        uevent = sys_root / "class" / "hidraw" / dev_name / "device" / "uevent"
+        try:
+            txt = uevent.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            return None
+        id_str = ""
+        name = ""
+        phys = ""
+        for line in txt.splitlines():
+            if line.startswith("HID_ID="):
+                id_str = line.split("=", 1)[1].strip()
+            elif line.startswith("HID_NAME="):
+                name = line.split("=", 1)[1].strip()
+            elif line.startswith("HID_PHYS="):
+                phys = line.split("=", 1)[1].strip()
+        if id_str or name:
+            return {"kind": "hidraw", "id_str": id_str, "name": name, "phys": phys}
+        return None
+
+    if dev_path.startswith("/dev/input/event"):
+        dev_name = dev_path[11:]
+        dev_dir = sys_root / "class" / "input" / dev_name / "device"
+        if not dev_dir.is_dir():
+            return None
+        def _r(sub: str) -> str:
+            try:
+                return (dev_dir / sub).read_text(encoding="utf-8", errors="ignore").strip()
+            except OSError:
+                return ""
+        name = _r("name")
+        phys = _r("phys")
+        bus, ven, prod = _r("id/bustype"), _r("id/vendor"), _r("id/product")
+        id_str = f"{bus}:{ven}:{prod}" if (bus or ven or prod) else ""
+        if id_str or name:
+            return {"kind": "event", "id_str": id_str, "name": name, "phys": phys}
+        return None
+
+    return None
+
+
+def _score_dev_identity(want: Dict[str, str], cand: Dict[str, str]) -> int:
+    if want.get("kind") != cand.get("kind"):
+        return 0
+    w_id, c_id = want.get("id_str", ""), cand.get("id_str", "")
+    w_nm, c_nm = want.get("name", ""), cand.get("name", "")
+    w_ph, c_ph = want.get("phys", ""), cand.get("phys", "")
+    id_ok = bool(w_id and c_id and w_id == c_id)
+    nm_ok = bool(w_nm and c_nm and w_nm == c_nm)
+    ph_ok = bool(w_ph and c_ph and w_ph == c_ph)
+    if id_ok and nm_ok and ph_ok:
+        return 4
+    if id_ok and nm_ok:
+        return 3
+    if id_ok and ph_ok:
+        return 2
+    if nm_ok and (not w_id or w_nm.startswith("Microsoft X-Box")):
+        return 1
+    return 0
+
+
+def capture_dev_meta_identities(
+    images_dir: Path,
+    sys_root: Path = Path("/sys"),
+) -> Dict[str, Dict[str, Any]]:
+    """Capture hardware identities for all `sqr-dev-*.meta` files emitted by `sqr_dev_plugin.so`."""
+    out: Dict[str, Dict[str, Any]] = {}
+    if not images_dir.is_dir():
+        return out
+    for meta_file in sorted(images_dir.glob("sqr-dev-*.meta")):
+        try:
+            raw = meta_file.read_text(encoding="utf-8", errors="ignore").strip()
+        except OSError:
+            continue
+        parts = raw.split("\t")
+        if len(parts) < 2:
+            continue
+        flags_s, dev_path = parts[0], parts[1]
+        ident = _query_sysfs_dev_identity(dev_path, sys_root=sys_root)
+        if ident is not None:
+            out[meta_file.name] = {
+                "flags": flags_s,
+                "orig_path": dev_path,
+                **ident,
+            }
+    return out
+
+
+def rewrite_dev_meta_for_current_boot(
+    images_dir: Path,
+    dev_identities: Dict[str, Dict[str, Any]],
+    sys_root: Path = Path("/sys"),
+) -> Dict[str, int]:
+    """Remap `sqr-dev-*.meta` paths onto the new boot's hardware-matched `/dev/hidraw*` / `/dev/input/event*` nodes.
+
+    Prevents shifted post-reboot device numbers from binding a previous-boot gamepad fd to an
+    unrelated mouse/keyboard node! Unmatched previous-boot devices are cleanly redirected to `/dev/null`
+    so `winebus.sys` disconnects the stale handle and picks up the live controller via udev.
+    """
+    stats = {"matched_same": 0, "remapped": 0, "nullified": 0}
+    if not dev_identities or not images_dir.is_dir():
+        return stats
+
+    # Build candidate table once for the current boot
+    live_cands: Dict[str, List[tuple[str, Dict[str, str]]]] = {"hidraw": [], "event": []}
+    hid_dir = sys_root / "class" / "hidraw"
+    if hid_dir.is_dir():
+        for entry in sorted(hid_dir.iterdir()):
+            if entry.name.startswith("hidraw"):
+                dp = f"/dev/{entry.name}"
+                ident = _query_sysfs_dev_identity(dp, sys_root=sys_root)
+                if ident:
+                    live_cands["hidraw"].append((dp, ident))
+    inp_dir = sys_root / "class" / "input"
+    if inp_dir.is_dir():
+        for entry in sorted(inp_dir.iterdir()):
+            if entry.name.startswith("event"):
+                dp = f"/dev/input/{entry.name}"
+                ident = _query_sysfs_dev_identity(dp, sys_root=sys_root)
+                if ident:
+                    live_cands["event"].append((dp, ident))
+
+    for meta_name, spec in dev_identities.items():
+        meta_file = images_dir / meta_name
+        if not meta_file.is_file():
+            continue
+        kind = str(spec.get("kind") or "")
+        if kind not in live_cands:
+            continue
+        orig_path = str(spec.get("orig_path") or "")
+        flags_s = str(spec.get("flags") or "2050")
+        want = {
+            "kind": kind,
+            "id_str": str(spec.get("id_str") or ""),
+            "name": str(spec.get("name") or ""),
+            "phys": str(spec.get("phys") or ""),
+        }
+        # Fast path: original path still has matching hardware identity
+        cur_ident = _query_sysfs_dev_identity(orig_path, sys_root=sys_root)
+        if cur_ident is not None and _score_dev_identity(want, cur_ident) >= 3:
+            stats["matched_same"] += 1
+            continue
+
+        best_score = 0
+        best_path = ""
+        for cand_path, cand_ident in live_cands[kind]:
+            sc = _score_dev_identity(want, cand_ident)
+            if sc > best_score:
+                best_score = sc
+                best_path = cand_path
+                if best_score >= 4:
+                    break
+
+        target_path = best_path if best_score > 0 else "/dev/null"
+        try:
+            meta_file.write_text(f"{flags_s}\t{target_path}\n", encoding="utf-8")
+            if best_score > 0:
+                stats["remapped"] += 1
+            else:
+                stats["nullified"] += 1
+        except OSError:
+            pass
+    return stats
+
+
 class PrivilegedCriuRunner:
     """Invokes `sqr_criu_helper.sh` directly as root or passwordlessly via `sudo -n`."""
 
@@ -634,6 +802,7 @@ class CriuGameSession:
         self.active_timens_boot_offset: int = 0
         self.hidden_window_ids: List[int] = []
         self.saved_wm_state_names: Dict[int, List[str]] = {}
+        self.saved_dev_meta_identities: Dict[str, Dict[str, Any]] = {}
         self._is_cold_boot_resume: bool = False
         self._stall_bt_captured: bool = False
         self._pre_launch_windows: Set[int] = set()
@@ -1298,6 +1467,7 @@ class CriuGameSession:
         use_zink: bool = False,
         extra_env: Optional[Dict[str, str]] = None,
         wait_ipc_timeout: float = 20.0,
+        is_proton: Optional[bool] = None,
     ) -> int:
         heal_wine_tmp_dir_permissions(self.uid)
         self.session_dir.mkdir(parents=True, exist_ok=True)
@@ -1335,9 +1505,26 @@ class CriuGameSession:
             env["MESA_LOADER_DRIVER_OVERRIDE"] = "zink"
         # Route audio through PulseAudio proxy (pipewire-pulse) so audio streams survive CRIU
         # without losing shared pipewire-memfd mappings across checkpoint/restore.
-        if "pulse" in self.bundle.proxies:
+        # IMPORTANT: NEVER set ALSOFT_DRIVERS=pulse or SDL_AUDIODRIVER=pulseaudio for Proton/Wine
+        # games! Windows soft_oal.dll (e.g. Stardew Valley) and Windows SDL2.dll only support
+        # Windows backends (wasapi/dsound/winmm), which Wine's winepulse.drv already routes to
+        # our PulseProxy via PULSE_SERVER. Setting Linux-only names on Proton kills game audio!
+        detected_proton = (
+            bool(is_proton)
+            if is_proton is not None
+            else (
+                any(Path(str(c)).name in ("proton", "wine", "wine64") for c in cmd)
+                or bool(env.get("STEAM_COMPAT_DATA_PATH"))
+            )
+        )
+        if "pulse" in self.bundle.proxies and not detected_proton:
             env.setdefault("ALSOFT_DRIVERS", "pulse")
             env.setdefault("SDL_AUDIODRIVER", "pulseaudio")
+        elif detected_proton:
+            if env.get("ALSOFT_DRIVERS") == "pulse":
+                env.pop("ALSOFT_DRIVERS", None)
+            if env.get("SDL_AUDIODRIVER") == "pulseaudio":
+                env.pop("SDL_AUDIODRIVER", None)
         # Route Steamworks IPC (`127.0.0.1:57343`) through SteamIpcProxy so Steam stops showing
         # "Playing" / stops counting playtime while suspended and reconnects cleanly on resume!
         if self.steam_proxy.shim_path.is_file() and self.steam_proxy.is_upstream_steam_listening():
@@ -1659,6 +1846,16 @@ class CriuGameSession:
         images_dir = Path(slot.images_dir)
         self._active_images_dir = images_dir
         self._active_slot_dir = images_dir.parent
+        # 1b. On cold-boot resume, remap `sqr-dev-*.meta` char devices (/dev/hidraw*, /dev/input/event*)
+        #     by hardware identity onto the new boot's live sysfs paths BEFORE criu restore opens them!
+        if self._is_cold_boot_resume and self.saved_dev_meta_identities:
+            dev_stats = rewrite_dev_meta_for_current_boot(images_dir, self.saved_dev_meta_identities)
+            self._log(
+                f"Cold-boot input device remap: same={dev_stats['matched_same']}, "
+                f"remapped={dev_stats['remapped']}, nullified={dev_stats['nullified']}"
+            )
+            self.saved_dev_meta_identities = {}
+
         criu_plugins_dir = self.layer_build_dir / "criu_plugins"
         if criu_plugins_dir.is_dir():
             empty_plugins_dir = criu_plugins_dir
@@ -1848,6 +2045,7 @@ class CriuGameSession:
         # Persist complete cold-boot recovery manifest into `slot_dir/reboot_state.json`
         # so this snapshot can be resumed cleanly even after a full reboot or shutdown + power-on!
         try:
+            dev_meta_identities = capture_dev_meta_identities(images_dir)
             reboot_state = {
                 "version": 1,
                 "cold_boot_capable": True,
@@ -1875,6 +2073,7 @@ class CriuGameSession:
                 "used_tcp_close_fallback": self.used_tcp_close_fallback,
                 "hidden_window_ids": list(self.hidden_window_ids),
                 "wm_state_names": {str(k): list(v) for k, v in wm_state_names.items()},
+                "dev_meta_identities": dev_meta_identities,
                 "suspended_at_monotonic": self.suspended_at_monotonic,
                 "suspended_at_boottime": self.suspended_at_boottime,
                 "suspended_at_wall": self.suspended_at_wall,
@@ -2217,6 +2416,7 @@ class CriuGameSession:
             for k, v in raw_wm_states.items()
             if str(k).isdigit() and isinstance(v, list)
         }
+        sess.saved_dev_meta_identities = dict(rb.get("dev_meta_identities") or {})
         sess._is_cold_boot_resume = True
 
         # 4b. Reconnect & replay PulseAudio streams onto new boot's pipewire-pulse server
@@ -2262,6 +2462,27 @@ class CriuGameSession:
         sess.suspended_slot_id = slot.slot_id
         sess.state = "SUSPENDED"
         return sess
+
+    def _trigger_gamepad_udev_async(self, was_cold_boot: bool = False) -> None:
+        """Emit non-destructive gamepad-only udev `add` events so winebus.sys reconnects controllers."""
+        def _worker() -> None:
+            delays = (0.15, 1.2) if was_cold_boot else (0.25,)
+            for d in delays:
+                time.sleep(d)
+                if self.state not in ("RUNNING", "RESUMING") or self.pid <= 0:
+                    return
+                try:
+                    res = self.runner.run(["trigger-input"], timeout=5.0)
+                    if res.get("ok") and was_cold_boot and d == delays[0]:
+                        self._log(
+                            f"Triggered gamepad udev re-discovery "
+                            f"(joysticks={res.get('joystick_triggered', False)}, "
+                            f"hidraw={res.get('hidraw_count', 0)})"
+                        )
+                except Exception:
+                    return
+
+        threading.Thread(target=_worker, name=f"UdevGamepad-{self.app_id}", daemon=True).start()
 
     def _restore_cold_boot_tcp_channels(
         self, repair_specs: List[Dict[str, Any]]
@@ -2453,6 +2674,16 @@ class CriuGameSession:
             compression_codec=slot.compression,
             compression_ratio=slot.compression_ratio,
         )
+        # 1b. On cold-boot resume, remap `sqr-dev-*.meta` char devices (/dev/hidraw*, /dev/input/event*)
+        #     by hardware identity onto the new boot's live sysfs paths BEFORE criu restore opens them!
+        if self._is_cold_boot_resume and self.saved_dev_meta_identities:
+            dev_stats = rewrite_dev_meta_for_current_boot(images_dir, self.saved_dev_meta_identities)
+            self._log(
+                f"Cold-boot input device remap: same={dev_stats['matched_same']}, "
+                f"remapped={dev_stats['remapped']}, nullified={dev_stats['nullified']}"
+            )
+            self.saved_dev_meta_identities = {}
+
         criu_plugins_dir = self.layer_build_dir / "criu_plugins"
         if criu_plugins_dir.is_dir():
             empty_plugins_dir = criu_plugins_dir
@@ -2634,6 +2865,7 @@ class CriuGameSession:
             self.pid = th.layer_status.pid
 
         # 7. Pop X11 window(s) right back onto screen & raise to foreground!
+        was_cold_boot = self._is_cold_boot_resume
         shown_wins = list(self.hidden_window_ids)
         if not shown_wins:
             shown_wins = find_windows_for_pid(self.pid, display=self.upstream_display, extra_pids=[self.ns_pid])
@@ -2641,12 +2873,18 @@ class CriuGameSession:
             shown_wins,
             display=self.upstream_display,
             wm_state_names=self.saved_wm_state_names or None,
-            force_input_focus=self._is_cold_boot_resume,
+            force_input_focus=was_cold_boot,
         )
         self.hidden_window_ids = []
         self.saved_wm_state_names = {}
         self._is_cold_boot_resume = False
         self._stall_bt_captured = False
+
+        # 7b. Re-trigger gamepad/joystick udev `add` uevents so Wine's `winebus.sys`
+        #     (`udev_monitor` -> Windows.Gaming.Input / XInput / DirectInput / HIDInput)
+        #     immediately discovers Steam Input's virtual Xbox 360 controller & connected
+        #     gamepads even when they were created before CRIU restore finished!
+        self._trigger_gamepad_udev_async(was_cold_boot=was_cold_boot)
 
         # 8. Measure exact Warm-Up time to the first genuine post-resume rendered frame!
         baseline_frames = th.layer_status.present_count
