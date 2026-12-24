@@ -326,6 +326,11 @@ class Plugin:
         self._log_dir = get_persistent_log_dir(create=True)
         self._backend_log = self._log_dir / "decky-backend.log"
         self._dlog_writes = 0
+        # TTL caches to prevent Decky QAM's 2s dashboard poll from spawning nested sudo/systemctl
+        # subprocesses or re-reading PNG thumbnails on every single tick!
+        self._criu_auth_cache: Tuple[float, bool, str] = (0.0, False, "")
+        self._power_hooks_cache: Tuple[float, Dict[str, Any]] = (0.0, {})
+        self._thumb_cache: Dict[str, Tuple[int, int, str]] = {}
         try:
             rotate_persistent_logs(self._log_dir)
         except Exception:
@@ -506,9 +511,22 @@ class Plugin:
                 except (OSError, json.JSONDecodeError):
                     cold_rec = False
             item["cold_boot_recoverable"] = cold_rec
-            item["thumbnail_data_url"] = (
-                thumbnail_to_data_url(Path(slot.thumbnail_path)) if slot.thumbnail_path else ""
-            )
+            thumb_url = ""
+            if slot.thumbnail_path:
+                tp = Path(slot.thumbnail_path)
+                try:
+                    st_t = tp.stat()
+                    cached = self._thumb_cache.get(str(tp))
+                    if cached and cached[0] == st_t.st_mtime_ns and cached[1] == st_t.st_size:
+                        thumb_url = cached[2]
+                    else:
+                        thumb_url = thumbnail_to_data_url(tp)
+                        self._thumb_cache[str(tp)] = (st_t.st_mtime_ns, st_t.st_size, thumb_url)
+                        if len(self._thumb_cache) > 64:
+                            self._thumb_cache.clear()
+                except OSError:
+                    thumb_url = ""
+            item["thumbnail_data_url"] = thumb_url
             slots_out.append(item)
         return {
             "total_usage_bytes": self._store.total_usage_bytes(),
@@ -524,11 +542,30 @@ class Plugin:
         out["total_vram_capacity_bytes"] = snap.total_vram_capacity_bytes
         return out
 
+    def _get_power_hooks_cached(self, force: bool = False) -> Dict[str, Any]:
+        now = time.monotonic()
+        ts, cached = self._power_hooks_cache
+        if not force and cached and (now - ts) < 30.0:
+            return dict(cached)
+        fresh = get_power_hook_status(user_home=self._user_home)
+        self._power_hooks_cache = (now, dict(fresh))
+        return fresh
+
+    def _get_criu_auth_cached(self, force: bool = False) -> Tuple[bool, str]:
+        now = time.monotonic()
+        ts, ok_val, err_val = self._criu_auth_cache
+        ttl = 30.0 if ok_val else 5.0
+        if not force and ts > 0.0 and (now - ts) < ttl:
+            return ok_val, err_val
+        ok, err = check_criu_helper_auth(self._criu_helper_path, self._user_home)
+        self._criu_auth_cache = (now, ok, err)
+        return ok, err
+
     def _build_health_dict(self) -> Dict[str, Any]:
         tf = check_thermal_and_fan_health()
         orph = find_orphaned_snapshots(self._store.root_dir)
         bat = read_battery_status(critical_pct=self._store.config.critical_battery_pct)
-        hooks = get_power_hook_status(user_home=self._user_home)
+        hooks = self._get_power_hooks_cached()
         out = asdict(tf)
         out["orphaned_slots"] = orph.orphaned_slot_ids
         out["orphaned_details"] = orph.orphaned_details
@@ -546,7 +583,7 @@ class Plugin:
         enabled_managed = len(enabled_app_ids)
         remote_sessions = discover_remote_sessions()
         running_cls = find_running_steam_games(remote_sessions=remote_sessions)
-        criu_ok, criu_err = check_criu_helper_auth(self._criu_helper_path, self._user_home)
+        criu_ok, criu_err = self._get_criu_auth_cached()
         return {
             "memory": self._build_memory_dict(),
             "storage": self._build_storage_dict(),
@@ -575,7 +612,7 @@ class Plugin:
             self._criu_helper_path,
             self._user_home,
         )
-        ok, err = await asyncio.to_thread(check_criu_helper_auth, self._criu_helper_path, self._user_home)
+        ok, err = await asyncio.to_thread(self._get_criu_auth_cached, True)
         res["criu_helper_authorized"] = ok
         res["criu_helper_error"] = err
         self._dlog(f"CRIU helper auth repair: ok={ok} updated={res.get('updated')} err={err or res.get('error', '')}")
@@ -856,7 +893,7 @@ class Plugin:
         return asdict(out)
 
     async def get_power_hook_status(self) -> Dict[str, Any]:
-        return await asyncio.to_thread(get_power_hook_status, self._user_home)
+        return await asyncio.to_thread(self._get_power_hooks_cached, True)
 
     async def install_power_hooks(self, enable: bool = True) -> Dict[str, Any]:
         hook_candidates = [
@@ -865,6 +902,7 @@ class Plugin:
         ]
         hook_script = next((p for p in hook_candidates if p.is_file()), hook_candidates[0])
         res = await asyncio.to_thread(install_power_hooks, hook_script, bool(enable), self._user_home)
+        self._power_hooks_cache = (0.0, {})
         self._store.update_config(auto_suspend_on_power_event=bool(enable))
         self._dlog(f"Power hooks updated (enable={enable}): {res}")
         return res

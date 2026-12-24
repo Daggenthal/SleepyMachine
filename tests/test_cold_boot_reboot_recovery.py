@@ -1138,6 +1138,71 @@ class TestColdBootRebootRecovery(unittest.TestCase):
         self.assertIn("def _cmd_trigger_input(", helper_src)
         self.assertIn("ID_INPUT_JOYSTICK=1", helper_src)
 
+    def test_x11_protocol_proxy_replays_root_xi2_randr_event_mask_and_skips_glyph_cursor(self) -> None:
+        """Root-window XISelectEvents (XI_RawMotion), RRSelectInput, and CWEventMask MUST survive
+        cold boot onto the new boot's root window, and un-recreated CreateGlyphCursor (op=94) XIDs
+        must NOT be applied in ChangeWindowAttributes (prevents BadCursor)."""
+        import struct
+        from quick_resume_daemon.x11_protocol import X11ProtocolProxy, _X11ChannelProto
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prx = X11ProtocolProxy(root / "up.sock", root / "listen.sock", name="X11RootAudit")
+            proto = _X11ChannelProto(
+                channel_id=1,
+                byte_order="l",
+                client_setup_done=True,
+                server_setup_done=True,
+                old_resource_base=0x02000000,
+                old_root_window=0x00000333,
+            )
+            proto.extensions["XInputExtension"] = (131, 66, 129)
+            proto.major_to_ext[131] = "XInputExtension"
+            proto.extensions["RANDR"] = (140, 89, 147)
+            proto.major_to_ext[140] = "RANDR"
+
+            # 1. XISelectEvents on root window (op=131, sub=46, wid=0x333, num_masks=1, mask payload)
+            xi_mask_payload = struct.pack("<HH", 1, 0) + struct.pack("<HHI", 0, 1, 0x00020000)
+            xi_pkt = struct.pack("<BBHI", 131, 46, (8 + len(xi_mask_payload)) // 4, 0x00000333) + xi_mask_payload
+            prx._record_client_request_locked(proto, xi_pkt, "<")
+
+            # 2. RRSelectInput on root window (op=140, sub=4, wid=0x333, enable=0x0001)
+            rr_pkt = struct.pack("<BBHIHH", 140, 4, 3, 0x00000333, 0x0001, 0)
+            prx._record_client_request_locked(proto, rr_pkt, "<")
+
+            # 3. ChangeWindowAttributes(CWEventMask=0x00400000) on root window
+            cwa_pkt = struct.pack("<BBHIII", 2, 0, 4, 0x00000333, 1 << 11, 0x00400000)
+            prx._record_client_request_locked(proto, cwa_pkt, "<")
+
+            self.assertEqual(proto.root_xi_event_masks, xi_mask_payload)
+            self.assertEqual(proto.root_rr_mask, 0x0001)
+            self.assertEqual(proto.root_event_mask, 0x00400000)
+
+            # Verify CreateGlyphCursor guard in x11_protocol.py source
+            x11_src = (
+                Path(__file__).resolve().parents[1]
+                / "daemon"
+                / "src"
+                / "quick_resume_daemon"
+                / "x11_protocol.py"
+            ).read_text(encoding="utf-8")
+            self.assertIn("recreated_cursors: Set[int] = set()", x11_src)
+            self.assertIn("val not in recreated_cursors", x11_src)
+
+    def test_steam_ipc_proxy_hardening_and_decky_poll_caching(self) -> None:
+        """Verify SteamIpcProxy sets TCP_NODELAY + bounded timeouts + retries, and Decky caches poll checks."""
+        repo = Path(__file__).resolve().parents[1]
+        steam_src = (repo / "daemon" / "src" / "quick_resume_daemon" / "steam_ipc_proxy.py").read_text(encoding="utf-8")
+        self.assertGreaterEqual(steam_src.count("TCP_NODELAY"), 3)
+        self.assertIn("for attempt in range(3):", steam_src)
+        self.assertIn("up.settimeout(2.0)", steam_src)
+        self.assertIn("cli.settimeout(2.0)", steam_src)
+
+        decky_src = (repo / "decky_plugin" / "main.py").read_text(encoding="utf-8")
+        self.assertIn("self._criu_auth_cache", decky_src)
+        self.assertIn("self._power_hooks_cache", decky_src)
+        self.assertIn("self._thumb_cache", decky_src)
+
 
 if __name__ == "__main__":
     unittest.main()

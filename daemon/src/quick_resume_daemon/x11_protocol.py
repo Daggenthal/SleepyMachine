@@ -334,6 +334,11 @@ class _X11ChannelProto:
     major_to_ext: Dict[int, str] = field(default_factory=dict)
     # (ext_name, raw_request_bytes_with_subop)
     ext_version_reqs: List[Tuple[str, bytes]] = field(default_factory=list)
+    # Root-window subscriptions (Wine winex11.drv & SDL2 select XI_RawMotion / RRSelectInput /
+    # CWEventMask directly on DefaultRootWindow, which is NOT in self._windows!)
+    root_xi_event_masks: Optional[bytes] = None
+    root_rr_mask: Optional[int] = None
+    root_event_mask: Optional[int] = None
 
     # Pending requests on original boot (by client_seq & 0xFFFF)
     pending_obs: Dict[int, Tuple[str, Any]] = field(default_factory=dict)
@@ -715,9 +720,13 @@ class X11ProtocolProxy(UnixStreamProxy):
             )
         elif op == 2 and len(pkt) >= hdr + 8:  # ChangeWindowAttributes
             wid, vmask = struct.unpack_from(f"{bo}II", pkt, hdr)
+            vals = _parse_value_list(pkt, bo, vmask, hdr + 8, max_bit=14)
             wst = self._windows.get(wid)
             if wst is not None:
-                wst.attrs.update(_parse_value_list(pkt, bo, vmask, hdr + 8, max_bit=14))
+                wst.attrs.update(vals)
+            elif wid == proto.old_root_window and 11 in vals:
+                # Track CWEventMask (bit 11) selected on the root window (e.g. PropertyChange/Substructure)
+                proto.root_event_mask = int(vals[11])
         elif op == 4 and len(pkt) >= hdr + 4:  # DestroyWindow
             wid = struct.unpack_from(f"{bo}I", pkt, hdr)[0]
             self._destroy_window_tree_locked(wid)
@@ -846,19 +855,23 @@ class X11ProtocolProxy(UnixStreamProxy):
                 elif ext_name == "XInputExtension" and sub == 46 and len(pkt) >= hdr + 8:
                     # XISelectEvents: wid(4), num_mask(2), pad(2), masks...
                     wid = struct.unpack_from(f"{bo}I", pkt, hdr)[0]
+                    raw_masks = pkt[hdr + 4 :]
                     wst = self._windows.get(wid)
                     if wst is not None:
-                        raw_masks = pkt[hdr + 4 :]
                         wst.xi_event_masks = [
                             (c, m) for (c, m) in wst.xi_event_masks if c != proto.channel_id
                         ]
                         wst.xi_event_masks.append((proto.channel_id, raw_masks))
+                    elif wid == proto.old_root_window:
+                        proto.root_xi_event_masks = raw_masks
                 elif ext_name == "RANDR" and sub == 4 and len(pkt) >= hdr + 6:
                     # RRSelectInput: wid(4), enable(2)
                     wid, enable = struct.unpack_from(f"{bo}IH", pkt, hdr)
                     wst = self._windows.get(wid)
                     if wst is not None:
                         wst.rr_masks[proto.channel_id] = enable
+                    elif wid == proto.old_root_window:
+                        proto.root_rr_mask = int(enable)
 
     def _destroy_window_tree_locked(self, wid: int) -> None:
         to_remove = [wid]
@@ -1235,7 +1248,7 @@ class X11ProtocolProxy(UnixStreamProxy):
             ext_name = proto.major_to_ext.get(old_ext, "")
             if ext_name == "XInputExtension" and len(buf) >= 32:
                 evtype = struct.unpack_from(f"{bo}H", buf, 8)[0]
-                if evtype in (2, 3, 4, 5, 6, 7, 8, 9, 10):
+                if evtype in (2, 3, 4, 5, 6, 7, 8, 9, 10, 18, 19, 20):
                     self._patch_u32(buf, bo, 20, self.map_xid_s2c)  # root
                     self._patch_u32(buf, bo, 24, self.map_xid_s2c)  # event
                     self._patch_u32(buf, bo, 28, self.map_xid_s2c)  # child
@@ -1333,6 +1346,13 @@ class X11ProtocolProxy(UnixStreamProxy):
                             [name, base64.b64encode(raw).decode("ascii")]
                             for name, raw in proto.ext_version_reqs
                         ],
+                        "root_xi_event_masks": (
+                            base64.b64encode(proto.root_xi_event_masks).decode("ascii")
+                            if proto.root_xi_event_masks is not None
+                            else None
+                        ),
+                        "root_rr_mask": proto.root_rr_mask,
+                        "root_event_mask": proto.root_event_mask,
                     }
                 )
 
@@ -1547,6 +1567,38 @@ class X11ProtocolProxy(UnixStreamProxy):
                     _send_all_blocking(up, bytes(patched))
                     proto.server_seq += 1
                     self._read_reply_for_seq(up, bo, proto.server_seq)
+
+                # Replay root-window input/RandR/event-mask subscriptions (critical for Wine
+                # winex11.drv XI_RawMotion raw mouse input & SDL2 display notifications!)
+                rxi_b64 = ch_spec.get("root_xi_event_masks")
+                if rxi_b64 and "XInputExtension" in proto.extensions and proto.new_root_window:
+                    raw_masks = base64.b64decode(str(rxi_b64))
+                    proto.root_xi_event_masks = raw_masks
+                    old_maj = proto.extensions["XInputExtension"][0]
+                    new_maj = proto.ext_major_c2s.get(old_maj, old_maj)
+                    total_words = (8 + len(raw_masks)) // 4
+                    xreq = struct.pack(f"{bo}BBHI", new_maj, 46, total_words, proto.new_root_window) + raw_masks
+                    _send_all_blocking(up, xreq)
+                    proto.server_seq += 1
+                rrr = ch_spec.get("root_rr_mask")
+                if rrr is not None and "RANDR" in proto.extensions and proto.new_root_window:
+                    proto.root_rr_mask = int(rrr)
+                    old_maj = proto.extensions["RANDR"][0]
+                    new_maj = proto.ext_major_c2s.get(old_maj, old_maj)
+                    rreq = struct.pack(
+                        f"{bo}BBHIHH", new_maj, 4, 3, proto.new_root_window, int(rrr) & 0xFFFF, 0
+                    )
+                    _send_all_blocking(up, rreq)
+                    proto.server_seq += 1
+                rem = ch_spec.get("root_event_mask")
+                if rem is not None and proto.new_root_window:
+                    proto.root_event_mask = int(rem)
+                    vmask, vbytes = _pack_value_list(bo, {11: int(rem)})
+                    creq = struct.pack(
+                        f"{bo}BBHII", 2, 0, 3 + (len(vbytes) // 4), proto.new_root_window, vmask
+                    ) + vbytes
+                    _send_all_blocking(up, creq)
+                    proto.server_seq += 1
 
                 # Replay all InternAtom calls ONCE on the first connected channel
                 if not atoms_replayed and self._atoms_by_id:
@@ -1833,6 +1885,7 @@ class X11ProtocolProxy(UnixStreamProxy):
             proto.server_seq += 1
 
         # 2e. Cursors
+        recreated_cursors: Set[int] = set()
         for cur_item in state.get("cursors") or []:
             curid, cid, op, b64_raw = int(cur_item[0]), int(cur_item[1]), int(cur_item[2]), str(cur_item[3])
             pair = by_cid.get(cid)
@@ -1850,6 +1903,7 @@ class X11ProtocolProxy(UnixStreamProxy):
                 self._patch_u32(buf, bo, 12, self.map_xid_c2s)
                 _send_all_blocking(ch.upstream_sock, bytes(buf))
                 proto.server_seq += 1
+                recreated_cursors.add(curid)
 
         # 2f. Apply deferred window attributes (background/border pixmap & cursor) now that pixmaps/cursors exist
         for cid, new_wid, dattrs in deferred_win_attrs:
@@ -1862,7 +1916,7 @@ class X11ProtocolProxy(UnixStreamProxy):
             bo = "<" if proto.byte_order == "l" else ">"
             mapped_attrs: Dict[int, int] = {}
             for bit, val in dattrs.items():
-                if bit == 14 and val > 1 and val not in self._cursors:
+                if bit == 14 and val > 1 and val not in recreated_cursors:
                     continue
                 if bit in (0, 2) and val > 1 and val not in self._pixmaps:
                     continue

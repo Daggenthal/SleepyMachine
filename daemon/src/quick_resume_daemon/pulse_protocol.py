@@ -599,8 +599,11 @@ class PulseProtocolProxy(UnixStreamProxy):
         cmd, tag = hdr
         # Track every client->server control request that expects a REPLY/ERROR so if criu dump
         # freezes the process while e.g. GET_PLAYBACK_LATENCY is in flight, cold boot replays it!
-        if tag != _PA_INVALID_INDEX and cmd not in (_PA_CMD_AUTH, _PA_CMD_SET_CLIENT_NAME):
+        if tag != _PA_INVALID_INDEX and cmd not in (_PA_CMD_AUTH, _PA_CMD_SET_CLIENT_NAME, 10):
             proto.pending_inflight[tag] = (cmd, payload)
+            if len(proto.pending_inflight) > 64:
+                oldest_tag = next(iter(proto.pending_inflight))
+                proto.pending_inflight.pop(oldest_tag, None)
         if cmd == _PA_CMD_AUTH:
             ver_info = _read_tag_u32(payload, 10)
             if ver_info is not None:
@@ -651,6 +654,12 @@ class PulseProtocolProxy(UnixStreamProxy):
                         proto.streams[old_ch].mute_val = True
                     elif payload[nxt] == ord("0"):
                         proto.streams[old_ch].mute_val = False
+        elif cmd == _PA_CMD_FLUSH_PLAYBACK_STREAM:
+            cinfo = _read_tag_u32(payload, 10)
+            if cinfo is not None:
+                st = proto.streams.get(cinfo[0])
+                if st is not None:
+                    st.pcm_bytes_since_latency = 0
         elif cmd == _PA_CMD_GET_PLAYBACK_LATENCY:
             cinfo = _read_tag_u32(payload, 10)
             if cinfo is not None:
@@ -759,6 +768,12 @@ class PulseProtocolProxy(UnixStreamProxy):
             proto.pending_trans[tag] = ("create_playback", None)
         elif cmd == _PA_CMD_CREATE_RECORD_STREAM:
             proto.pending_trans[tag] = ("create_record", None)
+        elif cmd == _PA_CMD_FLUSH_PLAYBACK_STREAM:
+            cinfo = _read_tag_u32(payload, 10)
+            if cinfo is not None:
+                st = proto.streams.get(cinfo[0])
+                if st is not None:
+                    st.pcm_bytes_since_latency = 0
         elif cmd == _PA_CMD_GET_PLAYBACK_LATENCY:
             cinfo = _read_tag_u32(payload, 10)
             if cinfo is not None:

@@ -202,6 +202,7 @@ class CriuSessionServer:
         srv.listen(8)
         srv.settimeout(0.5)
         self._srv = srv
+        active_workers: List[threading.Thread] = []
 
         try:
             while not self._stop_event.is_set():
@@ -247,8 +248,15 @@ class CriuSessionServer:
                         except OSError:
                             pass
 
-                threading.Thread(target=_client_worker, args=(conn,), daemon=True).start()
+                th = threading.Thread(target=_client_worker, args=(conn,), daemon=True)
+                active_workers.append(th)
+                active_workers[:] = [t for t in active_workers if t.is_alive()]
+                th.start()
         finally:
+            # Give in-flight TERMINATE/DISCARD/SUSPEND reply writers a brief moment to flush
+            # before the server process exits (prevents "Empty response from SleepyMachine session").
+            for t in list(active_workers):
+                t.join(timeout=0.5)
             try:
                 srv.close()
             except OSError:

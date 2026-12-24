@@ -293,6 +293,10 @@ class SteamIpcProxy:
                 sock = repaired_sockets.get(idx)
                 if sock is None:
                     continue
+                try:
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
                 sock.setblocking(False)
                 cid = self._next_channel_id
                 self._next_channel_id += 1
@@ -361,17 +365,25 @@ class SteamIpcProxy:
         for ch in channels:
             if ch.client_sock is None:
                 continue
-            up = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            try:
-                up.settimeout(3.0)
-                up.connect((self.upstream_host, self.upstream_port))
-                self._replay_setup_frames(up, ch.setup_frames, new_sentinel)
-                up.setblocking(False)
-            except OSError:
+            up: Optional[socket.socket] = None
+            for attempt in range(3):
+                cand = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 try:
-                    up.close()
+                    cand.settimeout(3.0)
+                    cand.connect((self.upstream_host, self.upstream_port))
+                    cand.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    self._replay_setup_frames(cand, ch.setup_frames, new_sentinel)
+                    cand.setblocking(False)
+                    up = cand
+                    break
                 except OSError:
-                    pass
+                    try:
+                        cand.close()
+                    except OSError:
+                        pass
+                    if attempt < 2:
+                        time.sleep(0.25)
+            if up is None:
                 continue
             with self._lock:
                 if ch.upstream_sock is not None:
@@ -624,12 +636,16 @@ class SteamIpcProxy:
             return
         payload = b"".join(out_chunks)
         try:
-            up.setblocking(True)
+            up.settimeout(2.0)
             up.sendall(payload)
-            up.setblocking(False)
             ch.bytes_c2u += len(payload)
         except OSError:
             pass
+        finally:
+            try:
+                up.setblocking(False)
+            except OSError:
+                pass
 
     def _handle_upstream_readable(self, cid: int) -> None:
         with self._lock:
@@ -666,9 +682,13 @@ class SteamIpcProxy:
             return
 
         try:
-            cli.setblocking(True)
+            cli.settimeout(2.0)
             cli.sendall(data)
-            cli.setblocking(False)
             ch.bytes_u2c += len(data)
         except OSError:
             pass
+        finally:
+            try:
+                cli.setblocking(False)
+            except OSError:
+                pass

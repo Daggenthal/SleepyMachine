@@ -35,8 +35,15 @@
    - Added `sqr_criu_helper.py trigger-input` (`udevadm trigger --action=add` scoped strictly to `ID_INPUT_JOYSTICK=1` and gamepad `hidraw` devices — never mice/keyboards), invoked asynchronously right after `THAW` + `show_windows()` (and again at +1.2s on cold boot) so `winebus.sys` immediately reconnects Steam Virtual Gamepad & physical controllers.
 4. **Fixed `nsenter` Diagnostic Invocation (`sqr_criu_helper.py`):**
    - Removed invalid `--fork` from `nsenter` in `_cmd_diag()` so gdb backtraces work cleanly if a stall ever occurs.
-5. **Verification:**
-   - Added 5 regression tests in `tests/test_cold_boot_reboot_recovery.py`; full suite passed (**83 tests, OK**, 1 sandbox-only skip).
+5. **Pre-Release Code Audit Fixes & Optimizations (`x11_protocol.py`, `steam_ipc_proxy.py`, `pulse_protocol.py`, `decky_plugin/main.py`, `session_server.py`, `sleepymachine_wrap.py`):**
+   - **X11 Root-Window Input & Cursor Fixes (`x11_protocol.py`):** Recorded and replayed root-window `XISelectEvents` (`XI_RawMotion`/`XI_RawButtonPress`/`XI_RawKeyPress`), `RRSelectInput`, and core `ChangeWindowAttributes(CWEventMask)` onto `new_root_window` across cold boot (preserving Wine/SDL2 raw mouse input after reboot); added `recreated_cursors` guard so un-recreated `CreateGlyphCursor` (`op=94`) XIDs never cause `BadCursor`; extended XI2 event XID translation to touch events (`18..20`).
+   - **SteamIpcProxy Hardening (`steam_ipc_proxy.py`):** Enabled `TCP_NODELAY` on repaired & reconnected sockets (eliminating 40ms Nagle stalls after resume), bounded `sendall()` with a 2s timeout + `finally: setblocking(False)`, and added 3-attempt reconnect retries (250ms backoff) on cold boot.
+   - **PulseProtocolProxy Polish (`pulse_protocol.py`):** Reset `pcm_bytes_since_latency` on `PA_COMMAND_FLUSH_PLAYBACK_STREAM`, excluded fire-and-forget `PA_COMMAND_EXIT` from `pending_inflight`, and capped `pending_inflight` at 64 entries.
+   - **Decky QAM Polling Optimization (`decky_plugin/main.py`):** Added TTL caches for `check_criu_helper_auth()` (30s ok / 5s fail), `get_power_hook_status()` (30s), and PNG thumbnails (by `mtime_ns`/`size`), eliminating 5+ subprocess spawns (`sudo` PAM spam & `systemctl --user`) and disk re-reads on every 2s QAM poll.
+   - **Session Shutdown & Cold-Boot Env (`session_server.py`, `sleepymachine_wrap.py`):** Drained active RPC worker threads briefly on `serve_forever()` exit so `TERMINATE`/`DISCARD` replies don't drop; forwarded `HOME`, `DBUS_SESSION_BUS_ADDRESS`, and `PULSE_SERVER` into `systemd-run --user` on cold-boot auto-resume.
+6. **Verification:**
+   - Added 7 regression tests in `tests/test_cold_boot_reboot_recovery.py`; full suite passed (**85 tests, OK**, 1 sandbox-only skip).
+   - Live-verified `sqr_criu_helper.sh trigger-input` on SteamOS (`joystick_triggered=true, hidraw_count=5`).
    - Rebuilt `dist/SleepyMachine-decky.zip`.
 
 ---

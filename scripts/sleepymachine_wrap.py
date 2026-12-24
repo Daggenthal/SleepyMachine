@@ -652,12 +652,15 @@ def main() -> int:
                     "--description=SleepyMachine Cold-Boot Resume Session",
                 ]
                 for ek in (
+                    "HOME",
                     "DISPLAY",
                     "WAYLAND_DISPLAY",
                     "GAMESCOPE_WAYLAND_DISPLAY",
                     "XAUTHORITY",
                     "STEAM_QUICK_RESUME_STORE",
                     "XDG_RUNTIME_DIR",
+                    "DBUS_SESSION_BUS_ADDRESS",
+                    "PULSE_SERVER",
                 ):
                     ev = os.environ.get(ek)
                     if ev:
