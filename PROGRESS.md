@@ -1,13 +1,33 @@
 # SleepyMachine — Session Progress & Pickup Guide
 
-**Last Updated:** 2026-12-25 14:02 CST  
+**Last Updated:** 2026-12-25 14:25 CST  
 **Repository:** `https://github.com/Daggenthal/SleepyMachine`  
 **Workspace:** `/home/deck/Documents/SleepyMachine`  
 **Target Hardware:** Valve Steam Machine (RADV NAVI33, 8 GiB VRAM + 16 GiB RAM, Micron 2500 512 GB NVMe, Linux 7.3.9-valve1, 4K `3840×2160` 240 Hz Wayland/KWin + Xwayland `:0` / Gamescope `:1`). Secondary target: Steam Deck (16 GiB unified APU + optional non-Express MicroSD).
 
 ---
 
-## Latest Update (2026-12-25 14:02 CST) — Fixed Permanent Post-Resume Silence Bug (`libpulse` Signed `s->requested_bytes < 0` Catchup Trap in `winepulse.so`)
+## Latest Update (2026-12-25 14:25 CST) — Isolate SteamUI Patches from `MainMenu_uid*` CEF Overlay Popups & Clean Up Post-Resume Yama `ptrace` Noise
+
+### Verified Audio Fix & Root Cause of Rapid-Menu GameMode Freeze (`SleepyMachine-Report-20261225-141439.txt` + Steam CEF Logs):
+- **Confirmed fixed:** `Old School Rally` (`AppID 2824660`) warm-resumed (`1.08 s`) and cold-boot reboot-resumed (`1.29 s`, `1st_frame=1.49 s`) with **working audio & controller** (`AUDIO POST-RESUME: d_pcm=27/27, pcm_nonzero=191/191, req_b=11328`).
+- **Root cause of GameMode UI freeze (`14:12:53`–`14:14:16`):**
+  - Steam's `webhelper.txt`, `webhelper_js.txt`, `steamui_html.txt`, and `journalctl` proved `steamwebhelper` renderer `PID 2842` (hosting `SharedJSContext` + `SP` + `MainMenu_uid2`) deadlocked right when `MainMenu_uid2` (`about:blank?browserviewpopup=1&requestid=1&parentpopup=2`) opened at `14:12:53` and the game exited rapidly at `14:12:56`, until Steam's 80 s watchdog killed it at `14:14:16` (`clienthandler.cpp:6523: killing unresponsive browser for URL about:blank?browserviewpopup=1&requestid=1&parentpopup=2`).
+  - At `14:12:53`, `getSteamUIDocuments()` in `decky_plugin/src/steamPatches.tsx` walked all `g_PopupManager.m_mapPopups` / `GetPopups()` / `BrowserWindowInstances` — attaching `MutationObserver({ childList: true, subtree: true })`, forcing layout flushes (`getBoundingClientRect()`), and calling `navigator.getGamepads()` every `150 ms` across **every** transient CEF `browserviewpopup=1` overlay (`MainMenu_uid2`, `QuickAccess_uid2`, `notificationtoasts_uid2`) at the exact moment `MainMenu_uid2` opened and `trigger-input` / Steam Input virtual gamepad reset fired.
+
+### Fixes Implemented & Verified:
+1. **Strict Main-Window Isolation (`decky_plugin/src/steamPatches.tsx`):**
+   - Added `isMainSteamLibraryDocument()` (`OVERLAY_POPUP_NAME_RE` + `browserviewpopup=1` filter) so `getSteamUIDocuments()` targets **only** `SP` / `GamepadUIMainWindowInstance` / `MainWindowInstance` and **never** touches `MainMenu_uid*`, `QuickAccess_uid*`, `notificationtoasts_uid*`, `contextmenu_*`, or `SharedJSContext`.
+   - Scoped `pollGamepadQuickSuspendChord()` to at most `SharedJSContext` + primary `SP` `navigator` (200 ms interval, never calling `getGamepads()` on overlay popups).
+   - Skipped idle `ensureObserversAttached()` / `PopupManager` traversal in `periodicSyncTimer` and `suspendedStore.subscribe()` when no games are suspended and no UI is injected.
+2. **Eliminated Post-Resume Yama `ptrace attach` Kernel Warnings (`daemon/src/quick_resume_daemon/criu_session.py`):**
+   - Added `include_syscall: bool = True` to `_snapshot_tree_processes()` and passed `include_syscall=False` in `_log_post_resume_audio_snapshot()` so reading container thread CPU no longer triggers `/proc/<pid>/syscall` Yama ptrace warnings on CRIU-restored processes.
+3. **Verification & Packaging:**
+   - Verified `npm --prefix decky_plugin run typecheck`, rebuilt `dist/SleepyMachine-decky.zip`, and ran the full Python unit test suite (**112 tests, OK**, 1 sandbox-only skip).
+
+---
+
+## Earlier Update (2026-12-25 14:02 CST) — Fixed Permanent Post-Resume Silence Bug (`libpulse` Signed `s->requested_bytes < 0` Catchup Trap in `winepulse.so`)
 
 ### Root Cause Proven (from `SleepyMachine-Report-20261225-135242.txt` + `libpulse.so.0` & `winepulse.so` Disassembly):
 - `AUDIO SILENCE DIAG` proved PipeWire-Pulse (`sidx=325`, uncorked, unmuted, 100%), `audio_client_ma` (`winepulse.so`), and all FMOD threads were alive — yet right after same-boot resume `[13:52:31]` emitted `pulse=(+620913/+0B)`, followed forever by `pulse=(+401024/+28406B nz=0/204)` (`d_pcm=0/50`).

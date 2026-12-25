@@ -3086,6 +3086,28 @@ class TestColdBootRebootRecovery(unittest.TestCase):
                 stop_srv.set()
                 srv.close()
 
+    def test_steam_patches_exclude_overlay_popups_and_audio_diag_skips_proc_syscall(self) -> None:
+        """steamPatches.tsx MUST strictly exclude transient CEF browserviewpopup overlay windows
+        (MainMenu_uid*, QuickAccess_uid*, notificationtoasts_uid*) from MutationObservers, DOM
+        sync, and navigator.getGamepads() polling (prevents SteamOS MainMenu_uid2 CEF freeze),
+        and post-resume audio diag MUST pass include_syscall=False to avoid Yama ptrace warnings."""
+        repo_root = Path(__file__).resolve().parents[1]
+        patches_src = (repo_root / "decky_plugin" / "src" / "steamPatches.tsx").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("OVERLAY_POPUP_NAME_RE", patches_src)
+        self.assertIn('search.includes("browserviewpopup=1")', patches_src)
+        self.assertIn("isMainSteamLibraryDocument(", patches_src)
+        self.assertNotIn("pm?.GetPopups?.()", patches_src)
+        self.assertNotIn("winStore?.BrowserWindowInstances", patches_src)
+        self.assertNotIn("GetFocusedWindowInstance?.()", patches_src.split("export function getSteamUIDocuments()")[1].split("return docs;")[0])
+
+        criu_src = (
+            repo_root / "daemon" / "src" / "quick_resume_daemon" / "criu_session.py"
+        ).read_text(encoding="utf-8")
+        self.assertIn("def _snapshot_tree_processes(self, include_syscall: bool = True)", criu_src)
+        self.assertIn("self._snapshot_tree_processes(include_syscall=False)", criu_src)
+
 
 if __name__ == "__main__":
     unittest.main()

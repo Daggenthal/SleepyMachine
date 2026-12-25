@@ -403,14 +403,43 @@ class SuspendedSessionStore {
 
 export const suspendedStore = new SuspendedSessionStore();
 
+const OVERLAY_POPUP_NAME_RE =
+  /^(?:MainMenu|QuickAccess|notificationtoasts|contextmenu|Overlay|Keyboard|SharedJSContext)/i;
+
+function isMainSteamLibraryDocument(
+  d: Document | null | undefined,
+  popupName?: string
+): d is Document {
+  if (!d) return false;
+  try {
+    if (!d.body || d === document) return false;
+    const win = d.defaultView;
+    if (!win || win.closed) return false;
+    if (popupName && OVERLAY_POPUP_NAME_RE.test(popupName)) return false;
+    const winName = String(win.name || "");
+    if (winName && OVERLAY_POPUP_NAME_RE.test(winName)) return false;
+    const search = String(win.location?.search || "");
+    if (search.includes("browserviewpopup=1")) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Collect all visible Steam Gaming Mode / Big Picture DOM Documents (starting with `SP`).
+ * Collect ONLY the main visible Steam Gaming Mode / Big Picture Library Documents (`SP`).
+ *
+ * CRITICAL: Never include transient CEF `browserviewpopup=1` overlay windows (`MainMenu_uid*`,
+ * `QuickAccess_uid*`, `notificationtoasts_uid*`, `contextmenu_*`) or `SharedJSContext`:
+ * attaching MutationObservers, forcing layout reflows, or calling `navigator.getGamepads()`
+ * on `MainMenu_uid*` while rapidly opening/closing the Steam Menu can deadlock Steam's
+ * CEF renderer (`clienthandler.cpp: killing unresponsive browser for browserviewpopup=1`).
  */
 export function getSteamUIDocuments(): Document[] {
   const docs: Document[] = [];
-  const addDoc = (d: Document | null | undefined) => {
+  const addDoc = (d: Document | null | undefined, popupName?: string) => {
     try {
-      if (d && d.body && !d.defaultView?.closed && !docs.includes(d)) {
+      if (isMainSteamLibraryDocument(d, popupName) && !docs.includes(d)) {
         docs.push(d);
       }
     } catch {
@@ -425,20 +454,12 @@ export function getSteamUIDocuments(): Document[] {
     addDoc(winStore?.GamepadUIMainWindowInstance?.m_BrowserWindow?.document);
     addDoc(winStore?.MainWindowInstance?.BrowserWindow?.document);
     addDoc(winStore?.MainWindowInstance?.m_BrowserWindow?.document);
-    const focused = (window as any).SteamUIStore?.GetFocusedWindowInstance?.();
-    addDoc(focused?.BrowserWindow?.document);
-    addDoc(focused?.m_BrowserWindow?.document);
     const uiWindows = winStore?.SteamUIWindows;
     if (Array.isArray(uiWindows)) {
       for (const inst of uiWindows) {
-        addDoc(inst?.BrowserWindow?.document);
-        addDoc(inst?.m_BrowserWindow?.document);
-      }
-    }
-    const instances = winStore?.BrowserWindowInstances;
-    if (Array.isArray(instances)) {
-      for (const inst of instances) {
-        addDoc(inst?.BrowserWindow?.document);
+        const name = String(inst?.m_strName || inst?.params?.strName || "");
+        addDoc(inst?.BrowserWindow?.document, name);
+        addDoc(inst?.m_BrowserWindow?.document, name);
       }
     }
   } catch {
@@ -447,24 +468,20 @@ export function getSteamUIDocuments(): Document[] {
 
   try {
     const pm = (window as any).g_PopupManager;
-    addDoc(pm?.GetExistingPopup?.("SP")?.window?.document);
+    addDoc(pm?.GetExistingPopup?.("SP")?.window?.document, "SP");
     const mapPopups = pm?.m_mapPopups;
-    if (mapPopups && typeof mapPopups.values === "function") {
-      for (const pop of mapPopups.values()) {
-        addDoc(pop?.window?.document);
-      }
-    }
-    const popups = pm?.GetPopups?.();
-    if (Array.isArray(popups)) {
-      for (const pop of popups) {
-        addDoc(pop?.window?.document);
+    if (mapPopups && typeof mapPopups.entries === "function") {
+      for (const [key, pop] of mapPopups.entries()) {
+        const name = String(key || pop?.m_strName || "");
+        if (name === "SP" || name.startsWith("SP BPM")) {
+          addDoc(pop?.window?.document, name);
+        }
       }
     }
   } catch {
     // Ignore PopupManager access errors
   }
 
-  addDoc(document);
   return docs;
 }
 
@@ -1080,15 +1097,16 @@ function pollGamepadQuickSuspendChord(): void {
     chordHeldSinceMs = 0;
     return;
   }
-  // Standard W3C Gamepad mapping: L1=4, R1=5, View/Select=8 (works across Steam Deck, Xbox, DualSense)
+  // Standard W3C Gamepad mapping: L1=4, R1=5, View/Select=8 (works across Steam Deck, Xbox, DualSense).
+  // Poll ONLY SharedJSContext + the primary SP window (NEVER overlay popups like MainMenu_uid*
+  // or QuickAccess_uid*, which are transient browserviewpopup frames).
   let chordActive = false;
   try {
-    const docs = getSteamUIDocuments();
     const navs: Navigator[] = [navigator];
-    for (const d of docs) {
-      if (d.defaultView?.navigator && !navs.includes(d.defaultView.navigator)) {
-        navs.push(d.defaultView.navigator);
-      }
+    const mainDoc = getSteamUIDocuments()[0];
+    const mainNav = mainDoc?.defaultView?.navigator;
+    if (mainNav && !navs.includes(mainNav)) {
+      navs.push(mainNav);
     }
     for (const nav of navs) {
       const pads = nav.getGamepads ? nav.getGamepads() : [];
@@ -1224,16 +1242,20 @@ export function installSteamPatches(): void {
   };
 
   storeUnsub = suspendedStore.subscribe((map) => {
-    ensureObserversAttached(scheduleSync);
+    if (map.size > 0 || hasInjectedUi) {
+      ensureObserversAttached(scheduleSync);
+    }
     syncAllSteamUI(map);
   });
 
   ensureObserversAttached(scheduleSync);
   periodicSyncTimer = window.setInterval(() => {
+    const sessions = suspendedStore.getAll();
+    if (sessions.size === 0 && !hasInjectedUi) return;
     ensureObserversAttached(scheduleSync);
-    syncAllSteamUI(suspendedStore.getAll());
+    syncAllSteamUI(sessions);
   }, 1500);
-  chordPollTimer = window.setInterval(pollGamepadQuickSuspendChord, 150);
+  chordPollTimer = window.setInterval(pollGamepadQuickSuspendChord, 200);
 }
 
 export function uninstallSteamPatches(): void {

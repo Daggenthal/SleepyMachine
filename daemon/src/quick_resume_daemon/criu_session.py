@@ -1696,7 +1696,7 @@ class CriuGameSession:
             out["steam"] = {"error": str(exc)}
         return out
 
-    def _snapshot_tree_processes(self) -> List[Dict[str, Any]]:
+    def _snapshot_tree_processes(self, include_syscall: bool = True) -> List[Dict[str, Any]]:
         if self.pid <= 0:
             return []
         rows: List[Dict[str, Any]] = []
@@ -1706,15 +1706,16 @@ class CriuGameSession:
             except OSError:
                 continue
             wchan = ""
-            try:
-                wchan = Path(f"/proc/{p}/wchan").read_text(encoding="utf-8", errors="ignore").strip()
-            except OSError:
-                pass
             sc_toks: List[str] = []
-            try:
-                sc_toks = Path(f"/proc/{p}/syscall").read_text(encoding="utf-8", errors="ignore").strip().split()[:3]
-            except OSError:
-                pass
+            if include_syscall:
+                try:
+                    wchan = Path(f"/proc/{p}/wchan").read_text(encoding="utf-8", errors="ignore").strip()
+                except OSError:
+                    pass
+                try:
+                    sc_toks = Path(f"/proc/{p}/syscall").read_text(encoding="utf-8", errors="ignore").strip().split()[:3]
+                except OSError:
+                    pass
             state = ""
             try:
                 st_raw = Path(f"/proc/{p}/stat").read_text(encoding="utf-8", errors="ignore")
@@ -3973,7 +3974,7 @@ class CriuGameSession:
             top_threads: List[str] = []
             hot_pids: List[int] = []
             try:
-                tree_rows = self._snapshot_tree_processes()
+                tree_rows = self._snapshot_tree_processes(include_syscall=False)
                 proc_list: List[Tuple[int, str]] = [
                     (int(r["pid"]), str(r.get("comm") or ""))
                     for r in tree_rows
