@@ -611,3 +611,17 @@ After diagnosing the first real-world **Unreal Engine 5.3 + DirectX 12 (`DragonS
   - Added full `RENDER` extension XID translation (`CreatePicture`, `CreateCursor`, `Composite`, `CreateAnimCursor`, etc.) and exception guards on cold-boot translation paths, plus `buf[0] & 0x7F` framing for `SendEvent`-flagged GenericEvents.
   - Upgraded `_cmd_diag` (`--bt`) to prioritize `Thread 1`, running (`R`) threads, and `winex11`/`libX11`/`pthread_mutex_lock`/`dxvk-submit` threads ahead of idle `dxvk-shader-*` worker pools so any future menu/input freeze pinpoints the exact mutex holder immediately.
 - **Verification:** `96` Python unit tests (`95` ok, `1` sandbox-skipped `unshare`) and `dist/SleepyMachine-decky.zip` repackaged.
+
+---
+
+## Latest Milestone (2026-12-24 — Startup-Hang Watchdog Fix, Full Wine Tree Diagnostics & Wrapper Env Ordering)
+
+- **Fresh-Boot Gaming Mode Proton Startup Hang Investigation (`RS:Dragonwilds` `1374490`):**
+  - Confirmed `Pathogenic` (`3808690`) cold-boot resume works cleanly after full reboot, and disabling `RS:Dragonwilds` in SleepyMachine immediately lets it launch cleanly.
+  - Diffed failing `RS:Dragonwilds` runs (`18:35`, `18:38`, `18:40`) against succeeding runs (`17:48` Gaming Mode, `18:40` without SleepyMachine, `18:49` Desktop Mode, plus 4 nested `gamescope` runs including `2560x1440@240`, `Pathogenic` suspended on `:90`, full `gamescope-environment`, `ibus-x11`, and `MANGOHUD=1`). Every Desktop Mode and nested `gamescope` launch succeeded; the deterministic `sc=0` / `vram=16MiB` / `rss=1503MiB` / `LogInit: XR: Mobile Multiview is Disabled` deadlock only reproduces on a fresh boot directly into Gaming Mode.
+  - **Root cause of missing stall backtraces:** `CriuGameSession._monitor_loop()` gated startup-hang detection on `cpu_pct < 2.0`, which never fired because UE5/Wine background heartbeat threads idle at `3.5–7.9%` CPU while the main thread is deadlocked.
+- **Fixes Implemented (`criu_session.py`, `scripts/sqr_criu_helper.py`, `scripts/sleepymachine_wrap.py`):**
+  - Replaced `cpu_pct < 2.0` with `is_startup_hang_sample()` (`sc == 0`, `pres == 0`, `x11 == 0`, `pulse == 0`, `cpu_pct < 20.0`, static `vram_mib`, and `< 5 MiB` `rss_mib` drift for `>= 10s`) and extended `_startup_watch_until` to `120s`.
+  - Upgraded `_capture_live_stall_diag()` and `sqr_criu_helper.py diag --bt` to log full proxy channel queues (`LIVE STALL PROXIES`), every process in the namespace tree (`LIVE STALL TREE`), sanitized launch env (`LIVE STALL LAUNCH ENV`), prioritized `gdb --bt` (including `win32u`, `XOpenIM`/`XIM`, `libdbus`, `libudev`, `winebus`, `server_call`, `FT_`/`FcConfig`), open special fds (`special_fds`), and sibling Wine helpers (`wineserver`, `explorer.exe`, `xalia.exe`, `services.exe`).
+  - Fixed `_serve_session()` in `scripts/sleepymachine_wrap.py` to apply `extra_env` to `os.environ` *before* constructing `SnapshotStore(store_dir)` so `STEAM_QUICK_RESUME_STORE` overrides are honored.
+- **Verification:** `97` Python unit tests (`96` ok, `1` sandbox-skipped `unshare`) and `dist/SleepyMachine-decky.zip` repackaged.

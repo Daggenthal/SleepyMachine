@@ -771,6 +771,75 @@ class ResumeOutcome:
     error_detail: str = ""
 
 
+def is_startup_hang_sample(
+    tracked_swapchains: int,
+    present_count: int,
+    x11_delta_bytes: int,
+    pulse_delta_bytes: int,
+    cpu_pct: float,
+    vram_mib: float,
+    prev_vram_mib: Optional[float],
+    rss_mib: float,
+    prev_rss_mib: Optional[float],
+) -> bool:
+    """Return True when a freshly launched game appears deadlocked before its first swapchain.
+
+    UE5 / Unity / Proton games typically burn 3–10% CPU on background heartbeat/async-log
+    threads even while the main game thread is completely deadlocked, so gating strictly on
+    `cpu_pct < 2.0` misses real hangs. Requiring static VRAM, static RSS (<5 MiB delta),
+    zero X11/Pulse traffic, `sc == 0`, `pres == 0`, and `cpu_pct < 20.0` reliably catches
+    startup deadlocks without false-triggering during active shader compilation or asset loads.
+    """
+    if tracked_swapchains != 0 or present_count != 0:
+        return False
+    if x11_delta_bytes != 0 or pulse_delta_bytes != 0:
+        return False
+    if cpu_pct >= 20.0:
+        return False
+    if prev_vram_mib is None or vram_mib != prev_vram_mib:
+        return False
+    if prev_rss_mib is None or abs(rss_mib - prev_rss_mib) >= 5.0:
+        return False
+    return True
+
+
+_DIAG_ENV_KEYS = (
+    "DISPLAY",
+    "GAMESCOPE_WAYLAND_DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XAUTHORITY",
+    "XDG_CURRENT_DESKTOP",
+    "XDG_SESSION_TYPE",
+    "XDG_SESSION_DESKTOP",
+    "XDG_DESKTOP_PORTAL_DIR",
+    "GTK_IM_MODULE",
+    "QT_IM_MODULE",
+    "XMODIFIERS",
+    "MANGOHUD",
+    "MANGOHUD_CONFIGFILE",
+    "DISABLE_GAMESCOPE_WSI",
+    "ENABLE_GAMESCOPE_WSI",
+    "DISABLE_VK_LAYER_VALVE_steam_overlay_1",
+    "VK_ADD_IMPLICIT_LAYER_PATH",
+    "vk_xwayland_wait_ready",
+    "WINEDLLOVERRIDES",
+    "PROTON_NO_NTSYNC",
+    "WINE_DISABLE_QPC_TSC",
+    "SQR_DISABLE_USERFAULTFD",
+    "SQR_REMAP_MONOTONIC_RAW",
+    "SQR_STEAM_IPC_PROXY_PORT",
+    "PULSE_SERVER",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS",
+    "STEAM_MULTIPLE_XWAYLANDS",
+    "SteamDeck",
+    "SteamGamepadUI",
+    "SteamTenfoot",
+    "LD_PRELOAD",
+    "PATH",
+)
+
+
 class CriuGameSession:
     """Manages one game launched inside a CRIU-ready namespace + stateful proxy bundle."""
 
@@ -846,6 +915,7 @@ class CriuGameSession:
         self._post_resume_watch_until: float = 0.0
         self._startup_watch_until: float = 0.0
         self._last_stall_diag_ts: float = 0.0
+        self._launch_env_summary: Dict[str, str] = {}
         self.last_slot_raw_bytes: int = 0
         self.last_slot_compressed_bytes: int = 0
         self.last_slot_vram_evicted_bytes: int = 0
@@ -1306,17 +1376,102 @@ class CriuGameSession:
             pass
         return totals
 
+    def _snapshot_proxy_diagnostics(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        for name, prx in self.bundle.proxies.items():
+            try:
+                with prx._lock:
+                    chans = []
+                    for cid, ch in sorted(prx._channels.items()):
+                        item: Dict[str, Any] = {
+                            "cid": cid,
+                            "c2u": int(getattr(ch, "bytes_c2u", 0) or 0),
+                            "u2c": int(getattr(ch, "bytes_u2c", 0) or 0),
+                            "q_c2u": len(getattr(ch, "buffered_from_client", ())),
+                            "q_u2c": len(getattr(ch, "buffered_from_upstream", ())),
+                            "cli": ch.client_sock is not None,
+                            "up": ch.upstream_sock is not None,
+                        }
+                        protos = getattr(prx, "_protos", None)
+                        if isinstance(protos, dict) and cid in protos:
+                            pr = protos[cid]
+                            item["seq"] = int(getattr(pr, "client_seq", 0) or 0)
+                            item["trans"] = bool(getattr(pr, "translating", False))
+                        chans.append(item)
+                    out[name] = {"paused": bool(getattr(prx, "_paused", False)), "channels": chans}
+            except Exception as exc:
+                out[name] = {"error": str(exc)}
+        try:
+            with self.steam_proxy._lock:
+                out["steam"] = {
+                    "paused": bool(getattr(self.steam_proxy, "_paused", False)),
+                    "sentinel_pid": int(getattr(self.steam_proxy, "sentinel_pid", 0) or 0),
+                    "channels": [
+                        {
+                            "cid": cid,
+                            "c2u": int(getattr(ch, "bytes_c2u", 0) or 0),
+                            "u2c": int(getattr(ch, "bytes_u2c", 0) or 0),
+                        }
+                        for cid, ch in sorted(self.steam_proxy._channels.items())
+                    ],
+                }
+        except Exception as exc:
+            out["steam"] = {"error": str(exc)}
+        return out
+
+    def _snapshot_tree_processes(self) -> List[Dict[str, Any]]:
+        if self.pid <= 0:
+            return []
+        rows: List[Dict[str, Any]] = []
+        for p in sorted(_collect_tree_pids(self.pid, include_ns_pids=False)):
+            try:
+                comm = Path(f"/proc/{p}/comm").read_text(encoding="utf-8", errors="ignore").strip()
+                wchan = Path(f"/proc/{p}/wchan").read_text(encoding="utf-8", errors="ignore").strip()
+                sc_toks = Path(f"/proc/{p}/syscall").read_text(encoding="utf-8", errors="ignore").strip().split()[:3]
+                state = ""
+                try:
+                    st_raw = Path(f"/proc/{p}/stat").read_text(encoding="utf-8", errors="ignore")
+                    rp = st_raw.rfind(")")
+                    if rp >= 0:
+                        state = st_raw[rp + 2 :].split()[0]
+                except (OSError, IndexError):
+                    pass
+                rss_kb = 0
+                try:
+                    for ln in Path(f"/proc/{p}/status").read_text(encoding="utf-8", errors="ignore").splitlines():
+                        if ln.startswith("VmRSS:"):
+                            parts = ln.split()
+                            if len(parts) >= 2 and parts[1].isdigit():
+                                rss_kb = int(parts[1])
+                            break
+                except OSError:
+                    pass
+                rows.append(
+                    {
+                        "pid": p,
+                        "comm": comm,
+                        "rss_mib": round(rss_kb / 1024.0, 1),
+                        "state": state,
+                        "wchan": wchan,
+                        "sc": " ".join(sc_toks),
+                    }
+                )
+            except OSError:
+                continue
+        return rows
+
     def _capture_live_stall_diag(self, reason: str, proxy_deltas: Dict[str, tuple[int, int]]) -> None:
         now = time.monotonic()
         if (now - self._last_stall_diag_ts) < 12.0:
             return
         self._last_stall_diag_ts = now
 
+        is_startup_hang = reason.startswith("startup hang")
         diag_pid = self.pid
         stem = self.ipc_socket.stem
         if stem.startswith("layer-") and stem[6:].isdigit():
             diag_pid = self._resolve_ns_pid_to_host_pid(int(stem[6:]))
-        if reason.startswith("startup hang"):
+        if is_startup_hang:
             heaviest = self._find_heaviest_tree_pid()
             if heaviest > 0:
                 diag_pid = heaviest
@@ -1333,6 +1488,32 @@ class CriuGameSession:
         self._log(header)
         self._live_log(header)
 
+        try:
+            px_diag = f"LIVE STALL PROXIES: {json.dumps(self._snapshot_proxy_diagnostics())[:4000]}"
+            self._log(px_diag)
+            self._live_log(px_diag)
+        except Exception:
+            pass
+
+        tree_rows: List[Dict[str, Any]] = []
+        try:
+            tree_rows = self._snapshot_tree_processes()
+            if tree_rows:
+                tree_line = f"LIVE STALL TREE ({len(tree_rows)} procs): {json.dumps(tree_rows)[:4000]}"
+                self._log(tree_line)
+                self._live_log(tree_line)
+        except Exception:
+            pass
+
+        if is_startup_hang and self._launch_env_summary:
+            try:
+                env_line = f"LIVE STALL LAUNCH ENV: {json.dumps(self._launch_env_summary)[:4000]}"
+                self._log(env_line)
+                self._live_log(env_line)
+            except Exception:
+                pass
+
+        first_bt_capture = False
         if diag_pid > 0 and is_pid_alive(diag_pid):
             try:
                 # Capture gdb backtraces once on the first stall so any future stall report
@@ -1341,6 +1522,7 @@ class CriuGameSession:
                 diag_timeout = 10.0
                 if not self._stall_bt_captured and shutil.which("gdb"):
                     self._stall_bt_captured = True
+                    first_bt_capture = True
                     diag_cmd.append("--bt")
                     diag_timeout = 25.0
                 diag = self.runner.run(diag_cmd, timeout=diag_timeout)
@@ -1349,6 +1531,32 @@ class CriuGameSession:
                 self._live_log(diag_line)
             except Exception as exc:
                 self._live_log(f"LIVE STALL DIAG warning: {exc}")
+
+        # On a startup hang, also inspect key Wine helper processes (wineserver / explorer.exe /
+        # xalia.exe / services.exe) so cross-process Wine/X11 deadlocks are captured in one shot!
+        if is_startup_hang and first_bt_capture and tree_rows:
+            inspected = 0
+            for row in tree_rows:
+                spid = int(row.get("pid") or 0)
+                scomm = str(row.get("comm") or "").lower()
+                if spid <= 0 or spid == diag_pid or not is_pid_alive(spid):
+                    continue
+                if any(k in scomm for k in ("wineserver", "explorer.exe", "xalia.exe", "services.exe")):
+                    try:
+                        scmd = ["diag", "--pid", str(spid)]
+                        stimeout = 10.0
+                        if any(k in scomm for k in ("explorer.exe", "xalia.exe")) and shutil.which("gdb"):
+                            scmd.append("--bt")
+                            stimeout = 20.0
+                        sdiag = self.runner.run(scmd, timeout=stimeout)
+                        sline = f"LIVE STALL SIBLING DIAG ({scomm} PID {spid}): {json.dumps(sdiag)[:12000]}"
+                        self._log(sline)
+                        self._live_log(sline)
+                        inspected += 1
+                        if inspected >= 3:
+                            break
+                    except Exception as exc:
+                        self._live_log(f"LIVE STALL SIBLING DIAG warning ({scomm} {spid}): {exc}")
 
         if self.game_log.is_file():
             try:
@@ -1382,6 +1590,8 @@ class CriuGameSession:
         def _monitor_loop() -> None:
             prev_presents: Optional[int] = None
             prev_cpu_ticks: Optional[int] = None
+            prev_vram_mib: Optional[float] = None
+            prev_rss_mib: Optional[float] = None
             prev_ts = time.monotonic()
             prev_px = self._snapshot_proxy_bytes()
             zero_frame_secs = 0.0
@@ -1404,6 +1614,8 @@ class CriuGameSession:
                 if not watching or self.state != "RUNNING" or self.pid <= 0:
                     prev_presents = None
                     prev_cpu_ticks = None
+                    prev_vram_mib = None
+                    prev_rss_mib = None
                     zero_frame_secs = 0.0
                     startup_stall_secs = 0.0
                     prev_ts = now
@@ -1414,6 +1626,8 @@ class CriuGameSession:
                     if self.state != "RUNNING" or self.pid <= 0:
                         prev_presents = None
                         prev_cpu_ticks = None
+                        prev_vram_mib = None
+                        prev_rss_mib = None
                         zero_frame_secs = 0.0
                         startup_stall_secs = 0.0
                         continue
@@ -1500,19 +1714,23 @@ class CriuGameSession:
                                 else f"0 frames for {zero_frame_secs:.0f}s (x11 +{x11_c + x11_u}B)"
                             )
                             self._capture_live_stall_diag(reason, px_deltas)
-                    elif (
-                        layer_st.tracked_swapchains == 0
-                        and cur_pres == 0
-                        and (x11_c + x11_u) == 0
-                        and (pulse_c + pulse_u) == 0
-                        and cpu_pct < 2.0
+                    elif is_startup_hang_sample(
+                        tracked_swapchains=int(layer_st.tracked_swapchains),
+                        present_count=cur_pres,
+                        x11_delta_bytes=x11_c + x11_u,
+                        pulse_delta_bytes=pulse_c + pulse_u,
+                        cpu_pct=cpu_pct,
+                        vram_mib=vram_mib,
+                        prev_vram_mib=prev_vram_mib,
+                        rss_mib=rss_mib,
+                        prev_rss_mib=prev_rss_mib,
                     ):
                         zero_frame_secs = 0.0
                         startup_stall_secs += dt
-                        if startup_stall_secs >= 12.0:
+                        if startup_stall_secs >= 10.0:
                             reason = (
-                                f"startup hang before swapchain (sc=0, cpu={cpu_pct:.1f}%, "
-                                f"0 X11/Pulse activity for {startup_stall_secs:.0f}s)"
+                                f"startup hang before swapchain (sc=0, vram={vram_mib}MiB, rss={rss_mib}MiB, "
+                                f"cpu={cpu_pct:.1f}%, 0 X11/Pulse activity for {startup_stall_secs:.0f}s)"
                             )
                             self._capture_live_stall_diag(reason, px_deltas)
                             if not self.last_error:
@@ -1522,6 +1740,8 @@ class CriuGameSession:
                     else:
                         zero_frame_secs = 0.0
                         startup_stall_secs = 0.0
+                    prev_vram_mib = vram_mib
+                    prev_rss_mib = rss_mib
 
         t = threading.Thread(target=_monitor_loop, name=f"LiveLog-{self.app_id}", daemon=True)
         self._live_thread = t
@@ -1674,6 +1894,12 @@ class CriuGameSession:
         if extra_env:
             env.update(extra_env)
 
+        self._launch_env_summary = {
+            k: str(env[k])[:240]
+            for k in _DIAG_ENV_KEYS
+            if k in env and str(env[k]) != ""
+        }
+
         env_file = self.session_dir / "launch_env.json"
         env_file.write_text(json.dumps(env), encoding="utf-8")
         os.chmod(env_file, 0o600)
@@ -1715,7 +1941,7 @@ class CriuGameSession:
                 primary_sock = self.refresh_primary_layer_socket()
                 st_obj = dict(live).get(primary_sock) or live[0][1]
                 self.state = "RUNNING"
-                self._startup_watch_until = time.monotonic() + 60.0
+                self._startup_watch_until = time.monotonic() + 120.0
                 self._ensure_live_monitor_started()
                 self._log(
                     f"Connected to {self.title} layer IPC (host PID {self.pid}, ns PID {st_obj.pid}, sock={primary_sock.name})"

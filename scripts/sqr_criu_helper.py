@@ -959,8 +959,18 @@ def _cmd_diag(args: argparse.Namespace) -> int:
                     hot_k in blk
                     for hot_k in (
                         "winex11",
+                        "win32u",
                         "libX11",
                         "libxcb",
+                        "XOpenIM",
+                        "xim",
+                        "XIM",
+                        "libdbus",
+                        "libudev",
+                        "winebus",
+                        "server_call",
+                        "FT_",
+                        "FcConfig",
                         "pthread_mutex_lock",
                         "VkLayer",
                         "dxvk-submit",
@@ -1005,6 +1015,23 @@ def _cmd_diag(args: argparse.Namespace) -> int:
             out["gdb_stderr"] = g.stderr[-400:]
     try:
         out["kstack"] = Path(f"/proc/{pid}/stack").read_text(encoding="utf-8", errors="replace").splitlines()[:15]
+    except OSError:
+        pass
+    try:
+        special_fds: List[str] = []
+        fd_dir = Path(f"/proc/{pid}/fd")
+        if fd_dir.is_dir():
+            for entry in sorted(fd_dir.iterdir(), key=lambda p: int(p.name) if p.name.isdigit() else 999999):
+                try:
+                    tgt = os.readlink(entry)
+                except OSError:
+                    continue
+                if tgt.startswith(("socket:", "pipe:", "anon_inode:", "/dev/")) and tgt != "/dev/null":
+                    special_fds.append(f"{entry.name}->{tgt}")
+                    if len(special_fds) >= 32:
+                        break
+        if special_fds:
+            out["special_fds"] = special_fds
     except OSError:
         pass
     return _emit(out, 0)

@@ -253,6 +253,25 @@ def _serve_session(spec_path: Path) -> int:
     ready_file = Path(spec["ready_file"])
     extra_env: Dict[str, str] = dict(spec.get("env", {}))
 
+    # Preserve Steam's launch env (DISPLAY, WAYLAND_DISPLAY, GAMESCOPE_WAYLAND_DISPLAY,
+    # XAUTHORITY, STEAM_QUICK_RESUME_STORE, Steam Overlay LD_PRELOAD, Steam Input, Proton, etc.)
+    # BEFORE constructing SnapshotStore or CriuGameSession so both store paths and
+    # GameProxyBundle bind to the caller's exact environment!
+    # Clear any stale `systemd --user` display/overlay variables that were NOT present in
+    # Steam's launch environment (e.g. leftover Desktop DISPLAY when switching to Gaming Mode).
+    for stale_k in (
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "GAMESCOPE_WAYLAND_DISPLAY",
+        "XAUTHORITY",
+        "ENABLE_GAMESCOPE_WSI",
+        "ENABLE_VK_LAYER_VALVE_steam_overlay_1",
+    ):
+        if stale_k not in extra_env:
+            os.environ.pop(stale_k, None)
+    for k, v in extra_env.items():
+        os.environ[k] = v
+
     store_dir = Path(
         os.environ.get(
             "STEAM_QUICK_RESUME_STORE",
@@ -285,24 +304,6 @@ def _serve_session(spec_path: Path) -> int:
     )
     for w in tf.warnings:
         _log(f"HEALTH WARNING: {w}")
-
-    # Preserve Steam's launch env (DISPLAY, WAYLAND_DISPLAY, GAMESCOPE_WAYLAND_DISPLAY,
-    # XAUTHORITY, Steam Overlay LD_PRELOAD, Steam Input, Proton, etc.) BEFORE constructing
-    # CriuGameSession so GameProxyBundle binds to Steam's exact upstream display!
-    # Clear any stale `systemd --user` display/overlay variables that were NOT present in
-    # Steam's launch environment (e.g. leftover Desktop DISPLAY when switching to Gaming Mode).
-    for stale_k in (
-        "DISPLAY",
-        "WAYLAND_DISPLAY",
-        "GAMESCOPE_WAYLAND_DISPLAY",
-        "XAUTHORITY",
-        "ENABLE_GAMESCOPE_WSI",
-        "ENABLE_VK_LAYER_VALVE_steam_overlay_1",
-    ):
-        if stale_k not in extra_env:
-            os.environ.pop(stale_k, None)
-    for k, v in extra_env.items():
-        os.environ[k] = v
 
     session = CriuGameSession(
         title=title,

@@ -1710,6 +1710,68 @@ class TestColdBootRebootRecovery(unittest.TestCase):
         self.assertIn("os.killpg(proc.pid, signal.SIGKILL)", helper_src)
         self.assertIn("priority_bt", helper_src)
 
+    def test_startup_hang_watchdog_catches_ue5_heartbeat_cpu_and_env_order(self) -> None:
+        """Exact regression for RS:Dragonwilds startup hang (cpu=3.5-7.9%, sc=0, vram=16MiB,
+        rss=1503MiB, x11=0, pulse=0) where the old cpu_pct<2.0 gate prevented diag --bt capture,
+        plus verifying STEAM_QUICK_RESUME_STORE is applied before SnapshotStore in wrapper."""
+        from quick_resume_daemon.criu_session import is_startup_hang_sample
+
+        # Exact RS:DW deadlocked telemetry samples (5.4% and 7.9% heartbeat CPU) MUST trigger!
+        self.assertTrue(
+            is_startup_hang_sample(
+                tracked_swapchains=0,
+                present_count=0,
+                x11_delta_bytes=0,
+                pulse_delta_bytes=0,
+                cpu_pct=5.4,
+                vram_mib=16.0,
+                prev_vram_mib=16.0,
+                rss_mib=1503.2,
+                prev_rss_mib=1503.2,
+            )
+        )
+        self.assertTrue(
+            is_startup_hang_sample(
+                tracked_swapchains=0,
+                present_count=0,
+                x11_delta_bytes=0,
+                pulse_delta_bytes=0,
+                cpu_pct=7.9,
+                vram_mib=16.0,
+                prev_vram_mib=16.0,
+                rss_mib=1503.2,
+                prev_rss_mib=1501.4,
+            )
+        )
+        # First sample (no baseline yet) must NOT trigger
+        self.assertFalse(
+            is_startup_hang_sample(0, 0, 0, 0, 5.0, 16.0, None, 1503.2, None)
+        )
+        # Active shader compilation / asset loading (high CPU or growing RSS or growing VRAM) must NOT trigger
+        self.assertFalse(
+            is_startup_hang_sample(0, 0, 0, 0, 28.0, 16.0, 16.0, 1503.2, 1503.2)
+        )
+        self.assertFalse(
+            is_startup_hang_sample(0, 0, 0, 0, 5.0, 16.0, 16.0, 1520.0, 1503.2)
+        )
+        self.assertFalse(
+            is_startup_hang_sample(0, 0, 0, 0, 5.0, 20.0, 16.0, 1503.2, 1503.2)
+        )
+        # Active X11/Pulse or swapchain created must NOT trigger
+        self.assertFalse(
+            is_startup_hang_sample(0, 0, 64, 0, 5.0, 16.0, 16.0, 1503.2, 1503.2)
+        )
+        self.assertFalse(
+            is_startup_hang_sample(1, 0, 0, 0, 5.0, 16.0, 16.0, 1503.2, 1503.2)
+        )
+
+        # Verify wrapper applies extra_env BEFORE constructing SnapshotStore
+        repo = Path(__file__).resolve().parents[1]
+        wrap_src = (repo / "scripts" / "sleepymachine_wrap.py").read_text(encoding="utf-8")
+        idx_apply = wrap_src.index("for k, v in extra_env.items():")
+        idx_store = wrap_src.index("store = SnapshotStore(store_dir)")
+        self.assertLess(idx_apply, idx_store)
+
 
 if __name__ == "__main__":
     unittest.main()
