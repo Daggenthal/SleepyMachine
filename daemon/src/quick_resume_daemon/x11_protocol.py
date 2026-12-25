@@ -204,7 +204,7 @@ def _pop_complete_server_msg(buf: bytearray, bo: str) -> Optional[bytes]:
     """Pop one complete X11 server->client message from `buf`, or return None if incomplete."""
     if len(buf) < 32:
         return None
-    mtype = buf[0]
+    mtype = buf[0] & 0x7F
     if mtype == 1 or mtype == 35:  # Reply or GenericEvent
         extra_words = struct.unpack_from(f"{bo}I", buf, 4)[0]
         total = 32 + extra_words * 4
@@ -570,7 +570,11 @@ class X11ProtocolProxy(UnixStreamProxy):
                 return
             proto = self._ensure_proto_locked(cid)
             if proto.translating:
-                out_data = self._process_c2u_translating_locked(proto, data)
+                try:
+                    out_data = self._process_c2u_translating_locked(proto, data)
+                except Exception:
+                    proto.c2u_buf.clear()
+                    out_data = data
                 if out_data or fds:
                     ch.buffered_from_client.append((out_data, fds))
                     self._flush_c2u_locked(ch)
@@ -625,7 +629,11 @@ class X11ProtocolProxy(UnixStreamProxy):
                 return
             proto = self._ensure_proto_locked(cid)
             if proto.translating:
-                out_data = self._process_u2c_translating_locked(proto, data)
+                try:
+                    out_data = self._process_u2c_translating_locked(proto, data)
+                except Exception:
+                    proto.u2c_buf.clear()
+                    out_data = data
                 if out_data or fds:
                     ch.buffered_from_upstream.append((out_data, fds))
                     if not self._paused and not paused:
@@ -654,7 +662,11 @@ class X11ProtocolProxy(UnixStreamProxy):
             if not data and not fds:
                 break
             if proto.translating:
-                out_data = self._process_c2u_translating_locked(proto, data)
+                try:
+                    out_data = self._process_c2u_translating_locked(proto, data)
+                except Exception:
+                    proto.c2u_buf.clear()
+                    out_data = data
                 if out_data or fds:
                     ch.buffered_from_client.append((out_data, fds))
             else:
@@ -1270,6 +1282,26 @@ class X11ProtocolProxy(UnixStreamProxy):
             elif ext_name == "Composite":
                 if sub in (1, 2, 3, 4, 7, 8):
                     self._patch_u32(buf, bo, hdr, self.map_xid_c2s)
+            elif ext_name == "RENDER":
+                # Translate Picture / Drawable / Cursor XIDs used by Wine `winex11.so` + `libXcursor`
+                if sub in (4, 27):  # CreatePicture(pid, drawable, fmt, ...) / CreateCursor(cid, source_pic, x, y)
+                    self._patch_u32(buf, bo, hdr, self.map_xid_c2s)
+                    self._patch_u32(buf, bo, hdr + 4, self.map_xid_c2s)
+                elif sub in (5, 6, 7, 28, 30, 33, 34, 35, 36):  # Change/Clip/Free/Transform/Filter/Solid/Gradient
+                    self._patch_u32(buf, bo, hdr, self.map_xid_c2s)
+                elif sub == 8:  # Composite(op+pad, src, mask, dst)
+                    self._patch_u32(buf, bo, hdr + 4, self.map_xid_c2s)
+                    self._patch_u32(buf, bo, hdr + 8, self.map_xid_c2s)
+                    self._patch_u32(buf, bo, hdr + 12, self.map_xid_c2s)
+                elif sub in (10, 11, 12, 13):  # Trapezoids/Triangles/TriStrip/TriFan(op+pad, src, dst)
+                    self._patch_u32(buf, bo, hdr + 4, self.map_xid_c2s)
+                    self._patch_u32(buf, bo, hdr + 8, self.map_xid_c2s)
+                elif sub == 26:  # FillRectangles(op+pad, dst)
+                    self._patch_u32(buf, bo, hdr + 4, self.map_xid_c2s)
+                elif sub == 31:  # CreateAnimCursor(cid, [cursor, delay]...)
+                    self._patch_u32(buf, bo, hdr, self.map_xid_c2s)
+                    for off in range(hdr + 4, len(buf) - 7, 8):
+                        self._patch_u32(buf, bo, off, self.map_xid_c2s)
 
         return bytes(buf)
 

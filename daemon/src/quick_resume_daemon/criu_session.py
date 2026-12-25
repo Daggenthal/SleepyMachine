@@ -831,6 +831,7 @@ class CriuGameSession:
         self._pre_launch_windows: Set[int] = set()
         self.dumped_inodes: Set[int] = set()
         self.dumped_nonblock_inodes: Set[int] = set()
+        self.dumped_keepalive_inodes: Set[int] = set()
         self.dumped_ext_devs: List[Dict[str, Any]] = []
         self.had_unproxied_sockets: bool = False
         self._frozen_layer_sockets: List[Path] = []
@@ -2175,6 +2176,10 @@ class CriuGameSession:
         raw_bytes = _dir_size_bytes(images_dir)
         self.dumped_inodes = proxied_inodes
         self.dumped_nonblock_inodes = nonblock_inodes & proxied_inodes
+        self.dumped_keepalive_inodes = (
+            set(proxy_summary.get("dbus_session") or ())
+            | set(proxy_summary.get("dbus_system") or ())
+        ) & proxied_inodes
         self.dumped_ext_devs = ext_devs
         self.had_unproxied_sockets = bool(unproxied)
         self.suspended_slot_id = slot.slot_id
@@ -2209,6 +2214,7 @@ class CriuGameSession:
                 "upstream_gamescope_wayland": os.environ.get("GAMESCOPE_WAYLAND_DISPLAY", ""),
                 "dumped_inodes": sorted(int(i) for i in self.dumped_inodes),
                 "dumped_nonblock_inodes": sorted(int(i) for i in self.dumped_nonblock_inodes),
+                "dumped_keepalive_inodes": sorted(int(i) for i in self.dumped_keepalive_inodes),
                 "had_unproxied_sockets": self.had_unproxied_sockets,
                 "used_tcp_close_fallback": self.used_tcp_close_fallback,
                 "hidden_window_ids": list(self.hidden_window_ids),
@@ -2474,6 +2480,7 @@ class CriuGameSession:
         sess._frozen_layer_sockets = [Path(p) for p in (rb.get("frozen_layer_sockets") or [])]
         sess.dumped_inodes = {int(i) for i in (rb.get("dumped_inodes") or [])}
         sess.dumped_nonblock_inodes = {int(i) for i in (rb.get("dumped_nonblock_inodes") or [])}
+        sess.dumped_keepalive_inodes = {int(i) for i in (rb.get("dumped_keepalive_inodes") or [])}
         sess.had_unproxied_sockets = bool(rb.get("had_unproxied_sockets", False))
         sess.used_tcp_close_fallback = bool(rb.get("used_tcp_close_fallback", False))
         sess.suspended_at_monotonic = float(rb.get("suspended_at_monotonic") or slot.suspended_at_monotonic or 0.0)
@@ -2858,6 +2865,7 @@ class CriuGameSession:
             inode_to_sock, _criu_args, _pass_fds = self.bundle.prepare_restore_inherit_fds(
                 allowed_inodes=self.dumped_inodes if self.dumped_inodes else None,
                 nonblock_inodes=self.dumped_nonblock_inodes,
+                keepalive_inodes=self.dumped_keepalive_inodes if self._is_cold_boot_resume else None,
             )
             handoff_path, handoff_thread = self.bundle.start_fd_handoff_server(inode_to_sock)
 
@@ -2978,10 +2986,11 @@ class CriuGameSession:
         th = None
         def _cleanup_failed_thaw(reason: str, failed_sock: Optional[Path] = None) -> None:
             self.last_error = reason
-            self._log(f"RESUME THAW FAILED: {reason}")
+            alive_now = self.pid > 0 and is_pid_alive(self.pid)
+            self._log(f"RESUME THAW FAILED (pid={self.pid}, alive={alive_now}): {reason}")
             # Capture exact blocked syscall + thread backtraces of the actual stuck Vulkan process
             # (not just ns PID 2 proton wrapper!) before killing the stuck restored tree.
-            if self.pid > 0 and is_pid_alive(self.pid):
+            if alive_now:
                 diag_pid = self.pid
                 if failed_sock is not None:
                     stem = failed_sock.stem  # e.g. "layer-98"

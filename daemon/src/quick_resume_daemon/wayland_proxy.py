@@ -1066,6 +1066,7 @@ class GameProxyBundle:
         self.proxy_display_num: Optional[int] = None
         self.mirrored_xauth: Optional[Path] = None
         self.env_overrides: Dict[str, str] = {}
+        self._held_idle_peers: List[socket.socket] = []
         self._started = False
 
     def start(self, preferred_x11_display_num: Optional[int] = None) -> Dict[str, str]:
@@ -1267,8 +1268,14 @@ class GameProxyBundle:
         self,
         allowed_inodes: Optional[set[int]] = None,
         nonblock_inodes: Optional[set[int]] = None,
+        keepalive_inodes: Optional[set[int]] = None,
     ) -> Tuple[Dict[int, socket.socket], List[str], List[int]]:
         """Prepare exact 1-to-1 socketpairs across all proxies for `criu restore --inherit-fd`.
+
+        For any missing inode listed in `keepalive_inodes` (e.g., `dbus_session` / `dbus_system`
+        connections across a full reboot), keep the peer end open instead of closing it so
+        `libdbus-1`'s default `exit_on_disconnect=TRUE` does NOT immediately call `_exit(1)`
+        the instant the restored game wakes up!
 
         Returns:
             (inode_to_socket, criu_extra_args, pass_fds)
@@ -1288,10 +1295,8 @@ class GameProxyBundle:
                 criu_args.extend(["--inherit-fd", f"fd[{fd}]:socket:[{client_ino}]"])
                 pass_fds.append(fd)
 
-        # Sleep-mode resilience: if an auxiliary upstream daemon (e.g. PipeWire/PulseAudio/D-Bus)
-        # closed an idle connection while the host was in system Sleep Mode, synthesize a closed-peer
-        # AF_UNIX socketpair for any remaining allowed inode so `criu restore` never fails with
-        # "Can't find external unix socket" and the restored game sees clean EOF and reconnects.
+        # Sleep-mode & cold-boot resilience: synthesize AF_UNIX socketpairs for any remaining
+        # allowed inodes that were not reconnected by a stateful proxy.
         if allowed_inodes:
             for missing_ino in sorted(allowed_inodes - set(inode_to_sock.keys())):
                 cli_end, peer_end = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -1299,10 +1304,17 @@ class GameProxyBundle:
                     cli_end.setblocking(not (nonblock_inodes is not None and missing_ino in nonblock_inodes))
                 except OSError:
                     pass
-                try:
-                    peer_end.close()
-                except OSError:
-                    pass
+                if keepalive_inodes is not None and missing_ino in keepalive_inodes:
+                    try:
+                        peer_end.setblocking(False)
+                    except OSError:
+                        pass
+                    self._held_idle_peers.append(peer_end)
+                else:
+                    try:
+                        peer_end.close()
+                    except OSError:
+                        pass
                 fd = cli_end.fileno()
                 inode_to_sock[missing_ino] = cli_end
                 criu_args.extend(["--inherit-fd", f"fd[{fd}]:socket:[{missing_ino}]"])
@@ -1365,6 +1377,13 @@ class GameProxyBundle:
             proxy.resume_after_restore()
 
     def stop_all(self) -> None:
+        peers = list(self._held_idle_peers)
+        self._held_idle_peers.clear()
+        for p in peers:
+            try:
+                p.close()
+            except OSError:
+                pass
         proxies = list(self.proxies.values())
         self.proxies.clear()
         for proxy in proxies:

@@ -26,6 +26,7 @@ import errno
 import json
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -660,13 +661,26 @@ def _cmd_restore(args: argparse.Namespace) -> int:
 
         # Inside the fresh PID namespace:
         #   - PID 1 = bash reaper
-        #   - Bump `ns_last_pid` to 20000 so `criu restore` itself runs at PID 20001 and NEVER
-        #     collides with any restored game thread TID (2, 3, 4, ..., 100+)!
+        #   - Dynamically pick `criu_start_pid` ABOVE every restored PID/TID in `images_dir`
+        #     (`core-<tid>.img`) so `criu restore` NEVER collides with or runs below restored
+        #     PIDs even across repeated multi-cycle suspends & resumes!
         #   - `criu restore --restore-detached` restores the game at exact `ns_pid` (PID 2)
         #   - PID 1 writes return code to status_file and stays alive reaping until `ns_pid` exits!
+        max_img_pid = 2000
+        try:
+            for cf in images_dir.glob("core-*.img"):
+                tok = cf.stem[5:]
+                if tok.isdigit():
+                    max_img_pid = max(max_img_pid, int(tok))
+        except OSError:
+            pass
+        criu_start_pid = max(20000, max_img_pid + 500)
+        if criu_start_pid > 3500000:
+            criu_start_pid = 20000
+
         inner_restore_script = (
-            'images="$1"; libdir="$2"; rcfile="$3"; errfile="$4"; nspid="$5"; shift 5; '
-            'echo 20000 > /proc/sys/kernel/ns_last_pid 2>/dev/null || true; '
+            'images="$1"; libdir="$2"; rcfile="$3"; errfile="$4"; nspid="$5"; startpid="$6"; shift 6; '
+            'echo "$startpid" > /proc/sys/kernel/ns_last_pid 2>/dev/null || true; '
             'criu restore --images-dir "$images" --libdir "$libdir" --log-file restore.log -v4 "$@" 2>"$errfile"; '
             'rc=$?; '
             'echo "$rc" > "$rcfile"; '
@@ -702,6 +716,7 @@ def _cmd_restore(args: argparse.Namespace) -> int:
                 str(status_file),
                 str(stderr_file),
                 str(ns_pid),
+                str(criu_start_pid),
                 *extra_flags,
                 *inherit_args,
             ]
@@ -726,6 +741,7 @@ def _cmd_restore(args: argparse.Namespace) -> int:
                 str(status_file),
                 str(stderr_file),
                 str(ns_pid),
+                str(criu_start_pid),
                 *extra_flags,
                 *inherit_args,
             ]
@@ -762,6 +778,20 @@ def _cmd_restore(args: argparse.Namespace) -> int:
         restored_host_pid = 0
         if rc == 0:
             reaper_host_pid, restored_host_pid = _find_game_host_pid_from_unshare(proc.pid, timeout=5.0)
+        else:
+            # Never leak a hung `criu restore` process tree in RAM if restore failed or timed out!
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                try:
+                    proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    pass
     finally:
         for spath, orig_val in saved_nonlocal_sysctls:
             _write_sysctl(spath, orig_val)
@@ -847,16 +877,27 @@ def _cmd_diag(args: argparse.Namespace) -> int:
                 tcomm = (tdir / "comm").read_text(encoding="utf-8", errors="replace").strip()
                 twchan = (tdir / "wchan").read_text(encoding="utf-8", errors="replace").strip()
                 tsc = (tdir / "syscall").read_text(encoding="utf-8", errors="replace").strip().split()[:4]
-                item = {"tid": tdir.name, "comm": tcomm, "wchan": twchan, "sc": " ".join(tsc)}
+                tstate = ""
+                try:
+                    st_raw = (tdir / "stat").read_text(encoding="utf-8", errors="ignore")
+                    rp = st_raw.rfind(")")
+                    if rp >= 0:
+                        tstate = st_raw[rp + 2 :].split()[0]
+                except (OSError, IndexError):
+                    pass
+                item = {"tid": tdir.name, "comm": tcomm, "state": tstate, "wchan": twchan, "sc": " ".join(tsc)}
                 is_worker_pool = (
-                    tcomm.startswith(("Job.Worker", "Background Job", "AssetGarbageCol"))
+                    tstate != "R"
+                    and tcomm.startswith(("Job.Worker", "Background Job", "AssetGarbageCol", "dxvk-shader-", "Background Work", "Foreground Work"))
                     and twchan in ("futex_do_wait", "futex_wait_multiple")
                 )
                 if is_worker_pool:
                     if len(worker_summary) < 8:
                         worker_summary.append(item)
                 else:
-                    if len(threads_summary) < 64:
+                    if tstate == "R":
+                        threads_summary.insert(0, item)
+                    elif len(threads_summary) < 96:
                         threads_summary.append(item)
             except OSError:
                 continue
@@ -897,36 +938,69 @@ def _cmd_diag(args: argparse.Namespace) -> int:
             text=True,
             timeout=25,
         )
-        matched = []
-        for idx_blk, blk in enumerate(g.stdout.split("\nThread ")):
+        priority_bt: List[str] = []
+        secondary_bt: List[str] = []
+        blocks = g.stdout.split("\nThread ")
+        for idx_blk, blk in enumerate(blocks):
             if idx_blk == 0:
                 continue
-            if idx_blk == 1 or any(
-                k in blk
-                for k in (
-                    "dxvk-",
-                    "UnityGfx",
-                    "VkLayer",
-                    "vkWait",
-                    "vkAcquire",
-                    "vkQueue",
-                    "winevulkan",
-                    "xcb",
-                    "wsi_",
-                    "CreateSwapchain",
-                    "SqrIpc",
-                    "audio_client",
-                    "winepulse",
-                    "FMOD",
-                    "steamclient",
-                    "NtWaitForAlert",
-                    "futex",
+            is_main = blk.startswith("1 ")
+            is_idle_pool = (
+                not is_main
+                and any(
+                    idle_k in blk
+                    for idle_k in ("\"dxvk-shader-", "\"Background Work", "\"Foreground Work", "\"IOThreadPool", "\"BinkAsy")
                 )
+                and ("NtWaitForAlertByThreadId" in blk or "fsync_wait_objects" in blk)
+            )
+            is_hot = (
+                is_main
+                or any(
+                    hot_k in blk
+                    for hot_k in (
+                        "winex11",
+                        "libX11",
+                        "libxcb",
+                        "pthread_mutex_lock",
+                        "VkLayer",
+                        "dxvk-submit",
+                        "vkWait",
+                        "vkAcquire",
+                        "vkQueue",
+                        "winevulkan",
+                        "wsi_",
+                        "CreateSwapchain",
+                        "SqrIpc",
+                        "RenderThread",
+                        "RHIThread",
+                        "UnityGfx",
+                    )
+                )
+                or (
+                    not is_idle_pool
+                    and not any(
+                        sleep_k in blk
+                        for sleep_k in (
+                            "NtWaitForAlertByThreadId",
+                            "fsync_wait_objects",
+                            "pthread_cond_wait",
+                            "poll (",
+                            "__poll",
+                            "epoll_wait",
+                        )
+                    )
+                )
+            )
+            entry = "Thread " + blk[:1600]
+            if is_hot:
+                if len(priority_bt) < 20:
+                    priority_bt.append(entry)
+            elif not is_idle_pool and any(
+                k in blk for k in ("audio_client", "winepulse", "FMOD", "steamclient", "GameThread")
             ):
-                matched.append("Thread " + blk[:1600])
-                if len(matched) >= 16:
-                    break
-        out["bt"] = matched
+                if len(secondary_bt) < 8:
+                    secondary_bt.append(entry)
+        out["bt"] = (priority_bt + secondary_bt)[:24]
         if g.stderr.strip():
             out["gdb_stderr"] = g.stderr[-400:]
     try:

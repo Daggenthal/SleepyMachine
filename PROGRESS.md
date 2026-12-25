@@ -596,3 +596,18 @@ After diagnosing the first real-world **Unreal Engine 5.3 + DirectX 12 (`DragonS
 - **Stale Snapshot Cleanup on Failed Cold-Boot Auto-Resume (`scripts/sleepymachine_wrap.py`):**
   - Discards `cold_slot_id` before falling back to a fresh launch when cold-boot auto-resume fails or times out so Decky never displays a phantom suspended snapshot after exiting the fresh game.
 - **Verification:** `95` Python unit tests (`94` ok, `1` sandbox-skipped `unshare`), live CRIU seccomp dump/restore + sysctl restoration verified, and `dist/SleepyMachine-decky.zip` repackaged.
+
+---
+
+## Latest Milestone (2026-12-24 — Cold-Boot D-Bus Keepalive, Multi-Cycle Restore PID Bump & X11 RENDER Translation)
+
+- **Native Linux / Godot `libdbus-1` Cold-Boot `_exit(1)` Fix (`wayland_proxy.py`, `criu_session.py`):**
+  - Root-caused `Pathogenic` cold-boot failure (`Layer THAW IPC failed: [Errno 111] Connection refused` 30ms after `criu restore` succeeded): `prepare_restore_inherit_fds()` closed `peer_end` on missing cold-boot `dbus_session` / `dbus_system` socketpairs, causing `libdbus-1`'s default `exit_on_disconnect=TRUE` to call `_exit(1)` immediately on wake-up.
+  - Added `dumped_keepalive_inodes` tracking for `dbus_session`/`dbus_system` in `CriuGameSession` + `reboot_state.json` and `keepalive_inodes` support in `GameProxyBundle.prepare_restore_inherit_fds()` (holding `peer_end` open in `_held_idle_peers` until `stop_all()` so `libdbus-1` never sees EOF).
+- **Multi-Cycle CRIU Restore PID Collision & Timeout Leak Fix (`scripts/sqr_criu_helper.py`):**
+  - Dynamically computes `criu_start_pid = max(20000, max_img_pid + 500)` from `core-*.img` so repeated suspend/resume cycles never run `criu restore` at a PID below restored threads/zombies.
+  - Kills `os.killpg(proc.pid, signal.SIGKILL)` whenever `criu restore` fails or times out so hung restore trees never leak multi-GiB RAM.
+- **X11 Cold-Boot `RENDER` Cursor/Picture Translation & Prioritized Stall Diagnostics (`x11_protocol.py`, `scripts/sqr_criu_helper.py`):**
+  - Added full `RENDER` extension XID translation (`CreatePicture`, `CreateCursor`, `Composite`, `CreateAnimCursor`, etc.) and exception guards on cold-boot translation paths, plus `buf[0] & 0x7F` framing for `SendEvent`-flagged GenericEvents.
+  - Upgraded `_cmd_diag` (`--bt`) to prioritize `Thread 1`, running (`R`) threads, and `winex11`/`libX11`/`pthread_mutex_lock`/`dxvk-submit` threads ahead of idle `dxvk-shader-*` worker pools so any future menu/input freeze pinpoints the exact mutex holder immediately.
+- **Verification:** `96` Python unit tests (`95` ok, `1` sandbox-skipped `unshare`) and `dist/SleepyMachine-decky.zip` repackaged.

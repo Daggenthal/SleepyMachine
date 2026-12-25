@@ -1658,6 +1658,58 @@ class TestColdBootRebootRecovery(unittest.TestCase):
         wrap_src = (repo / "scripts" / "sleepymachine_wrap.py").read_text(encoding="utf-8")
         self.assertIn("store.discard_slot(cold_slot_id)", wrap_src)
 
+    def test_dbus_keepalive_no_eof_x11_render_and_dynamic_restore_pid_bump(self) -> None:
+        """Exact regressions for:
+        1. Pathogenic (Godot/libdbus-1) calling _exit(1) 10ms after cold-boot criu restore
+           because missing D-Bus sockets received immediate EOF from closed peer_end.
+        2. X11ProtocolProxy translating RENDER CreatePicture/CreateCursor XIDs after cold boot.
+        3. Dynamic ns_last_pid above max dumped TID + killing hung criu restore tree on timeout."""
+        import struct
+        from quick_resume_daemon.wayland_proxy import GameProxyBundle
+        from quick_resume_daemon.x11_protocol import X11ProtocolProxy, _X11ChannelProto
+
+        # 1. keepalive_inodes MUST NOT send EOF; non-keepalive missing inodes still send EOF
+        with tempfile.TemporaryDirectory() as td:
+            bundle = GameProxyBundle(session_dir=Path(td) / "proxies", uid=os.getuid())
+            inodes, _args, _fds = bundle.prepare_restore_inherit_fds(
+                allowed_inodes={1001, 1002},
+                nonblock_inodes={1001, 1002},
+                keepalive_inodes={1001},
+            )
+            try:
+                # Inode 1001 (D-Bus keepalive): peer stays open -> EAGAIN/BlockingIOError (NOT EOF!)
+                with self.assertRaises(BlockingIOError):
+                    inodes[1001].recv(16)
+                # Inode 1002 (non-keepalive): peer closed -> clean EOF (b"")
+                self.assertEqual(inodes[1002].recv(16), b"")
+                self.assertEqual(len(bundle._held_idle_peers), 1)
+            finally:
+                for s in inodes.values():
+                    s.close()
+                bundle.stop_all()
+            self.assertEqual(len(bundle._held_idle_peers), 0)
+
+        # 2. RENDER CreatePicture (sub=4) & CreateCursor (sub=27) XID translation
+        prx = X11ProtocolProxy(Path("/tmp/unused-up"), Path("/tmp/unused-listen"))
+        prx._xid_base_c2s[0x00400000] = 0x01200000
+        proto = _X11ChannelProto(channel_id=1, byte_order="l", translating=True)
+        proto.major_to_ext[138] = "RENDER"
+        proto.ext_major_c2s[138] = 142
+        # RENDER CreateCursor: major=138, sub=27, len=4 words, cid=0x00400005, src_pic=0x00400004, x=0, y=0
+        pkt = struct.pack("<BBHIIHH", 138, 27, 4, 0x00400005, 0x00400004, 0, 0)
+        out = prx._translate_c2u_request_locked(proto, pkt, "<")
+        maj, sub, _ln, new_cid, new_pic, _x, _y = struct.unpack("<BBHIIHH", out)
+        self.assertEqual((maj, sub), (142, 27))
+        self.assertEqual(new_cid, 0x01200005)
+        self.assertEqual(new_pic, 0x01200004)
+
+        # 3. Dynamic criu_start_pid + killpg cleanup on restore timeout + prioritized diag
+        repo = Path(__file__).resolve().parents[1]
+        helper_src = (repo / "scripts" / "sqr_criu_helper.py").read_text(encoding="utf-8")
+        self.assertIn("criu_start_pid = max(20000, max_img_pid + 500)", helper_src)
+        self.assertIn("os.killpg(proc.pid, signal.SIGKILL)", helper_src)
+        self.assertIn("priority_bt", helper_src)
+
 
 if __name__ == "__main__":
     unittest.main()
