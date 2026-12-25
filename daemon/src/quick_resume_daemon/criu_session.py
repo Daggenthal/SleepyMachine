@@ -3231,6 +3231,7 @@ class CriuGameSession:
         sess.suspended_at_boottime = float(rb.get("suspended_at_boottime") or slot.suspended_at_boottime or 0.0)
         sess.suspended_at_wall = float(rb.get("suspended_at_wall") or slot.created_at_wall or 0.0)
         sess.game_on_microsd = bool(rb.get("game_on_microsd", slot.game_on_microsd))
+        sess.live_logging = bool(store.config.live_logging)
         sess.last_slot_raw_bytes = slot.raw_bytes
         sess.last_slot_compressed_bytes = slot.size_bytes
         sess.last_slot_vram_evicted_bytes = slot.vram_evicted_bytes
@@ -3927,7 +3928,7 @@ class CriuGameSession:
             f"restore={slot.timings.criu_restore_ms:.0f}ms thaw={slot.timings.thaw_ms:.0f}ms "
             f"total={slot.timings.total_resume_ms:.0f}ms 1st_frame={frame_note}"
         )
-        if self.live_logging:
+        if self.live_logging or store.config.verbose_logging:
             threading.Thread(
                 target=self._log_post_resume_audio_snapshot,
                 name=f"AudioDiag-{self.app_id}",
@@ -3954,19 +3955,84 @@ class CriuGameSession:
         Distinguishes whether silent audio after resume is caused by:
           (a) PipeWire-Pulse sink routing / mute / cork / 0% volume (`pactl list sink-inputs`), OR
           (b) the game's audio engine itself writing all-zero PCM (`nz=0/N`) or spinning a thread.
+        When silent PCM (`d_pcm_tot > 0 and d_pcm_nz == 0`) is detected, automatically captures
+        a 1-shot `diag --bt` thread backtrace of the spinning / primary game process!
         """
         try:
             time.sleep(2.5)
             if self.state != "RUNNING" or self.pid <= 0:
                 return
 
-            # 1. Proxy PCM non-zero ratio & tracked stream metadata
-            pa_summary: Dict[str, Any] = {}
+            # 1. Proxy PCM telemetry (before window)
+            pa_before: Dict[str, Any] = {}
             pa_prx = self.bundle.proxies.get("pulse")
             if pa_prx is not None and hasattr(pa_prx, "get_audio_telemetry"):
-                pa_summary = pa_prx.get_audio_telemetry()
+                pa_before = pa_prx.get_audio_telemetry()
 
-            # 2. Live PipeWire-Pulse sink-inputs summary via pactl (best-effort)
+            # 2. Sample per-thread CPU across ALL processes in the game container over 450ms
+            top_threads: List[str] = []
+            hot_pids: List[int] = []
+            try:
+                tree_rows = self._snapshot_tree_processes()
+                proc_list: List[Tuple[int, str]] = [
+                    (int(r["pid"]), str(r.get("comm") or ""))
+                    for r in tree_rows
+                    if int(r.get("pid") or 0) > 0
+                ]
+                if not proc_list:
+                    fallback_pid = self._find_heaviest_tree_pid() or self.pid
+                    proc_list = [(fallback_pid, "")]
+
+                t0_map: Dict[Tuple[int, str], Tuple[str, str, int]] = {}
+                for ppid, pcomm in proc_list:
+                    task_dir = Path(f"/proc/{ppid}/task")
+                    if not task_dir.is_dir():
+                        continue
+                    for td in task_dir.iterdir():
+                        try:
+                            st = (td / "stat").read_text(encoding="utf-8")
+                            rp = st.rfind(")")
+                            if rp < 0:
+                                continue
+                            tcomm = st[st.find("(") + 1 : rp]
+                            f = st[rp + 2 :].split()
+                            t0_map[(ppid, td.name)] = (pcomm, tcomm, int(f[11]) + int(f[12]))
+                        except (OSError, ValueError, IndexError):
+                            continue
+
+                sample_dt = 0.45
+                time.sleep(sample_dt)
+                deltas: List[Tuple[int, int, str, str, str]] = []
+                for (ppid, tid), (pcomm, tcomm, c0) in t0_map.items():
+                    try:
+                        st = Path(f"/proc/{ppid}/task/{tid}/stat").read_text(encoding="utf-8")
+                        rp = st.rfind(")")
+                        f = st[rp + 2 :].split()
+                        c1 = int(f[11]) + int(f[12])
+                        dc = c1 - c0
+                        if dc > 0:
+                            deltas.append((dc, ppid, pcomm, tid, tcomm))
+                    except (OSError, ValueError, IndexError):
+                        continue
+                deltas.sort(reverse=True)
+                clk_tck = float(os.sysconf("SC_CLK_TCK") or 100)
+                for dc, ppid, pcomm, tid, tcomm in deltas[:8]:
+                    pct = (dc / clk_tck) / sample_dt * 100.0
+                    label = f"{pcomm}({ppid})/{tcomm}({tid})={pct:.0f}%" if pcomm else f"{tcomm}({tid})={pct:.0f}%"
+                    top_threads.append(label)
+                    if pct >= 65.0 and ppid not in hot_pids:
+                        hot_pids.append(ppid)
+            except Exception:
+                pass
+
+            # 3. Proxy PCM telemetry (after window) -> exact live delta!
+            pa_after: Dict[str, Any] = {}
+            if pa_prx is not None and hasattr(pa_prx, "get_audio_telemetry"):
+                pa_after = pa_prx.get_audio_telemetry()
+            d_pcm_tot = max(0, int(pa_after.get("pcm_total", 0)) - int(pa_before.get("pcm_total", 0)))
+            d_pcm_nz = max(0, int(pa_after.get("pcm_nonzero", 0)) - int(pa_before.get("pcm_nonzero", 0)))
+
+            # 4. Live PipeWire-Pulse sink-inputs summary via pactl (best-effort)
             pactl_streams: List[Dict[str, str]] = []
             try:
                 res = subprocess.run(
@@ -3994,50 +4060,46 @@ class CriuGameSession:
             except Exception:
                 pass
 
-            # 3. Sample top-3 CPU-busy threads in the primary game process over 350ms
-            top_threads: List[str] = []
-            try:
-                target_pid = self._find_primary_game_host_pid() or self.pid
-                task_dir = Path(f"/proc/{target_pid}/task")
-                if task_dir.is_dir():
-                    t0_map: Dict[str, Tuple[str, int]] = {}
-                    for td in task_dir.iterdir():
-                        try:
-                            st = (td / "stat").read_text(encoding="utf-8")
-                            rp = st.rfind(")")
-                            if rp < 0:
-                                continue
-                            comm = st[st.find("(") + 1 : rp]
-                            f = st[rp + 2 :].split()
-                            t0_map[td.name] = (comm, int(f[11]) + int(f[12]))
-                        except (OSError, ValueError, IndexError):
-                            continue
-                    time.sleep(0.35)
-                    deltas: List[Tuple[int, str, str]] = []
-                    for tid, (comm, c0) in t0_map.items():
-                        try:
-                            st = (task_dir / tid / "stat").read_text(encoding="utf-8")
-                            rp = st.rfind(")")
-                            f = st[rp + 2 :].split()
-                            c1 = int(f[11]) + int(f[12])
-                            dc = c1 - c0
-                            if dc > 0:
-                                deltas.append((dc, tid, comm))
-                        except (OSError, ValueError, IndexError):
-                            continue
-                    deltas.sort(reverse=True)
-                    clk_tck = float(os.sysconf("SC_CLK_TCK") or 100)
-                    for dc, tid, comm in deltas[:5]:
-                        pct = (dc / clk_tck) / 0.35 * 100.0
-                        top_threads.append(f"{comm}({tid})={pct:.0f}%")
-            except Exception:
-                pass
-
-            self._log(
-                f"AUDIO POST-RESUME: proxy={json.dumps(pa_summary, default=str)} "
+            summary_line = (
+                f"AUDIO POST-RESUME: d_pcm={d_pcm_nz}/{d_pcm_tot} "
+                f"proxy={json.dumps(pa_after, default=str)} "
                 f"| pactl_inputs={json.dumps(pactl_streams)} "
                 f"| top_threads={top_threads}"
             )
+            self._log(summary_line)
+            self._live_log(summary_line)
+
+            # 5. If audio PCM is 100% silent (d_pcm_tot > 0 and d_pcm_nz == 0), capture a 1-shot
+            #    thread backtrace + memory map of the hot/primary process so any spinning audio
+            #    thread (e.g. Unity FMOD / winepulse / wineserver) is pinpointed to the exact instruction!
+            if d_pcm_tot > 0 and d_pcm_nz == 0 and self.state == "RUNNING":
+                diag_targets: List[int] = list(hot_pids)
+                heaviest = self._find_heaviest_tree_pid() or self.pid
+                if heaviest > 0 and heaviest not in diag_targets:
+                    diag_targets.append(heaviest)
+                for dpid in diag_targets[:2]:
+                    if not is_pid_alive(dpid):
+                        continue
+                    try:
+                        cmd = ["diag", "--pid", str(dpid)]
+                        timeout_s = 10.0
+                        if shutil.which("gdb"):
+                            cmd.append("--bt")
+                            timeout_s = 25.0
+                        diag = self.runner.run(cmd, timeout=timeout_s)
+                        compact = {
+                            "pid": diag.get("pid"),
+                            "comm": diag.get("comm"),
+                            "threads": (diag.get("threads") or [])[:48],
+                            "gdb_threads": (diag.get("gdb_threads") or [])[:48],
+                            "key_maps": diag.get("key_maps") or [],
+                            "bt": (diag.get("bt") or [])[:20],
+                        }
+                        dline = f"AUDIO SILENCE DIAG (PID {dpid}): {json.dumps(compact)[:24000]}"
+                        self._log(dline)
+                        self._live_log(dline)
+                    except Exception as exc:
+                        self._log(f"AUDIO SILENCE DIAG warning (PID {dpid}): {exc}")
         except Exception as exc:
             self._log(f"AUDIO POST-RESUME diag warning: {exc}")
 

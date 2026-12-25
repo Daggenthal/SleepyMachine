@@ -2798,6 +2798,82 @@ class TestColdBootRebootRecovery(unittest.TestCase):
         self.assertIn("Recent Games", qam_src)
         self.assertIn("Suspend All Running", qam_src)
 
+    def test_post_resume_audio_diag_triggers_on_cold_boot_and_captures_silent_pcm_bt(self) -> None:
+        """Regression for 20261225-133706 Old School Rally silent-PCM (+100% CPU) diagnostics:
+        1. `prepare_cold_boot_resume()` must propagate `store.config.live_logging` onto the session.
+        2. `_log_post_resume_audio_snapshot()` must never reference nonexistent `_find_primary_game_host_pid()`,
+           must scan all container processes for hot threads, and must automatically invoke `diag --bt`
+           when post-resume PCM frames are 100% zero (`d_pcm_tot > 0 and d_pcm_nz == 0`).
+        3. `scripts/sqr_criu_helper.py` `_cmd_diag` must prioritize audio/FMOD/winepulse threads and maps.
+        """
+        from unittest import mock
+        from quick_resume_daemon.criu_session import CriuGameSession
+
+        repo = Path(__file__).resolve().parents[1]
+        criu_src = (repo / "daemon" / "src" / "quick_resume_daemon" / "criu_session.py").read_text(encoding="utf-8")
+        helper_src = (repo / "scripts" / "sqr_criu_helper.py").read_text(encoding="utf-8")
+
+        self.assertIn("sess.live_logging = bool(store.config.live_logging)", criu_src)
+        self.assertNotIn("_find_primary_game_host_pid", criu_src)
+        self.assertIn('"winepulse"', helper_src)
+        self.assertIn('"unityplayer"', helper_src)
+
+        with tempfile.TemporaryDirectory(prefix="sqr-audio-diag-") as td:
+            logs: list[str] = []
+
+            class _FakePulseProxy:
+                def __init__(self) -> None:
+                    self.calls = 0
+
+                def get_audio_telemetry(self) -> dict:
+                    self.calls += 1
+                    # Simulate 45 all-zero PCM frames emitted during the 450ms sample window
+                    return {
+                        "pcm_total": 100 if self.calls == 1 else 145,
+                        "pcm_nonzero": 0,
+                        "streams": [{"dir": "playback", "rate": 48000, "channels": 2}],
+                    }
+
+            class _FakeRunner:
+                def __init__(self) -> None:
+                    self.calls: list[list[str]] = []
+
+                def run(self, args: list[str], timeout: float = 10.0) -> dict:
+                    self.calls.append(list(args))
+                    return {
+                        "ok": True,
+                        "pid": os.getpid(),
+                        "comm": "Old School Rall",
+                        "threads": [{"tid": str(os.getpid()), "comm": "FMOD feeder", "state": "R"}],
+                        "gdb_threads": ['5 Thread 0x7f (LWP 99) "FMOD feeder"'],
+                        "key_maps": ["180000000:/games/UnityPlayer.dll"],
+                        "bt": ["Thread 5 (LWP 99): #0 0x181755b96 in ?? ()"],
+                    }
+
+            runner = _FakeRunner()
+            sess = CriuGameSession(
+                title="Old School Rally",
+                app_id="2824660",
+                cwd=Path(td),
+                session_dir=Path(td) / "sess",
+                runner=runner,  # type: ignore[arg-type]
+                log_fn=logs.append,
+            )
+            sess.state = "RUNNING"
+            sess.pid = os.getpid()
+            sess.bundle.proxies["pulse"] = _FakePulseProxy()  # type: ignore[assignment]
+
+            with (
+                mock.patch("quick_resume_daemon.criu_session.time.sleep", return_value=None),
+                mock.patch.object(sess, "_snapshot_tree_processes", return_value=[{"pid": os.getpid(), "comm": "Old School Rall"}]),
+                mock.patch.object(sess, "_find_heaviest_tree_pid", return_value=os.getpid()),
+            ):
+                sess._log_post_resume_audio_snapshot()
+
+            self.assertTrue(any("AUDIO POST-RESUME: d_pcm=0/45" in ln for ln in logs), logs)
+            self.assertTrue(any("AUDIO SILENCE DIAG" in ln for ln in logs), logs)
+            self.assertTrue(any("diag" in c and "--pid" in c for c in runner.calls), runner.calls)
+
 
 if __name__ == "__main__":
     unittest.main()

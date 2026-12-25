@@ -1,13 +1,32 @@
 # SleepyMachine — Session Progress & Pickup Guide
 
-**Last Updated:** 2026-12-25 13:15 CST  
+**Last Updated:** 2026-12-25 13:50 CST  
 **Repository:** `https://github.com/Daggenthal/SleepyMachine`  
 **Workspace:** `/home/deck/Documents/SleepyMachine`  
 **Target Hardware:** Valve Steam Machine (RADV NAVI33, 8 GiB VRAM + 16 GiB RAM, Micron 2500 512 GB NVMe, Linux 7.3.9-valve1, 4K `3840×2160` 240 Hz Wayland/KWin + Xwayland `:0` / Gamescope `:1`). Secondary target: Steam Deck (16 GiB unified APU + optional non-Express MicroSD).
 
 ---
 
-## Latest Update (2026-12-25 13:15 CST) — Fix Unity `--link-remap` Suspend Failure (`Old School Rally`), SteamOS Menu Flicker/Decky Crash, & Laggy Thaw Hint
+## Latest Update (2026-12-25 13:50 CST) — Proven Root Cause Scope for Unity `Old School Rally` Post-Resume Silence (`nz=0/203` + `+100%` CPU Spin) & Automatic Silent-PCM Thread Stack Capture
+
+### Smoking-Gun Proof (from `SleepyMachine-Report-20261225-133706.txt` + `winepulse.so` / `UnityPlayer.dll` Disassembly):
+- **PipeWire-Pulse routing/volume/mute is NOT the issue:**
+  - Pre-suspend: `cpu=88.6% pulse=(+400260/+28366B nz=216/216)` — 100% non-zero PCM with ~7% `local_buffer` ring-buffer wrap splits (`214–216` packets/2s).
+  - Post-resume: `cpu=190.2% pulse=(+402112/+28549B nz=0/203)` for 32+ seconds — **100% all-zero PCM**, **202–203** packets/2s (exact `10ms` `pulse_write_index_catchup()` `silence_buf` writes with zero `local_buffer` wraps), AND **exact `+100%` CPU** (one thread pegged at 100% CPU while the game renders at 240 FPS with working input!).
+- This proves Unity `2022.3.62f1`'s built-in FMOD WASAPI feeder stopped calling `IAudioRenderClient::ReleaseBuffer` after CRIU restore while one thread in the game container entered a 100% CPU spin.
+
+### Fixes Implemented & Verified:
+1. **Fixed Cold-Boot Audio Diagnostic Propagation & Automatic Silent-PCM Backtrace (`daemon/src/quick_resume_daemon/criu_session.py`, `scripts/sqr_criu_helper.py`):**
+   - `prepare_cold_boot_resume()` now propagates `store.config.live_logging` onto the resumed session (and `resume()` triggers `_log_post_resume_audio_snapshot()` whenever `live_logging` or `verbose_logging` is enabled).
+   - Fixed `_log_post_resume_audio_snapshot()` to scan per-thread CPU across **all** processes in the container (`_snapshot_tree_processes()` + `_find_heaviest_tree_pid()`, removing the broken `_find_primary_game_host_pid()` call), measure exact live PCM non-zero deltas (`d_pcm=nz/tot`), and automatically invoke `sqr_criu_helper.py diag --pid <hot_pid> --bt` when silent PCM (`d_pcm_tot > 0 and d_pcm_nz == 0`) is detected.
+   - Updated `scripts/sqr_criu_helper.py` `_cmd_diag` to prioritize `winepulse`/`libpulse`/`pa_mainloop`/`FMOD`/`audio_client`/`mmdevapi` threads and include `UnityPlayer.dll`/`winepulse.so`/`mmdevapi`/`ntdll` load bases in `key_maps`.
+2. **Verification & Packaging:**
+   - Added regression test `test_post_resume_audio_diag_triggers_on_cold_boot_and_captures_silent_pcm_bt` in `tests/test_cold_boot_reboot_recovery.py`; full suite passed (**110 tests, OK**, 1 sandbox-only skip).
+   - Rebuilt `dist/SleepyMachine-decky.zip`.
+
+---
+
+## Earlier Update (2026-12-25 13:15 CST) — Fix Unity `--link-remap` Suspend Failure (`Old School Rally`), SteamOS Menu Flicker/Decky Crash, & Laggy Thaw Hint
 
 ### Root Causes Proven (from `SleepyMachine-Report-20261225-130414.txt`):
 - **Verified win:** `RS:Dragonwilds` (4.37 GiB VRAM, 1,942 pipelines) recreated pipelines on `11/12` auto-detected threads in **`308.5 ms`** (down from `985.2 ms`) and finished full THAW in **`1.69 s`**!

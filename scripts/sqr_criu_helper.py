@@ -1330,6 +1330,12 @@ def _cmd_diag(args: argparse.Namespace) -> int:
                         "RenderThread",
                         "RHIThread",
                         "UnityGfx",
+                        "winepulse",
+                        "libpulse",
+                        "pa_mainloop",
+                        "FMOD",
+                        "audio_client",
+                        "mmdevapi",
                     )
                 )
                 or (
@@ -1408,6 +1414,12 @@ def _cmd_diag(args: argparse.Namespace) -> int:
                     "steamrt",
                     "libglx",
                     "libvulkan_radeon",
+                    "winepulse",
+                    "libpulse",
+                    "mmdevapi",
+                    "unityplayer",
+                    "fmod",
+                    "ntdll",
                 )
             ):
                 seen_paths.add(mpath)
