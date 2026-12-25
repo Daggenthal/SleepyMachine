@@ -241,6 +241,40 @@ export interface OrphanCleanupResult {
   total_reclaimable_bytes: number;
 }
 
+export interface RestoreEstimate {
+  min_sec: number;
+  max_sec: number;
+  is_heavy: boolean;
+  vram_bytes: number;
+  raw_bytes: number;
+  is_cold_boot: boolean;
+}
+
+export interface ActiveColdResumeInfo {
+  slot_id: string;
+  app_id: string;
+  title: string;
+  pid: number;
+  started_at_wall: number;
+  updated_at_wall?: number;
+  elapsed_sec: number;
+  active: boolean;
+  stage: string;
+  stage_label: string;
+  stage_index: number;
+  stage_total: number;
+  progress_pct: number;
+  eta_sec: number;
+  speed_mb_per_sec: number;
+  vram_bytes: number;
+  raw_bytes: number;
+  compressed_bytes: number;
+  compression?: string;
+  est_min_sec: number;
+  est_max_sec: number;
+  is_heavy: boolean;
+}
+
 export interface SnapshotSlot {
   slot_id: string;
   app_id: string;
@@ -261,6 +295,7 @@ export interface SnapshotSlot {
   from_previous_boot?: boolean;
   cold_boot_capable?: boolean;
   cold_boot_recoverable?: boolean;
+  restore_estimate?: RestoreEstimate;
   thumbnail_path?: string | null;
   thumbnail_data_url?: string;
   timings: StageTimingsMs;
@@ -458,6 +493,7 @@ export interface DashboardState {
   config: DaemonConfig;
   slots: SlotListResponse;
   remote_sessions?: RemoteSessionInfo[];
+  active_cold_resumes?: ActiveColdResumeInfo[];
   running_games: RunningHookedGame[];
   unmanaged_running_games?: UnmanagedRunningGame[];
   managed_games_summary?: ManagedGamesSummary;
@@ -541,4 +577,112 @@ export function describeSlotSummary(resp: SlotListResponse): string {
   const used = formatBytes(resp.total_usage_bytes);
   const quota = formatBytes(resp.max_quota_bytes);
   return `${resp.slots.length} suspended game(s) — ${used} / ${quota} NVMe used`;
+}
+
+export function estimateRestoreDuration(params: {
+  vramBytes?: number;
+  rawBytes?: number;
+  compressedBytes?: number;
+  compression?: string;
+  timings?: Partial<StageTimingsMs> | null;
+  isColdBoot?: boolean;
+}): RestoreEstimate {
+  const vramBytes = Math.max(0, Number(params.vramBytes || 0));
+  const rawBytes = Math.max(0, Number(params.rawBytes || 0));
+  const compBytes = Math.max(0, Number(params.compressedBytes || 0));
+  const vramGiB = vramBytes / GIB;
+  const rawGiB = rawBytes / GIB;
+  const isColdBoot = Boolean(params.isColdBoot);
+  const isCompressed = (params.compression || "zstd-fast") !== "none" && (compBytes > 0 || rawBytes > 0);
+
+  let decompMin = 0;
+  let decompMax = 0;
+  if (isCompressed && rawGiB > 0) {
+    decompMin = isColdBoot ? rawGiB / 1.5 : rawGiB / 1.9;
+    decompMax = isColdBoot ? rawGiB / 0.42 : rawGiB / 1.0;
+  }
+
+  const dumpS = Math.max(0, Number(params.timings?.criu_dump_ms || 0) / 1000);
+  const restoreMin = Math.max(dumpS * 0.7, rawGiB * 0.35, 0.3);
+  const restoreMax = Math.max(dumpS * 1.25, rawGiB * 0.7, 0.8);
+
+  const freezeS = Math.max(0, Number(params.timings?.freeze_ms || 0) / 1000);
+  const priorThawS = Math.max(0, Number(params.timings?.thaw_ms || 0) / 1000);
+  const thawMin =
+    priorThawS > 0.2
+      ? Math.max(priorThawS * 0.85, vramGiB * 0.45)
+      : Math.max(freezeS * 0.8, vramGiB * 0.55, 0.25);
+  const thawMax =
+    priorThawS > 0.2
+      ? Math.max(priorThawS * 1.4, vramGiB * 0.95)
+      : Math.max(freezeS * 1.45, vramGiB * 1.15, 0.6);
+
+  const flushMin = vramGiB >= 2.5 ? 1.5 : 0;
+  const flushMax = vramGiB >= 2.5 ? 4.0 : 0;
+  const coldMin = isColdBoot ? 1.0 : 0;
+  const coldMax = isColdBoot ? 2.5 : 0;
+
+  const minSec = Math.max(1, Math.round(decompMin + restoreMin + thawMin + flushMin + coldMin));
+  const maxSec = Math.max(
+    minSec + 2,
+    Math.round(decompMax + restoreMax + thawMax + flushMax + coldMax)
+  );
+  const isHeavy = vramBytes >= 1.5 * GIB || rawBytes >= 3.5 * GIB || maxSec >= 8;
+
+  return {
+    min_sec: minSec,
+    max_sec: maxSec,
+    is_heavy: isHeavy,
+    vram_bytes: vramBytes,
+    raw_bytes: rawBytes,
+    is_cold_boot: isColdBoot,
+  };
+}
+
+export function buildRestoreToast(
+  title: string,
+  est: RestoreEstimate
+): { title: string; body: string; duration: number } {
+  const vramStr = est.vram_bytes >= 512 * 1024 * 1024 ? `${formatBytes(est.vram_bytes)} VRAM` : "";
+  const rawStr = est.raw_bytes >= 512 * 1024 * 1024 ? formatBytes(est.raw_bytes) : "";
+  const sizeDetail =
+    vramStr && rawStr
+      ? `${vramStr} / ${rawStr}`
+      : vramStr || rawStr || "large snapshot";
+
+  if (est.is_heavy) {
+    return {
+      title: `⏳ Large Restore — ${title}`,
+      body: `${sizeDetail} — refilling GPU VRAM may take ~${est.min_sec}–${est.max_sec}s. Please wait, do not force-close.`,
+      duration: 9500,
+    };
+  }
+  return {
+    title: est.is_cold_boot ? `⚡ Resuming Across Reboot` : `⚡ Resuming from Disk`,
+    body: `Restoring ${title} (~${est.min_sec}–${est.max_sec}s)…`,
+    duration: 4000,
+  };
+}
+
+export function buildSuspendToast(
+  title: string,
+  liveVramBytes: number
+): { title: string; body: string; duration: number; isHeavy: boolean } {
+  const vramGiB = Math.max(0, liveVramBytes) / GIB;
+  if (vramGiB >= 2.0) {
+    const minSec = Math.max(3, Math.round(vramGiB * 1.1));
+    const maxSec = Math.max(minSec + 3, Math.round(vramGiB * 2.2));
+    return {
+      title: `🌙 Saving Large Game — ${title}`,
+      body: `Evicting ~${formatBytes(liveVramBytes)} VRAM to disk (~${minSec}–${maxSec}s). Please wait, do not force-close.`,
+      duration: 8500,
+      isHeavy: true,
+    };
+  }
+  return {
+    title: "🌙 Suspending to Disk",
+    body: `Saving ${title} to disk — please wait, do not force-close.`,
+    duration: 4500,
+    isHeavy: false,
+  };
 }

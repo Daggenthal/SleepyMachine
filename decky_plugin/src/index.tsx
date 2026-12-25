@@ -63,6 +63,7 @@ import {
 } from "./api";
 import { installSteamPatches, suspendedStore, uninstallSteamPatches } from "./steamPatches";
 import {
+  ActiveColdResumeInfo,
   DashboardState,
   DiagnosticsInfo,
   DiskBenchmarkResult,
@@ -73,7 +74,10 @@ import {
   RunningHookedGame,
   SnapshotSlot,
   StageTimingsMs,
+  buildRestoreToast,
+  buildSuspendToast,
   bytesToGiB,
+  estimateRestoreDuration,
   formatBytes,
   formatMs,
   formatSuspendedTimestamp,
@@ -262,7 +266,8 @@ const QuickResumeContent: FC = () => {
       suspendedStore.updateFromRemoteSessions(
         dash.remote_sessions,
         Boolean(dash.config.controller_quick_suspend),
-        dash.slots?.slots
+        dash.slots?.slots,
+        dash.active_cold_resumes
       );
       setQuotaSliderGiB(bytesToGiB(dash.config.quota_bytes));
       if (includeDiagnostics || dash.config.developer_options_enabled) {
@@ -283,12 +288,17 @@ const QuickResumeContent: FC = () => {
     void refresh(false);
   }, [refresh]);
 
-  // Fast 400ms poll whenever a Suspend/Resume or background compression is active so % / MB/s / ETA animate smoothly!
+  // Fast 400ms poll whenever a Suspend/Resume, cold-boot restore, or background compression is active!
+  const activeColdResumes: ActiveColdResumeInfo[] = dashboard?.active_cold_resumes ?? [];
   const activeProgressSessions = (dashboard?.remote_sessions ?? []).filter(
     (s) => s.state === "SUSPENDING" || s.state === "RESUMING" || Boolean(s.op_progress?.active)
   );
   const hasBgCompressing = (dashboard?.remote_sessions ?? []).some((s) => Boolean(s.bg_compressing));
-  const needsFastPoll = Boolean(busyAction) || activeProgressSessions.length > 0 || hasBgCompressing;
+  const needsFastPoll =
+    Boolean(busyAction) ||
+    activeProgressSessions.length > 0 ||
+    activeColdResumes.length > 0 ||
+    hasBgCompressing;
 
   useEffect(() => {
     const ms = needsFastPoll ? 400 : 4000;
@@ -301,9 +311,15 @@ const QuickResumeContent: FC = () => {
   const handleSuspendRemote = async (sess: RemoteSessionInfo, forceEvictLru = false) => {
     setBusyAction(`suspend:${sess.sock_path}`);
     setQuotaFullPrompt(null);
+    const liveVramBytes = Math.max(
+      sess.slot_vram_evicted_bytes || 0,
+      dashboard?.memory?.total_vram_used_bytes || 0
+    );
+    const suspendToast = buildSuspendToast(sess.title, liveVramBytes);
     toaster.toast({
-      title: "🌙 Suspending to Disk",
-      body: `Saving ${sess.title} to disk — please wait, do not force-close.`,
+      title: suspendToast.title,
+      body: suspendToast.body,
+      duration: suspendToast.duration,
     });
     // Kick an immediate early refresh so live progress card appears within ~250ms
     window.setTimeout(() => void refresh(false), 250);
@@ -372,15 +388,35 @@ const QuickResumeContent: FC = () => {
         return;
       }
 
+      const est = estimateRestoreDuration({
+        vramBytes: sess.slot_vram_evicted_bytes,
+        rawBytes: sess.slot_raw_bytes,
+        compressedBytes: sess.slot_compressed_bytes,
+        compression: dashboard?.config?.compression || "zstd-fast",
+        timings: sess.last_suspend?.timings ?? sess.last_resume?.timings ?? null,
+        isColdBoot: false,
+      });
+      const opKey = `warm:${sess.app_id}`;
       const otherManaged = pre.other_managed_running ?? [];
       if (otherManaged.length > 0 && (pre.will_auto_suspend || forceSwitch)) {
         const activeNames = otherManaged.map((g) => g.title).join(", ");
+        const extraNote = est.is_heavy
+          ? ` (${formatBytes(est.vram_bytes || est.raw_bytes)} — may take ~${est.min_sec + 4}–${est.max_sec + 8}s, please wait)`
+          : "…";
+        suspendedStore.markRestoreToastShown(opKey, {
+          title: sess.title,
+          appId: String(sess.app_id),
+          isHeavy: est.is_heavy,
+          vramBytes: est.vram_bytes,
+        });
         toaster.toast({
           title: "🔄 Quick Switching Games",
-          body: `Suspending ${activeNames} to disk, then resuming ${sess.title}…`,
+          body: `Suspending ${activeNames} to disk, then resuming ${sess.title}${extraNote}`,
+          duration: est.is_heavy ? 9500 : 5000,
         });
         window.setTimeout(() => void refresh(false), 250);
         const res: RemoteOperationResult = await switchAndResumeSession(sess.sock_path, true);
+        suspendedStore.clearRestoreToast(opKey);
         setLastTimings({ ok: res.ok, timings: res.timings });
         if (!res.ok) {
           setLastErrorMsg(res.error_detail || res.message || "Quick Switch failed");
@@ -404,21 +440,34 @@ const QuickResumeContent: FC = () => {
         return;
       }
 
+      const rToast = buildRestoreToast(sess.title, est);
+      suspendedStore.markRestoreToastShown(opKey, {
+        title: sess.title,
+        appId: String(sess.app_id),
+        isHeavy: est.is_heavy,
+        vramBytes: est.vram_bytes,
+      });
       toaster.toast({
-        title: "⚡ Resuming from Disk",
-        body: `Restoring ${sess.title} from disk…`,
+        title: rToast.title,
+        body: rToast.body,
+        duration: rToast.duration,
       });
       window.setTimeout(() => void refresh(false), 250);
       const res: RemoteOperationResult = await resumeRemoteSession(sess.sock_path);
+      suspendedStore.clearRestoreToast(opKey);
       setLastTimings({ ok: res.ok, timings: res.timings });
       if (!res.ok) {
         setLastErrorMsg(res.error_detail || res.message || "Resume failed");
       } else {
         setLastErrorMsg("");
       }
+      const flushHint =
+        res.ok && est.vram_bytes >= 2.5 * 1024 * 1024 * 1024
+          ? " — finishing GPU VRAM flush, controls ready in a moment."
+          : "";
       toaster.toast({
         title: res.ok ? "⚡ Game Resumed" : "Resume Failed (See Logs)",
-        body: res.message,
+        body: res.ok ? `${res.message}${flushHint}` : res.message,
       });
     } catch (err) {
       setLastErrorMsg(String(err));
@@ -488,20 +537,45 @@ const QuickResumeContent: FC = () => {
     setBusyAction(`resume:${slot.slot_id}`);
     try {
       if (slot.cold_boot_recoverable) {
-        toaster.toast({
-          title: "⚡ Resuming Across Reboot",
-          body: `Restoring ${slot.title} from NVMe snapshot…`,
+        const est =
+          slot.restore_estimate ??
+          estimateRestoreDuration({
+            vramBytes: slot.vram_evicted_bytes,
+            rawBytes: slot.raw_bytes,
+            compressedBytes: slot.size_bytes,
+            compression: slot.compression,
+            timings: slot.timings,
+            isColdBoot: true,
+          });
+        const opKey = `cold:${slot.slot_id}`;
+        const rToast = buildRestoreToast(slot.title, est);
+        suspendedStore.markRestoreToastShown(opKey, {
+          title: slot.title,
+          appId: String(slot.app_id),
+          isHeavy: est.is_heavy,
+          vramBytes: est.vram_bytes,
         });
+        toaster.toast({
+          title: rToast.title,
+          body: rToast.body,
+          duration: rToast.duration,
+        });
+        window.setTimeout(() => void refresh(false), 300);
         const res = await coldResumeSlot(slot.slot_id);
+        suspendedStore.clearRestoreToast(opKey);
         setLastTimings({ ok: res.ok, timings: res.timings });
         if (!res.ok) {
           setLastErrorMsg(res.error_detail || res.message || "Cold-boot resume failed");
         } else {
           setLastErrorMsg("");
         }
+        const flushHint =
+          res.ok && est.vram_bytes >= 2.5 * 1024 * 1024 * 1024
+            ? " — finishing GPU VRAM flush, controls ready in a moment."
+            : "";
         toaster.toast({
           title: res.ok ? "⚡ Game Resumed" : "Resume Failed (See Logs)",
-          body: res.message,
+          body: res.ok ? `${res.message}${flushHint}` : res.message,
         });
         return;
       }
@@ -742,8 +816,34 @@ const QuickResumeContent: FC = () => {
   return (
     <>
       {/* 0. Live Suspend/Resume Progress Banner (visible at the very top while busy) */}
-      {activeProgressSessions.length > 0 && (
+      {(activeProgressSessions.length > 0 || activeColdResumes.length > 0) && (
         <PanelSection title="In Progress">
+          {activeColdResumes.map((cr) => (
+            <PanelSectionRow key={`cold-prog-${cr.slot_id}`}>
+              <LiveProgressCard
+                title={cr.title}
+                progress={{
+                  active: true,
+                  operation: "resume",
+                  stage: cr.stage || "decompress",
+                  stage_label: cr.stage_label || "Restoring from NVMe…",
+                  stage_index: cr.stage_index || 1,
+                  stage_total: cr.stage_total || 3,
+                  started_at: cr.started_at_wall || 0,
+                  est_total_sec: cr.est_max_sec || 15,
+                  elapsed_sec: cr.elapsed_sec || 0,
+                  eta_sec: cr.eta_sec || Math.max(1, (cr.est_max_sec || 15) - (cr.elapsed_sec || 0)),
+                  progress_pct: cr.progress_pct || 5,
+                  vram_bytes: cr.vram_bytes || 0,
+                  raw_bytes: cr.raw_bytes || 0,
+                  compressed_bytes: cr.compressed_bytes || 0,
+                  speed_mb_per_sec: cr.speed_mb_per_sec || 0,
+                  compression_mb_per_sec: cr.speed_mb_per_sec || 0,
+                  compression_codec: cr.compression || "zstd-fast",
+                }}
+              />
+            </PanelSectionRow>
+          ))}
           {activeProgressSessions.map((s) => (
             <PanelSectionRow key={`prog-${s.session_id}`}>
               <LiveProgressCard
@@ -1328,6 +1428,29 @@ const QuickResumeContent: FC = () => {
                             {sess.bg_compressing ? "" : mbpsStr}
                             {sess.game_on_microsd ? " • MicroSD install (disk snapshot)" : ""}
                           </div>
+                          {(() => {
+                            const est = estimateRestoreDuration({
+                              vramBytes: sess.slot_vram_evicted_bytes,
+                              rawBytes: sess.slot_raw_bytes,
+                              compressedBytes: sess.slot_compressed_bytes,
+                              compression: config.compression,
+                              timings: sess.last_suspend?.timings ?? sess.last_resume?.timings ?? null,
+                              isColdBoot: false,
+                            });
+                            if (!est.is_heavy) return null;
+                            return (
+                              <div
+                                style={{
+                                  fontSize: "10.5px",
+                                  color: "#fde68a",
+                                  marginTop: "3px",
+                                }}
+                              >
+                                ⏳ Large VRAM ({formatBytes(est.vram_bytes || est.raw_bytes)}) • est. ~
+                                {est.min_sec}–{est.max_sec}s to restore
+                              </div>
+                            );
+                          })()}
                           {sess.bg_compressing && (
                             <div style={{ marginTop: "5px" }}>
                               <div
@@ -1476,6 +1599,32 @@ const QuickResumeContent: FC = () => {
                             : `Suspended ${formatSuspendedTimestamp(slot.created_at_wall)} • ${slot.compression} (${slot.compression_ratio}x)${isColdRecoverable ? " • Cold-Boot Ready" : ""}`}
                           {slot.game_on_microsd ? " • MicroSD install" : ""}
                         </div>
+                        {!isStaleReboot &&
+                          (() => {
+                            const est =
+                              slot.restore_estimate ??
+                              estimateRestoreDuration({
+                                vramBytes: slot.vram_evicted_bytes,
+                                rawBytes: slot.raw_bytes,
+                                compressedBytes: slot.size_bytes,
+                                compression: slot.compression,
+                                timings: slot.timings,
+                                isColdBoot: isColdRecoverable,
+                              });
+                            if (!est.is_heavy) return null;
+                            return (
+                              <div
+                                style={{
+                                  fontSize: "10.5px",
+                                  color: "#fde68a",
+                                  marginTop: "3px",
+                                }}
+                              >
+                                ⏳ Large VRAM ({formatBytes(est.vram_bytes || est.raw_bytes)}) • est. ~
+                                {est.min_sec}–{est.max_sec}s to restore
+                              </div>
+                            );
+                          })()}
                         {devEnabled && <StageTimingsCard timings={slot.timings} />}
                       </div>
                     </PanelSectionRow>

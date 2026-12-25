@@ -2451,6 +2451,82 @@ class TestColdBootRebootRecovery(unittest.TestCase):
         ).read_text(encoding="utf-8")
         self.assertIn("strip_deleted_suffix(dev_path);", plugin_src)
 
+    def test_restore_duration_estimator_and_active_cold_status_discovery(self) -> None:
+        """Heavy VRAM/UE5 snapshots (like RS:DW 4.5 GiB VRAM / 8.1 GiB raw) must be classified
+        as heavy with freeze/thaw-informed ETA ranges, while light games stay non-heavy, and
+        live `/tmp/sleepymachine-cold-*.status.json` files must be discoverable & auto-pruned.
+        """
+        from quick_resume_daemon.criu_session import (
+            discover_active_cold_resumes,
+            estimate_restore_duration,
+            remove_cold_resume_status,
+            write_cold_resume_status,
+        )
+
+        gib = 1024 * 1024 * 1024
+        # Light game (Pathogenic-sized): 0.8 GiB VRAM, 1.7 GiB raw, fast freeze/dump
+        light = estimate_restore_duration(
+            vram_bytes=int(0.8 * gib),
+            raw_bytes=int(1.7 * gib),
+            compressed_bytes=int(0.45 * gib),
+            compression="zstd-fast",
+            freeze_ms=340.0,
+            criu_dump_ms=700.0,
+            is_cold_boot=False,
+        )
+        self.assertFalse(light["is_heavy"])
+        self.assertLessEqual(light["max_sec"], 6)
+
+        # Massive UE5 game (RS:Dragonwilds-sized): 4.5 GiB VRAM, 8.1 GiB raw, cold boot
+        heavy = estimate_restore_duration(
+            vram_bytes=int(4.5 * gib),
+            raw_bytes=int(8.1 * gib),
+            compressed_bytes=int(3.1 * gib),
+            compression="zstd-fast",
+            freeze_ms=2800.0,
+            criu_dump_ms=4650.0,
+            thaw_ms=2600.0,
+            is_cold_boot=True,
+        )
+        self.assertTrue(heavy["is_heavy"])
+        self.assertGreaterEqual(heavy["min_sec"], 12)
+        self.assertGreaterEqual(heavy["max_sec"], 25)
+
+        # Live cold-boot status file discovery + dead-PID auto-pruning
+        live_slot = f"unit_live_cold_{os.getpid()}"
+        dead_slot = f"unit_dead_cold_{os.getpid()}"
+        try:
+            write_cold_resume_status(
+                live_slot,
+                {
+                    "slot_id": live_slot,
+                    "app_id": "1374490",
+                    "title": "RSDragonwilds",
+                    "pid": os.getpid(),
+                    "started_at_wall": time.time() - 3.0,
+                    "stage": "decompress",
+                    "stage_label": "Decompressing 8.1 GiB…",
+                    "is_heavy": True,
+                },
+            )
+            write_cold_resume_status(
+                dead_slot,
+                {
+                    "slot_id": dead_slot,
+                    "app_id": "999999",
+                    "title": "DeadTest",
+                    "pid": 99999999,
+                    "started_at_wall": time.time() - 10.0,
+                },
+            )
+            active = discover_active_cold_resumes()
+            found_ids = {item["slot_id"] for item in active}
+            self.assertIn(live_slot, found_ids)
+            self.assertNotIn(dead_slot, found_ids)
+        finally:
+            remove_cold_resume_status(live_slot)
+            remove_cold_resume_status(dead_slot)
+
 
 if __name__ == "__main__":
     unittest.main()

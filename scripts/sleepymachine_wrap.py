@@ -41,10 +41,13 @@ from quick_resume_daemon.criu_session import (
     CriuGameSession,
     PrivilegedCriuRunner,
     acquire_cold_resume_lock,
+    estimate_restore_duration,
     heal_wine_tmp_dir_permissions,
     is_cold_resume_in_progress,
     is_pid_alive,
     release_cold_resume_lock,
+    remove_cold_resume_status,
+    write_cold_resume_status,
 )  # noqa: E402
 from quick_resume_daemon.health_guard import (  # noqa: E402
     check_same_app_conflict,
@@ -454,6 +457,45 @@ def _cold_resume_slot(slot_id: str, ready_file: Optional[Path] = None) -> int:
         return 2
 
     session: Optional[CriuGameSession] = None
+    cold_status_base: Dict[str, object] = {}
+    if slot is not None:
+        est = estimate_restore_duration(
+            vram_bytes=slot.vram_evicted_bytes,
+            raw_bytes=slot.raw_bytes,
+            compressed_bytes=slot.size_bytes,
+            compression=slot.compression,
+            freeze_ms=slot.timings.freeze_ms,
+            criu_dump_ms=slot.timings.criu_dump_ms,
+            thaw_ms=slot.timings.thaw_ms,
+            is_cold_boot=True,
+        )
+        cold_status_base = {
+            "slot_id": slot_id,
+            "app_id": str(slot.app_id),
+            "title": str(slot.title),
+            "pid": os.getpid(),
+            "started_at_wall": time.time(),
+            "updated_at_wall": time.time(),
+            "active": True,
+            "stage": "prepare",
+            "stage_label": f"Preparing cold-boot restore ({slot.raw_bytes / (1024 ** 3):.1f} GiB)…"
+            if slot.raw_bytes > 0
+            else "Preparing cold-boot restore…",
+            "stage_index": 1,
+            "stage_total": 3,
+            "progress_pct": 3,
+            "eta_sec": float(est["max_sec"]),
+            "speed_mb_per_sec": 0.0,
+            "vram_bytes": int(slot.vram_evicted_bytes),
+            "raw_bytes": int(slot.raw_bytes),
+            "compressed_bytes": int(slot.size_bytes),
+            "compression": str(slot.compression),
+            "est_min_sec": int(est["min_sec"]),
+            "est_max_sec": int(est["max_sec"]),
+            "is_heavy": bool(est["is_heavy"]),
+        }
+        write_cold_resume_status(slot_id, cold_status_base)
+
     try:
         session = CriuGameSession.from_cold_boot_slot(
             slot_id=slot_id,
@@ -463,10 +505,14 @@ def _cold_resume_slot(slot_id: str, ready_file: Optional[Path] = None) -> int:
             log_fn=_log,
         )
         session.persistent_log_path = persistent_log_path
+        if cold_status_base:
+            session._cold_status_slot_id = slot_id
+            session._cold_status_base = dict(cold_status_base)
         res = session.resume_from_disk(store=store, cleanup_slot=True)
         if not res.ok:
             _log(f"COLD-BOOT RESUME FAILED: {res.message} | {res.error_detail[:800]}")
             session.terminate()
+            remove_cold_resume_status(slot_id)
             release_cold_resume_lock(lock_fh)
             lock_fh = None
             if ready_file is not None:
@@ -484,6 +530,7 @@ def _cold_resume_slot(slot_id: str, ready_file: Optional[Path] = None) -> int:
             session.set_live_logging(True)
 
         server = CriuSessionServer(session=session, store=store, sock_dir=SESSION_SOCK_DIR)
+        remove_cold_resume_status(slot_id)
         release_cold_resume_lock(lock_fh)
         lock_fh = None
         if ready_file is not None:
@@ -506,6 +553,7 @@ def _cold_resume_slot(slot_id: str, ready_file: Optional[Path] = None) -> int:
         _log(f"COLD-BOOT FATAL: {exc}\n{tb}")
         if session is not None:
             session.terminate()
+        remove_cold_resume_status(slot_id)
         release_cold_resume_lock(lock_fh)
         lock_fh = None
         if ready_file is not None:
@@ -515,6 +563,7 @@ def _cold_resume_slot(slot_id: str, ready_file: Optional[Path] = None) -> int:
                 pass
         return 1
     finally:
+        remove_cold_resume_status(slot_id)
         release_cold_resume_lock(lock_fh)
 
 

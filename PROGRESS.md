@@ -1,13 +1,33 @@
 # SleepyMachine — Session Progress & Pickup Guide
 
-**Last Updated:** 2026-12-25 07:35 CST  
+**Last Updated:** 2026-12-25 07:45 CST  
 **Repository:** `https://github.com/Daggenthal/SleepyMachine`  
 **Workspace:** `/home/deck/Documents/SleepyMachine`  
 **Target Hardware:** Valve Steam Machine (RADV NAVI33, 8 GiB VRAM + 16 GiB RAM, Micron 2500 512 GB NVMe, Linux 7.3.9-valve1, 4K `3840×2160` 240 Hz Wayland/KWin + Xwayland `:0` / Gamescope `:1`). Secondary target: Steam Deck (16 GiB unified APU + optional non-Express MicroSD).
 
 ---
 
-## Latest Update (2026-12-25 07:35 CST) — Fix Cold-Boot `BadCursor` Crash (Torchlight III), Evdev `(deleted)` Controller Loss (Pathogenic), & Concurrent Cold-Resume Lock Collision (RS:Dragonwilds)
+## Latest Update (2026-12-25 07:45 CST) — Heavy-VRAM / Freeze-Thaw ETA Toasts, Mid-Restore Reassurance Alerts, & Steam-Play Cold-Resume Progress Bridge
+
+### Features Added:
+1. **Freeze/Thaw + VRAM-Aware Restore Estimator (`daemon/src/quick_resume_daemon/criu_session.py`, `decky_plugin/src/types.ts`):**
+   - Added `estimate_restore_duration()` (Python + mirrored TypeScript helper) using measured `freeze_ms`, `criu_dump_ms`, prior `thaw_ms`, `vram_evicted_bytes`, `raw_bytes`, compression codec, and warm vs. cold-boot NVMe page-cache overhead to compute realistic `(min_sec, max_sec, is_heavy)` ranges (e.g. `RS:Dragonwilds` 4.5 GiB VRAM / 8.1 GiB cold-boot → `~15–35s`, `is_heavy=True`; `Pathogenic` 0.8 GiB VRAM → `~2–4s`, `is_heavy=False`).
+   - Added `buildSuspendToast()` / `buildRestoreToast()` so heavy games show longer, explicit toasts (*"⏳ Large Restore — RSDragonwilds: 4.5 GiB VRAM / 8.1 GiB — refilling GPU VRAM may take ~15–35s. Please wait, do not force-close."*) instead of generic short toasts.
+2. **Live Cold-Boot Status Bridge for Steam Play Auto-Resume (`criu_session.py`, `sleepymachine_wrap.py`, `decky_plugin/main.py`):**
+   - `_cold_resume_slot()` writes & updates `/tmp/sleepymachine-cold-<slot_id>.status.json` across `prepare → decompress → criu_restore → gpu_thaw`, surfaced in `dashboard["active_cold_resumes"]` (with dead-PID auto-pruning).
+   - `SuspendedSessionStore` in `decky_plugin/src/steamPatches.tsx` monitors ALL warm & cold restores globally (even when QAM is closed and the user launched via Steam's Play button!), firing:
+     - Immediate heavy-VRAM warning toast (`9.5s` duration, deduplicated with QAM clicks).
+     - Mid-restore reassurance toast at `≥12s` elapsed (*"⏳ Still Restoring … — still working normally, hang tight!"*).
+     - Completion toast with post-thaw VRAM flush hint for `≥2.5 GiB` VRAM titles.
+3. **Decky QAM Live Progress & Upfront Badges (`decky_plugin/src/index.tsx`):**
+   - Renders active Steam-Play cold-boot restores in the top **In Progress** `LiveProgressCard` banner and displays upfront `⏳ Large VRAM (4.5 GiB) • est. ~15–35s to restore` hints on heavy suspended game cards.
+4. **Verification & Packaging:**
+   - TypeScript check (`npm run typecheck`) + Rollup frontend bundle build (`npm run build`) clean.
+   - Added `test_restore_duration_estimator_and_active_cold_status_discovery`; full test suite passed (**107 tests, OK**, 1 sandbox-only skip); rebuilt `dist/SleepyMachine-decky.zip`.
+
+---
+
+## Earlier Update (2026-12-25 07:35 CST) — Fix Cold-Boot `BadCursor` Crash (Torchlight III), Evdev `(deleted)` Controller Loss (Pathogenic), & Concurrent Cold-Resume Lock Collision (RS:Dragonwilds)
 
 ### Root Causes Proven (from `SleepyMachine-Report-20261225-071838.txt`, Steam `controller.txt` / `gameprocess_log.txt`, & `journalctl -k`):
 - **Major milestone verified:** `RS:Dragonwilds` (`1374490`, 4.5 GiB VRAM UE5 world) survived a full cold reboot cleanly (`529 + 870` dropped torn-frame query slots completed on GPU in 10.6s with immediate movement and much faster VRAM flush).

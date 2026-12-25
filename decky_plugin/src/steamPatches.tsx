@@ -24,15 +24,35 @@ import { Router, afterPatch, findInReactTree } from "@decky/ui";
 import { ReactElement } from "react";
 
 import { getDashboard, quickSuspendActive } from "./api";
-import { RemoteSessionInfo, SnapshotSlot, formatBytes, formatSuspendedTimestamp } from "./types";
+import {
+  ActiveColdResumeInfo,
+  RemoteSessionInfo,
+  SnapshotSlot,
+  buildRestoreToast,
+  estimateRestoreDuration,
+  formatBytes,
+  formatSuspendedTimestamp,
+} from "./types";
 
 type StoreListener = (sessions: Map<string, RemoteSessionInfo>) => void;
 
+interface ActiveRestoreToastState {
+  startedAtMs: number;
+  midpointSent: boolean;
+  title: string;
+  appId: string;
+  isHeavy: boolean;
+  vramBytes: number;
+  triggeredFromQam: boolean;
+}
+
 class SuspendedSessionStore {
   private sessions = new Map<string, RemoteSessionInfo>();
+  private activeColdResumes: ActiveColdResumeInfo[] = [];
   private listeners = new Set<StoreListener>();
   private pollTimer: number | null = null;
   private fetching = false;
+  private restoreToasts = new Map<string, ActiveRestoreToastState>();
   public controllerChordEnabled = false;
   public hasRunningGame = false;
 
@@ -41,16 +61,18 @@ class SuspendedSessionStore {
     void this.refresh();
     const tick = () => {
       void this.refresh();
-      let fast = false;
-      for (const s of this.sessions.values()) {
-        if (s.state === "SUSPENDING" || s.state === "RESUMING" || s.bg_compressing) {
-          fast = true;
-          break;
+      let fast = this.activeColdResumes.length > 0;
+      if (!fast) {
+        for (const s of this.sessions.values()) {
+          if (s.state === "SUSPENDING" || s.state === "RESUMING" || s.bg_compressing) {
+            fast = true;
+            break;
+          }
         }
       }
-      this.pollTimer = window.setTimeout(tick, fast ? 750 : 3000);
+      this.pollTimer = window.setTimeout(tick, fast ? 750 : 2500);
     };
-    this.pollTimer = window.setTimeout(tick, 3000);
+    this.pollTimer = window.setTimeout(tick, 2500);
   }
 
   public stop(): void {
@@ -59,7 +81,28 @@ class SuspendedSessionStore {
       this.pollTimer = null;
     }
     this.sessions.clear();
+    this.activeColdResumes = [];
+    this.restoreToasts.clear();
     this.notify();
+  }
+
+  public markRestoreToastShown(
+    opKey: string,
+    info: { title: string; appId: string; isHeavy: boolean; vramBytes: number }
+  ): void {
+    this.restoreToasts.set(opKey, {
+      startedAtMs: Date.now(),
+      midpointSent: false,
+      title: info.title,
+      appId: info.appId,
+      isHeavy: info.isHeavy,
+      vramBytes: info.vramBytes,
+      triggeredFromQam: true,
+    });
+  }
+
+  public clearRestoreToast(opKey: string): void {
+    this.restoreToasts.delete(opKey);
   }
 
   public get(appId: string): RemoteSessionInfo | undefined {
@@ -81,13 +124,19 @@ class SuspendedSessionStore {
   public updateFromRemoteSessions(
     list: RemoteSessionInfo[] | undefined,
     controllerChordEnabled?: boolean,
-    slots?: SnapshotSlot[] | undefined
+    slots?: SnapshotSlot[] | undefined,
+    activeColdResumes?: ActiveColdResumeInfo[] | undefined
   ): void {
     const next = new Map<string, RemoteSessionInfo>();
+    const runningAppIds = new Set<string>();
+    const liveRestoreKeys = new Set<string>();
     let running = false;
+    const nowMs = Date.now();
+
     for (const s of list ?? []) {
       if (s.state === "RUNNING") {
         running = true;
+        if (s.app_id) runningAppIds.add(String(s.app_id));
       }
       if (
         s.app_id &&
@@ -96,7 +145,120 @@ class SuspendedSessionStore {
       ) {
         next.set(String(s.app_id), s);
       }
+      if (s.state === "RESUMING" && s.app_id) {
+        const opKey = `warm:${s.app_id}`;
+        liveRestoreKeys.add(opKey);
+        const est = estimateRestoreDuration({
+          vramBytes: s.slot_vram_evicted_bytes,
+          rawBytes: s.slot_raw_bytes,
+          compressedBytes: s.slot_compressed_bytes,
+          compression: s.op_progress?.compression_codec || "zstd-fast",
+          timings: s.last_suspend?.timings ?? s.last_resume?.timings ?? null,
+          isColdBoot: false,
+        });
+        this.handleActiveRestoreToast(opKey, {
+          title: s.title,
+          appId: String(s.app_id),
+          est,
+          stageLabel: s.op_progress?.stage_label || "Restoring memory & GPU VRAM…",
+          elapsedSec: s.op_progress?.elapsed_sec ?? 0,
+          nowMs,
+        });
+      }
     }
+
+    // Surface active cold-boot restores (including Steam Play auto-resume!) immediately
+    const coldList = activeColdResumes ?? [];
+    this.activeColdResumes = coldList;
+    for (const cr of coldList) {
+      const aid = String(cr.app_id || "");
+      if (!aid || aid === "0") continue;
+      const opKey = `cold:${cr.slot_id}`;
+      liveRestoreKeys.add(opKey);
+      const est = {
+        min_sec: cr.est_min_sec || 3,
+        max_sec: cr.est_max_sec || 6,
+        is_heavy: Boolean(cr.is_heavy),
+        vram_bytes: cr.vram_bytes || 0,
+        raw_bytes: cr.raw_bytes || 0,
+        is_cold_boot: true,
+      };
+      this.handleActiveRestoreToast(opKey, {
+        title: cr.title,
+        appId: aid,
+        est,
+        stageLabel: cr.stage_label || "Restoring snapshot & GPU VRAM…",
+        elapsedSec: cr.elapsed_sec || 0,
+        nowMs,
+      });
+      next.set(aid, {
+        ok: true,
+        session_id: cr.slot_id,
+        sock_path: "",
+        title: cr.title,
+        app_id: aid,
+        cwd: "",
+        pid: cr.pid || 0,
+        ns_pid: 2,
+        state: "RESUMING",
+        ipc_socket: "",
+        suspended_slot_id: cr.slot_id,
+        slot_raw_bytes: cr.raw_bytes || 0,
+        slot_compressed_bytes: cr.compressed_bytes || 0,
+        slot_vram_evicted_bytes: cr.vram_bytes || 0,
+        compression_mb_per_sec: cr.speed_mb_per_sec || 0,
+        suspended_at_wall: cr.started_at_wall || 0,
+        game_on_microsd: false,
+        bg_compressing: false,
+        last_error: "",
+        op_progress: {
+          active: true,
+          operation: "resume",
+          stage: cr.stage || "decompress",
+          stage_label: cr.stage_label || "Restoring from NVMe…",
+          stage_index: cr.stage_index || 1,
+          stage_total: cr.stage_total || 3,
+          started_at: cr.started_at_wall || 0,
+          est_total_sec: cr.est_max_sec || 10,
+          elapsed_sec: cr.elapsed_sec || 0,
+          eta_sec: cr.eta_sec || 0,
+          progress_pct: cr.progress_pct || 5,
+          vram_bytes: cr.vram_bytes || 0,
+          raw_bytes: cr.raw_bytes || 0,
+          compressed_bytes: cr.compressed_bytes || 0,
+          speed_mb_per_sec: cr.speed_mb_per_sec || 0,
+          compression_mb_per_sec: cr.speed_mb_per_sec || 0,
+          compression_codec: cr.compression || "zstd-fast",
+        },
+        persistent_log_path: "",
+        sentinel_pid: 0,
+        last_suspend: null,
+        last_resume: null,
+      });
+    }
+
+    // Clear finished restores (and notify once when a heavy Steam-Play restore finishes!)
+    for (const [opKey, st] of Array.from(this.restoreToasts.entries())) {
+      if (liveRestoreKeys.has(opKey)) continue;
+      const ageSec = Math.max(1, Math.round((nowMs - st.startedAtMs) / 1000));
+      // Keep QAM-registered keys briefly while backend spins up the status file
+      if (st.triggeredFromQam && ageSec < 4 && !runningAppIds.has(st.appId)) {
+        continue;
+      }
+      if (!st.triggeredFromQam && st.isHeavy && runningAppIds.has(st.appId)) {
+        const vramNote =
+          st.vramBytes >= 2.5 * 1024 * 1024 * 1024
+            ? " — finishing GPU VRAM flush, controls ready in a moment."
+            : "!";
+        toaster.toast({
+          title: `⚡ ${st.title} Resumed`,
+          body: `Restored in ~${ageSec}s${vramNote}`,
+          duration: 5000,
+        });
+      }
+      this.restoreToasts.delete(opKey);
+    }
+
     // Also surface cold-boot-recoverable NVMe snapshots after a full reboot / shutdown
     // so Steam Library tiles and Game Details "Play" -> "🌙 Resume" work immediately!
     for (const sl of slots ?? []) {
@@ -139,6 +301,47 @@ class SuspendedSessionStore {
     this.notify();
   }
 
+  private handleActiveRestoreToast(
+    opKey: string,
+    ctx: {
+      title: string;
+      appId: string;
+      est: ReturnType<typeof estimateRestoreDuration>;
+      stageLabel: string;
+      elapsedSec: number;
+      nowMs: number;
+    }
+  ): void {
+    const existing = this.restoreToasts.get(opKey);
+    if (!existing) {
+      this.restoreToasts.set(opKey, {
+        startedAtMs: ctx.nowMs - Math.round(ctx.elapsedSec * 1000),
+        midpointSent: false,
+        title: ctx.title,
+        appId: ctx.appId,
+        isHeavy: ctx.est.is_heavy,
+        vramBytes: ctx.est.vram_bytes,
+        triggeredFromQam: false,
+      });
+      const toast = buildRestoreToast(ctx.title, ctx.est);
+      toaster.toast({
+        title: toast.title,
+        body: toast.body,
+        duration: toast.duration,
+      });
+      return;
+    }
+    const elapsed = Math.max(ctx.elapsedSec, (ctx.nowMs - existing.startedAtMs) / 1000);
+    if (existing.isHeavy && !existing.midpointSent && elapsed >= 12) {
+      existing.midpointSent = true;
+      toaster.toast({
+        title: `⏳ Still Restoring ${ctx.title}`,
+        body: `${ctx.stageLabel} (${Math.round(elapsed)}s elapsed — still working normally, hang tight!)`,
+        duration: 7500,
+      });
+    }
+  }
+
   public async refresh(): Promise<void> {
     if (this.fetching) return;
     this.fetching = true;
@@ -147,7 +350,8 @@ class SuspendedSessionStore {
       this.updateFromRemoteSessions(
         dash.remote_sessions,
         Boolean(dash.config?.controller_quick_suspend),
-        dash.slots?.slots
+        dash.slots?.slots,
+        dash.active_cold_resumes
       );
     } catch {
       // Backend temporarily unavailable during reload; keep last known state

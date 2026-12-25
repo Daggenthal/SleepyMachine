@@ -511,6 +511,17 @@ class Plugin:
                 except (OSError, json.JSONDecodeError):
                     cold_rec = False
             item["cold_boot_recoverable"] = cold_rec
+            from quick_resume_daemon.criu_session import estimate_restore_duration
+            item["restore_estimate"] = estimate_restore_duration(
+                vram_bytes=slot.vram_evicted_bytes,
+                raw_bytes=slot.raw_bytes,
+                compressed_bytes=slot.size_bytes,
+                compression=slot.compression,
+                freeze_ms=slot.timings.freeze_ms,
+                criu_dump_ms=slot.timings.criu_dump_ms,
+                thaw_ms=slot.timings.thaw_ms,
+                is_cold_boot=bool(cold_rec and item.get("from_previous_boot")),
+            )
             thumb_url = ""
             if slot.thumbnail_path:
                 tp = Path(slot.thumbnail_path)
@@ -584,6 +595,8 @@ class Plugin:
         remote_sessions = discover_remote_sessions()
         running_cls = find_running_steam_games(remote_sessions=remote_sessions)
         criu_ok, criu_err = self._get_criu_auth_cached()
+        from quick_resume_daemon.criu_session import discover_active_cold_resumes
+        active_cold_resumes = discover_active_cold_resumes()
         return {
             "memory": self._build_memory_dict(),
             "storage": self._build_storage_dict(),
@@ -591,6 +604,7 @@ class Plugin:
             "config": asdict(self._store.config),
             "slots": self._build_slots_dict(),
             "remote_sessions": remote_sessions,
+            "active_cold_resumes": active_cold_resumes,
             "running_games": self._discover_running_games_sync(),
             "unmanaged_running_games": running_cls["unmanaged_running"],
             "managed_games_summary": {

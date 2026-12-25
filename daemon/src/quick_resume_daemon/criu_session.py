@@ -147,6 +147,135 @@ def is_cold_resume_in_progress(slot_id: str) -> bool:
     return False
 
 
+_GIB = 1024 * 1024 * 1024
+
+
+def estimate_restore_duration(
+    *,
+    vram_bytes: int = 0,
+    raw_bytes: int = 0,
+    compressed_bytes: int = 0,
+    compression: str = "zstd-fast",
+    freeze_ms: float = 0.0,
+    criu_dump_ms: float = 0.0,
+    thaw_ms: float = 0.0,
+    is_cold_boot: bool = False,
+) -> Dict[str, Any]:
+    """Estimate restore duration range `(min_sec, max_sec, is_heavy)` from VRAM, snapshot size,
+    and prior Freeze/Dump/Thaw timings so the UI can warn users ahead of time on heavy titles.
+    """
+    vram_b = max(0, int(vram_bytes or 0))
+    raw_b = max(0, int(raw_bytes or 0))
+    comp_b = max(0, int(compressed_bytes or 0))
+    vram_gib = vram_b / _GIB
+    raw_gib = raw_b / _GIB
+    is_compressed = (compression or "zstd-fast") != "none" and (comp_b > 0 or raw_b > 0)
+
+    # 1. Decompression stage (cold boot hits uncached NVMe & possible tight-RAM paging)
+    if is_compressed and raw_gib > 0:
+        if is_cold_boot:
+            decomp_min = raw_gib / 1.5
+            decomp_max = raw_gib / 0.42
+        else:
+            decomp_min = raw_gib / 1.9
+            decomp_max = raw_gib / 1.0
+    else:
+        decomp_min = 0.0
+        decomp_max = 0.0
+
+    # 2. CRIU memory restore stage (anchored to measured criu_dump_ms from FREEZE when present)
+    dump_s = max(0.0, float(criu_dump_ms or 0.0) / 1000.0)
+    restore_min = max(dump_s * 0.70, raw_gib * 0.35, 0.3)
+    restore_max = max(dump_s * 1.25, raw_gib * 0.70, 0.8)
+
+    # 3. GPU VRAM refill + pipeline rebuild (THAW) — anchored to prior thaw_ms or freeze_ms
+    freeze_s = max(0.0, float(freeze_ms or 0.0) / 1000.0)
+    prior_thaw_s = max(0.0, float(thaw_ms or 0.0) / 1000.0)
+    if prior_thaw_s > 0.2:
+        thaw_min = max(prior_thaw_s * 0.85, vram_gib * 0.45)
+        thaw_max = max(prior_thaw_s * 1.40, vram_gib * 0.95)
+    else:
+        thaw_min = max(freeze_s * 0.80, vram_gib * 0.55, 0.25)
+        thaw_max = max(freeze_s * 1.45, vram_gib * 1.15, 0.6)
+
+    # Massive VRAM worlds (>2.5 GiB, e.g. UE5 RS:DW) also spend ~2-4s finishing GPU flush/warmup
+    flush_min = 1.5 if vram_gib >= 2.5 else 0.0
+    flush_max = 4.0 if vram_gib >= 2.5 else 0.0
+
+    cold_min = 1.0 if is_cold_boot else 0.0
+    cold_max = 2.5 if is_cold_boot else 0.0
+
+    min_sec = max(1, int(round(decomp_min + restore_min + thaw_min + flush_min + cold_min)))
+    max_sec = max(min_sec + 2, int(round(decomp_max + restore_max + thaw_max + flush_max + cold_max)))
+    is_heavy = bool(
+        vram_b >= int(1.5 * _GIB)
+        or raw_b >= int(3.5 * _GIB)
+        or max_sec >= 8
+    )
+    return {
+        "min_sec": min_sec,
+        "max_sec": max_sec,
+        "is_heavy": is_heavy,
+        "vram_bytes": vram_b,
+        "raw_bytes": raw_b,
+        "is_cold_boot": bool(is_cold_boot),
+    }
+
+
+def cold_resume_status_path(slot_id: str) -> Path:
+    safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(slot_id or "slot"))
+    return Path(f"/tmp/sleepymachine-cold-{safe_id}.status.json")
+
+
+def write_cold_resume_status(slot_id: str, payload: Dict[str, Any]) -> None:
+    p = cold_resume_status_path(slot_id)
+    tmp = p.with_suffix(".json.tmp")
+    try:
+        tmp.write_text(json.dumps(payload), encoding="utf-8")
+        try:
+            os.chmod(tmp, 0o644)
+        except OSError:
+            pass
+        os.replace(tmp, p)
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def remove_cold_resume_status(slot_id: str) -> None:
+    try:
+        cold_resume_status_path(slot_id).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def discover_active_cold_resumes() -> List[Dict[str, Any]]:
+    """Return all live in-progress cold-boot resume status records from `/tmp` (pruning dead PIDs)."""
+    out: List[Dict[str, Any]] = []
+    now = time.time()
+    for p in sorted(Path("/tmp").glob("sleepymachine-cold-*.status.json")):
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        pid = int(data.get("pid") or 0)
+        if pid <= 0 or not is_pid_alive(pid):
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+            continue
+        started_wall = float(data.get("started_at_wall") or now)
+        elapsed = max(0.0, round(now - started_wall, 1))
+        data["elapsed_sec"] = elapsed
+        out.append(data)
+    return out
+
+
 def is_pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
@@ -1065,6 +1194,8 @@ class CriuGameSession:
         self._bg_compress_slot_dir: Optional[Path] = None
         self._active_images_dir: Optional[Path] = None
         self._active_slot_dir: Optional[Path] = None
+        self._cold_status_slot_id: Optional[str] = None
+        self._cold_status_base: Dict[str, Any] = {}
         self._op_progress: Dict[str, Any] = {
             "active": False,
             "operation": "",
@@ -1186,6 +1317,26 @@ class CriuGameSession:
         if compression_ratio is not None:
             cur["compression_ratio"] = round(float(compression_ratio), 2)
         self._op_progress = cur
+        if self._cold_status_slot_id and cur.get("operation") == "resume":
+            try:
+                snap = self.get_progress_snapshot()
+                status_payload = dict(self._cold_status_base)
+                status_payload.update(
+                    {
+                        "active": bool(cur.get("active")),
+                        "stage": str(cur.get("stage") or ""),
+                        "stage_label": str(cur.get("stage_label") or "Restoring from NVMe…"),
+                        "stage_index": int(cur.get("stage_index") or 1),
+                        "stage_total": int(cur.get("stage_total") or 3),
+                        "progress_pct": int(snap.get("progress_pct") or 5),
+                        "eta_sec": float(snap.get("eta_sec") or 0.0),
+                        "speed_mb_per_sec": float(snap.get("speed_mb_per_sec") or 0.0),
+                        "updated_at_wall": time.time(),
+                    }
+                )
+                write_cold_resume_status(self._cold_status_slot_id, status_payload)
+            except Exception:
+                pass
 
     def get_bg_compress_progress(self) -> Optional[Dict[str, Any]]:
         """Live progress, MB/s speed, and ETA for active zero-wait background compression."""
