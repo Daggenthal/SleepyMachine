@@ -23,7 +23,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .criu_controller import compute_restore_clock_offset, read_boottime_seconds
 from .health_guard import (
@@ -803,41 +803,59 @@ def is_startup_hang_sample(
     return True
 
 
-_DIAG_ENV_KEYS = (
+_DIAG_ENV_PREFIXES = (
     "DISPLAY",
-    "GAMESCOPE_WAYLAND_DISPLAY",
-    "WAYLAND_DISPLAY",
+    "WAYLAND_",
+    "GAMESCOPE_",
     "XAUTHORITY",
-    "XDG_CURRENT_DESKTOP",
-    "XDG_SESSION_TYPE",
-    "XDG_SESSION_DESKTOP",
-    "XDG_DESKTOP_PORTAL_DIR",
-    "GTK_IM_MODULE",
-    "QT_IM_MODULE",
+    "XDG_",
+    "XCURSOR_",
     "XMODIFIERS",
+    "GTK_",
+    "QT_",
     "MANGOHUD",
-    "MANGOHUD_CONFIGFILE",
-    "DISABLE_GAMESCOPE_WSI",
-    "ENABLE_GAMESCOPE_WSI",
-    "DISABLE_VK_LAYER_VALVE_steam_overlay_1",
-    "VK_ADD_IMPLICIT_LAYER_PATH",
-    "vk_xwayland_wait_ready",
-    "WINEDLLOVERRIDES",
-    "PROTON_NO_NTSYNC",
-    "WINE_DISABLE_QPC_TSC",
-    "SQR_DISABLE_USERFAULTFD",
-    "SQR_REMAP_MONOTONIC_RAW",
-    "SQR_STEAM_IPC_PROXY_PORT",
-    "PULSE_SERVER",
-    "DBUS_SESSION_BUS_ADDRESS",
-    "SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS",
-    "STEAM_MULTIPLE_XWAYLANDS",
-    "SteamDeck",
-    "SteamGamepadUI",
-    "SteamTenfoot",
-    "LD_PRELOAD",
+    "VK_",
+    "ENABLE_VK_",
+    "DISABLE_VK_",
+    "ENABLE_GAMESCOPE",
+    "DISABLE_GAMESCOPE",
+    "WINE",
+    "PROTON_",
+    "SQR_",
+    "LD_",
     "PATH",
+    "SDL_",
+    "STEAM_",
+    "Steam",
+    "PULSE_",
+    "PIPEWIRE_",
+    "DBUS_",
+    "MESA_",
+    "RADV_",
+    "DXVK_",
+    "VKD3D_",
+    "FOSSILIZE_",
+    "vk_",
+    "LANG",
+    "LC_",
 )
+_DIAG_ENV_REDACT_TOKENS = ("TOKEN", "SECRET", "PASS", "TICKET", "COOKIE", "KEY", "SESSION_ID")
+
+
+def build_sanitized_launch_env_summary(env: Mapping[str, str]) -> Dict[str, str]:
+    """Return a non-secret subset of launch env vars relevant to X11/Vulkan/Proton/Gamescope diagnosis."""
+    out: Dict[str, str] = {}
+    for k in sorted(env):
+        val = str(env[k])
+        if not val:
+            continue
+        if not (k in ("DISPLAY", "XAUTHORITY", "XMODIFIERS", "PATH", "LANG") or k.startswith(_DIAG_ENV_PREFIXES)):
+            continue
+        ku = k.upper()
+        if k != "XAUTHORITY" and any(tok in ku for tok in _DIAG_ENV_REDACT_TOKENS):
+            continue
+        out[k] = val[:320]
+    return out
 
 
 class CriuGameSession:
@@ -1426,38 +1444,46 @@ class CriuGameSession:
         for p in sorted(_collect_tree_pids(self.pid, include_ns_pids=False)):
             try:
                 comm = Path(f"/proc/{p}/comm").read_text(encoding="utf-8", errors="ignore").strip()
-                wchan = Path(f"/proc/{p}/wchan").read_text(encoding="utf-8", errors="ignore").strip()
-                sc_toks = Path(f"/proc/{p}/syscall").read_text(encoding="utf-8", errors="ignore").strip().split()[:3]
-                state = ""
-                try:
-                    st_raw = Path(f"/proc/{p}/stat").read_text(encoding="utf-8", errors="ignore")
-                    rp = st_raw.rfind(")")
-                    if rp >= 0:
-                        state = st_raw[rp + 2 :].split()[0]
-                except (OSError, IndexError):
-                    pass
-                rss_kb = 0
-                try:
-                    for ln in Path(f"/proc/{p}/status").read_text(encoding="utf-8", errors="ignore").splitlines():
-                        if ln.startswith("VmRSS:"):
-                            parts = ln.split()
-                            if len(parts) >= 2 and parts[1].isdigit():
-                                rss_kb = int(parts[1])
-                            break
-                except OSError:
-                    pass
-                rows.append(
-                    {
-                        "pid": p,
-                        "comm": comm,
-                        "rss_mib": round(rss_kb / 1024.0, 1),
-                        "state": state,
-                        "wchan": wchan,
-                        "sc": " ".join(sc_toks),
-                    }
-                )
             except OSError:
                 continue
+            wchan = ""
+            try:
+                wchan = Path(f"/proc/{p}/wchan").read_text(encoding="utf-8", errors="ignore").strip()
+            except OSError:
+                pass
+            sc_toks: List[str] = []
+            try:
+                sc_toks = Path(f"/proc/{p}/syscall").read_text(encoding="utf-8", errors="ignore").strip().split()[:3]
+            except OSError:
+                pass
+            state = ""
+            try:
+                st_raw = Path(f"/proc/{p}/stat").read_text(encoding="utf-8", errors="ignore")
+                rp = st_raw.rfind(")")
+                if rp >= 0:
+                    state = st_raw[rp + 2 :].split()[0]
+            except (OSError, IndexError):
+                pass
+            rss_kb = 0
+            try:
+                for ln in Path(f"/proc/{p}/status").read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if ln.startswith("VmRSS:"):
+                        parts = ln.split()
+                        if len(parts) >= 2 and parts[1].isdigit():
+                            rss_kb = int(parts[1])
+                        break
+            except OSError:
+                pass
+            rows.append(
+                {
+                    "pid": p,
+                    "comm": comm,
+                    "rss_mib": round(rss_kb / 1024.0, 1),
+                    "state": state,
+                    "wchan": wchan,
+                    "sc": " ".join(sc_toks),
+                }
+            )
         return rows
 
     def _capture_live_stall_diag(self, reason: str, proxy_deltas: Dict[str, tuple[int, int]]) -> None:
@@ -1507,7 +1533,7 @@ class CriuGameSession:
 
         if is_startup_hang and self._launch_env_summary:
             try:
-                env_line = f"LIVE STALL LAUNCH ENV: {json.dumps(self._launch_env_summary)[:4000]}"
+                env_line = f"LIVE STALL LAUNCH ENV: {json.dumps(self._launch_env_summary)[:8000]}"
                 self._log(env_line)
                 self._live_log(env_line)
             except Exception:
@@ -1526,7 +1552,19 @@ class CriuGameSession:
                     diag_cmd.append("--bt")
                     diag_timeout = 25.0
                 diag = self.runner.run(diag_cmd, timeout=diag_timeout)
-                diag_line = f"LIVE STALL DIAG (PID {diag_pid}): {json.dumps(diag)[:24000]}"
+                if diag.get("x11_lock") or diag.get("key_maps"):
+                    lock_payload = {
+                        "x11_lock": diag.get("x11_lock") or [],
+                        "gdb_threads": diag.get("gdb_threads") or [],
+                        "key_maps": diag.get("key_maps") or [],
+                    }
+                    lock_line = f"LIVE STALL X11 LOCK (PID {diag_pid}): {json.dumps(lock_payload)[:16000]}"
+                    self._log(lock_line)
+                    self._live_log(lock_line)
+                diag_slim = {
+                    k: v for k, v in diag.items() if k not in ("x11_lock", "gdb_threads", "key_maps")
+                }
+                diag_line = f"LIVE STALL DIAG (PID {diag_pid}): {json.dumps(diag_slim)[:32000]}"
                 self._log(diag_line)
                 self._live_log(diag_line)
             except Exception as exc:
@@ -1894,11 +1932,7 @@ class CriuGameSession:
         if extra_env:
             env.update(extra_env)
 
-        self._launch_env_summary = {
-            k: str(env[k])[:240]
-            for k in _DIAG_ENV_KEYS
-            if k in env and str(env[k]) != ""
-        }
+        self._launch_env_summary = build_sanitized_launch_env_summary(env)
 
         env_file = self.session_dir / "launch_env.json"
         env_file.write_text(json.dumps(env), encoding="utf-8")

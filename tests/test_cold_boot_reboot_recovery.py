@@ -1772,6 +1772,170 @@ class TestColdBootRebootRecovery(unittest.TestCase):
         idx_store = wrap_src.index("store = SnapshotStore(store_dir)")
         self.assertLess(idx_apply, idx_store)
 
+    def test_x11_lock_diag_tree_permission_resilience_and_env_redaction(self) -> None:
+        """Regression test for Option 1 startup-deadlock diagnostics:
+        1. `build_sanitized_launch_env_summary` captures all Gaming Mode X11/Vulkan/Proton/MangoHud/LD_*
+           env vars while redacting tokens/secrets/cookies/keys.
+        2. `_snapshot_tree_processes` still returns process rows when `/proc/<p>/syscall` raises
+           `PermissionError` (which previously suppressed both LIVE STALL TREE and sibling diag).
+        3. `_capture_live_stall_diag` logs `LIVE STALL X11 LOCK` on its own non-truncated line and
+           inspects sibling Wine processes (`wineserver`, `explorer.exe`).
+        """
+        from unittest import mock
+        from quick_resume_daemon.criu_session import (
+            CriuGameSession,
+            build_sanitized_launch_env_summary,
+        )
+
+        raw_env = {
+            "DISPLAY": ":1",
+            "XAUTHORITY": "/run/user/1000/xauth_abc",
+            "LD_PRELOAD": "/usr/lib/libMangoHud.so",
+            "LD_LIBRARY_PATH": "/home/deck/.local/share/Steam/ubuntu12_32:" + ("x" * 400),
+            "VK_INSTANCE_LAYERS": "VK_LAYER_MANGOHUD_overlay_x86_64",
+            "MANGOHUD_CONFIGFILE": "/run/user/1000/mangohud.conf",
+            "PROTON_NO_NTSYNC": "1",
+            "WINE_DISABLE_QPC_TSC": "1",
+            "XCURSOR_THEME": "Adwaita",
+            "GAMESCOPE_WAYLAND_DISPLAY": "gamescope-0",
+            "SDL_VIDEO_DRIVER": "x11",
+            "STEAM_COMPAT_DATA_PATH": "/tmp/pfx",
+            "SteamAppId": "1374490",
+            # Secrets MUST be redacted even if their prefix matches!
+            "STEAM_TOKEN": "supersecret",
+            "STEAM_SESSION_ID": "sess-123",
+            "PROTON_AUTH_SECRET": "nope",
+            "LD_API_KEY": "nope",
+            "WINE_COOKIE": "nope",
+            "STEAM_PASSWORD": "nope",
+            "STEAM_TICKET": "nope",
+            # Empty values and unrelated vars MUST be omitted
+            "VK_EMPTY": "",
+            "UNRELATED_VAR": "ignore_me",
+        }
+        summary = build_sanitized_launch_env_summary(raw_env)
+        for keep in (
+            "DISPLAY",
+            "XAUTHORITY",
+            "LD_PRELOAD",
+            "LD_LIBRARY_PATH",
+            "VK_INSTANCE_LAYERS",
+            "MANGOHUD_CONFIGFILE",
+            "PROTON_NO_NTSYNC",
+            "WINE_DISABLE_QPC_TSC",
+            "XCURSOR_THEME",
+            "GAMESCOPE_WAYLAND_DISPLAY",
+            "SDL_VIDEO_DRIVER",
+            "STEAM_COMPAT_DATA_PATH",
+            "SteamAppId",
+        ):
+            self.assertIn(keep, summary)
+        self.assertEqual(len(summary["LD_LIBRARY_PATH"]), 320)
+        for secret in (
+            "STEAM_TOKEN",
+            "STEAM_SESSION_ID",
+            "PROTON_AUTH_SECRET",
+            "LD_API_KEY",
+            "WINE_COOKIE",
+            "STEAM_PASSWORD",
+            "STEAM_TICKET",
+            "VK_EMPTY",
+            "UNRELATED_VAR",
+        ):
+            self.assertNotIn(secret, summary)
+
+        # Verify `_snapshot_tree_processes` survives PermissionError on `/proc/<p>/syscall`
+        with tempfile.TemporaryDirectory(prefix="sqr-diag-unit-") as td:
+            logs: list[str] = []
+
+            class _FakeRunner:
+                def __init__(self) -> None:
+                    self.calls: list[list[str]] = []
+
+                def run(self, args: list[str], timeout: float = 10.0) -> dict:
+                    self.calls.append(list(args))
+                    if "--bt" in args:
+                        return {
+                            "ok": True,
+                            "pid": int(args[args.index("--pid") + 1]),
+                            "x11_lock": [
+                                "SQR_GDI_DISP=0x1111",
+                                "SQR_LOCK_LEVEL=1 SQR_LOCK_THREAD=0x7f00 SQR_LOCK_MUTEX_OWNER=154",
+                            ],
+                            "gdb_threads": ['1 Thread 0x7f00 (LWP 154) "GameThread"'],
+                            "key_maps": ["7f00:/usr/lib/libX11.so.6.4.0"],
+                            "bt": ["Thread 1 (LWP 154): #0 _XDisplayLockWait"],
+                        }
+                    return {"ok": True, "pid": int(args[args.index("--pid") + 1]), "wchan": "do_epoll_wait"}
+
+            runner = _FakeRunner()
+            sess = CriuGameSession(
+                title="TestGame",
+                app_id="1374490",
+                cwd=Path(td),
+                session_dir=Path(td) / "sess",
+                runner=runner,  # type: ignore[arg-type]
+                log_fn=logs.append,
+            )
+            sess.pid = 1000
+
+            orig_read_text = Path.read_text
+
+            def _fake_read_text(p: Path, *a, **kw) -> str:
+                s = str(p)
+                if s.startswith("/proc/1000/"):
+                    if s.endswith("/comm"):
+                        return "RSDragonwilds-W\n"
+                    if s.endswith("/syscall"):
+                        raise PermissionError("EACCES on /proc/pid/syscall")
+                    if s.endswith("/wchan"):
+                        return "futex_wait_queue\n"
+                    if s.endswith("/stat"):
+                        return "1000 (RSDragonwilds-W) S 1 1 1 0\n"
+                    if s.endswith("/status"):
+                        return "Name:\tRSDragonwilds-W\nVmRSS:\t204800 kB\n"
+                if s.startswith("/proc/1001/"):
+                    if s.endswith("/comm"):
+                        return "wineserver\n"
+                    if s.endswith("/syscall"):
+                        raise PermissionError("EACCES on /proc/pid/syscall")
+                    if s.endswith("/wchan"):
+                        return "do_epoll_wait\n"
+                    if s.endswith("/stat"):
+                        return "1001 (wineserver) S 1000 1 1 0\n"
+                    if s.endswith("/status"):
+                        return "Name:\twineserver\nVmRSS:\t16384 kB\n"
+                return orig_read_text(p, *a, **kw)
+
+            with (
+                mock.patch("quick_resume_daemon.criu_session._collect_tree_pids", return_value={1000, 1001}),
+                mock.patch.object(Path, "read_text", _fake_read_text),
+            ):
+                rows = sess._snapshot_tree_processes()
+                self.assertEqual(len(rows), 2)
+                self.assertEqual(rows[0]["comm"], "RSDragonwilds-W")
+                self.assertEqual(rows[0]["sc"], "")
+                self.assertEqual(rows[0]["wchan"], "futex_wait_queue")
+                self.assertEqual(rows[1]["comm"], "wineserver")
+
+                with (
+                    mock.patch("quick_resume_daemon.criu_session.is_pid_alive", return_value=True),
+                    mock.patch("quick_resume_daemon.criu_session.shutil.which", return_value="/usr/bin/gdb"),
+                ):
+                    sess._launch_env_summary = summary
+                    sess._capture_live_stall_diag("startup hang (15s, sc=0)", {})
+
+            x11_lines = [ln for ln in logs if ln.startswith("LIVE STALL X11 LOCK (PID 1000):")]
+            diag_lines = [ln for ln in logs if ln.startswith("LIVE STALL DIAG (PID 1000):")]
+            sib_lines = [ln for ln in logs if ln.startswith("LIVE STALL SIBLING DIAG (wineserver PID 1001):")]
+            self.assertEqual(len(x11_lines), 1)
+            self.assertIn("SQR_LOCK_LEVEL=1", x11_lines[0])
+            self.assertIn("libX11.so.6.4.0", x11_lines[0])
+            self.assertEqual(len(diag_lines), 1)
+            self.assertNotIn("SQR_LOCK_LEVEL=1", diag_lines[0])
+            self.assertIn("_XDisplayLockWait", diag_lines[0])
+            self.assertEqual(len(sib_lines), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

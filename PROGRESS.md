@@ -1,13 +1,37 @@
 # SleepyMachine — Session Progress & Pickup Guide
 
-**Last Updated:** 2026-12-24 15:50 CST  
+**Last Updated:** 2026-12-24 20:18 CST  
 **Repository:** `https://github.com/Daggenthal/SleepyMachine`  
 **Workspace:** `/home/deck/Documents/SleepyMachine`  
 **Target Hardware:** Valve Steam Machine (RADV NAVI33, 8 GiB VRAM + 16 GiB RAM, Micron 2500 512 GB NVMe, Linux 7.3.9-valve1, 4K `3840×2160` 240 Hz Wayland/KWin + Xwayland `:0` / Gamescope `:1`). Secondary target: Steam Deck (16 GiB unified APU + optional non-Express MicroSD).
 
 ---
 
-## Latest Update (2026-12-24 15:50 CST) — Fix Thumbnail `SIGSEGV` Crash on DS:A/Torchlight III & Stranded Post-Thaw `VkQueryPool` Black Screen on Aero GPX
+## Latest Update (2026-12-24 20:18 CST) — Deep X11 Lock-Owner, Thread Table, Lib Maps & Gaming Mode Env Diagnostics (`RS:Dragonwilds` Startup Deadlock)
+
+### Root Cause Narrowed (from `SleepyMachine-Report-20261224-193651.txt` + `libX11.so.6` / `winex11.so` Disassembly):
+- **Confirmed exact Gaming Mode deadlock in `RS:Dragonwilds` (`1374490`):**
+  - Main thread (`LWP 116`): `NtUserCreateWindowEx` → `get_window_surface` → `X11DRV_WindowPosChanging` → blocked in `pthread_mutex_lock(&win_data_mutex)`.
+  - Worker thread (`LWP 154`): `NtUserPeekMessage` → `X11DRV_GetWindowStateUpdates` (holding `win_data_mutex`) → `XFindContext(gdi_display)` → `_XLockDisplay` → `_XDisplayLockWait` → blocked in `pthread_cond_wait` waiting for `gdi_display->lock->locking_level == 0`.
+  - All 17 X11 proxy channels were completely idle (`q_c2u=0, q_u2c=0, trans=false`), ruling out the X11 proxy itself; 9/9 local launches (Desktop `:0`, headless `gamescope`, and `sleepymachine-wrap` + `systemd-run --user`) booted cleanly in ~4s, proving the trigger is Gaming Mode-specific (env var, injected library, or lock-holder thread).
+  - The prior report missed `LIVE STALL TREE` and `LIVE STALL SIBLING DIAG` because `_snapshot_tree_processes()` aborted each process row when `/proc/<p>/syscall` raised `PermissionError`, and `LIVE STALL LAUNCH ENV` only logged 11 fixed keys.
+
+### Diagnostic Upgrade Implemented & Live-Verified:
+1. **`scripts/sqr_criu_helper.py` (`_cmd_diag --bt`):**
+   - Evaluates live `gdb` lock-state expressions before `thread apply all bt 16`: `gdi_display`, `gdi_display->lock`, `locking_level` (`+0x34`), `locking_thread` (`+0x38`), `lock->mutex.__owner`, `win_data_mutex` (`__lock`/`__count`/`__owner`), `error_mutex.__owner`, `err_locked_display`, `err_callback`, and `err_callback_display`.
+   - Captures `info threads` (`pthread_t` ↔ `LWP` ↔ thread name) and filtered `/proc/<pid>/maps` (`key_maps`) covering X11/Vulkan/overlay/Proton/MangoHud/Gamescope/SteamRT `.so` libraries.
+2. **`daemon/src/quick_resume_daemon/criu_session.py`:**
+   - Isolated `/proc/<p>/wchan` and `/proc/<p>/syscall` reads inside `_snapshot_tree_processes()` so `PermissionError` on `/proc/<p>/syscall` never drops process rows — restoring `LIVE STALL TREE` and `LIVE STALL SIBLING DIAG` (`wineserver`/`explorer.exe`/`xalia.exe`).
+   - Added `build_sanitized_launch_env_summary(env)` to capture all non-secret X11/Vulkan/Proton/Wine/MangoHud/Gamescope/LD_*/Steam env vars while redacting tokens/secrets/cookies/keys.
+   - Emits `LIVE STALL X11 LOCK (PID ...)` on its own dedicated non-truncated log line (`[:16000]`) and raised `LIVE STALL LAUNCH ENV` (`[:8000]`) and `LIVE STALL DIAG` (`[:32000]`) caps.
+3. **Verification:**
+   - **Live-verified** `diag --bt` and `_snapshot_tree_processes()` against a live `RS:Dragonwilds` launch (`TREE COUNT: 15`, `GDB_STDERR: None`, clean resolution of all `SQR_GDI_*`/`SQR_LOCK_*`/`SQR_WIN_DATA_*`/`SQR_ERR_*` fields, `gdb_threads`, and `key_maps`).
+   - Added regression test `test_x11_lock_diag_tree_permission_resilience_and_env_redaction`; full test suite passed (**98 tests, OK**, 1 sandbox-only skip).
+   - Rebuilt `dist/SleepyMachine-decky.zip`.
+
+---
+
+## Earlier Update (2026-12-24 15:50 CST) — Fix Thumbnail `SIGSEGV` Crash on DS:A/Torchlight III & Stranded Post-Thaw `VkQueryPool` Black Screen on Aero GPX
 
 ### Root Causes Proven (from persistent logs + `coredumpctl` + live `gdb` stall backtrace):
 - **Milestone verified from `ae73215`:** TurretGirls (`3029750`) cold-boot resumed cleanly after full reboot (`time_offset_ms=1407254`, `deferred_map=1`, `pulse=(+398444/+28342B)` at 140 FPS) with **working audio AND left-joystick menu navigation**!

@@ -917,30 +917,78 @@ def _cmd_diag(args: argparse.Namespace) -> int:
                     break
         except OSError:
             pass
+        gdb_exprs = [
+            "set pagination off",
+            'printf "SQR_LOCK_BEGIN\\n"',
+            'printf "SQR_GDI_DISP=%p\\n", *(void**)&gdi_display',
+            'printf "SQR_GDI_LOCK=%p\\n", *(void**)((char*)(*(void**)&gdi_display) + 0x950)',
+            'printf "SQR_LOCK_LEVEL=%d SQR_LOCK_THREAD=0x%lx SQR_LOCK_MUTEX_OWNER=%d\\n", '
+            '*(int*)(*(char**)((char*)(*(void**)&gdi_display) + 0x950) + 0x34), '
+            '*(unsigned long*)(*(char**)((char*)(*(void**)&gdi_display) + 0x950) + 0x38), '
+            '*(int*)(*(char**)(*(char**)((char*)(*(void**)&gdi_display) + 0x950)) + 8)',
+            'printf "SQR_WIN_DATA_LOCK=%d SQR_WIN_DATA_COUNT=%u SQR_WIN_DATA_OWNER=%d\\n", '
+            '*(int*)&win_data_mutex, '
+            '*(unsigned int*)((char*)&win_data_mutex + 4), '
+            '*(int*)((char*)&win_data_mutex + 8)',
+            'printf "SQR_ERR_MUTEX_OWNER=%d SQR_ERR_LOCKED=%d SQR_ERR_CB=%p SQR_ERR_DISP=%p\\n", '
+            '*(int*)((char*)&error_mutex + 8), '
+            '*(int*)&err_locked_display, '
+            '*(void**)&err_callback, '
+            '*(void**)&err_callback_display',
+            'printf "SQR_THREADS_BEGIN\\n"',
+            "info threads",
+            'printf "SQR_BT_BEGIN\\n"',
+            "thread apply all bt 16",
+        ]
+        gdb_base: List[str] = ["gdb", "-batch"]
+        for expr in gdb_exprs:
+            gdb_base.extend(["-ex", expr])
         if ns_pid_val != pid:
             gdb_cmd = [
                 "nsenter",
                 f"--pid=/proc/{pid}/ns/pid",
                 f"--mount=/proc/{pid}/ns/mnt",
                 "--",
-                "gdb",
-                "-batch",
-                "-ex",
-                "thread apply all bt 12",
+                *gdb_base,
                 "-p",
                 str(ns_pid_val),
             ]
         else:
-            gdb_cmd = ["gdb", "-batch", "-ex", "thread apply all bt 12", "-p", str(pid)]
+            gdb_cmd = [*gdb_base, "-p", str(pid)]
         g = subprocess.run(
             gdb_cmd,
             capture_output=True,
             text=True,
             timeout=25,
         )
+        stdout_text = g.stdout or ""
+        x11_lock_lines = [
+            ln.strip()
+            for ln in stdout_text.splitlines()
+            if ln.strip().startswith(("SQR_GDI_", "SQR_LOCK_", "SQR_WIN_DATA_", "SQR_ERR_"))
+            and ln.strip() != "SQR_LOCK_BEGIN"
+        ]
+        if x11_lock_lines:
+            out["x11_lock"] = x11_lock_lines
+        if "SQR_THREADS_BEGIN\n" in stdout_text:
+            th_part = stdout_text.split("SQR_THREADS_BEGIN\n", 1)[1]
+            if "SQR_BT_BEGIN\n" in th_part:
+                th_part = th_part.split("SQR_BT_BEGIN\n", 1)[0]
+            gdb_th_lines = [
+                ln.strip()[:160]
+                for ln in th_part.splitlines()
+                if "LWP " in ln
+            ]
+            if gdb_th_lines:
+                out["gdb_threads"] = gdb_th_lines[:96]
+        bt_section = (
+            stdout_text.split("SQR_BT_BEGIN\n", 1)[1]
+            if "SQR_BT_BEGIN\n" in stdout_text
+            else stdout_text
+        )
         priority_bt: List[str] = []
         secondary_bt: List[str] = []
-        blocks = g.stdout.split("\nThread ")
+        blocks = bt_section.split("\nThread ")
         for idx_blk, blk in enumerate(blocks):
             if idx_blk == 0:
                 continue
@@ -1032,6 +1080,44 @@ def _cmd_diag(args: argparse.Namespace) -> int:
                         break
         if special_fds:
             out["special_fds"] = special_fds
+    except OSError:
+        pass
+    try:
+        key_maps: List[str] = []
+        seen_paths: set[str] = set()
+        for line in Path(f"/proc/{pid}/maps").read_text(encoding="utf-8", errors="ignore").splitlines():
+            parts = line.split(None, 5)
+            if len(parts) < 6:
+                continue
+            mpath = parts[5].strip()
+            if not mpath.startswith("/") or mpath in seen_paths:
+                continue
+            low = mpath.lower()
+            if any(
+                tok in low
+                for tok in (
+                    "libx11",
+                    "libxcb",
+                    "winex11",
+                    "win32u",
+                    "mangohud",
+                    "gameoverlay",
+                    "fossilize",
+                    "libsqr_",
+                    "vk_layer",
+                    "gamescope",
+                    "pressure-vessel",
+                    "steamrt",
+                    "libglx",
+                    "libvulkan_radeon",
+                )
+            ):
+                seen_paths.add(mpath)
+                key_maps.append(f"{parts[0].split('-')[0]}:{mpath}")
+                if len(key_maps) >= 48:
+                    break
+        if key_maps:
+            out["key_maps"] = key_maps
     except OSError:
         pass
     return _emit(out, 0)
