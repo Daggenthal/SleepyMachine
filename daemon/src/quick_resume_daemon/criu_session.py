@@ -3351,6 +3351,13 @@ class CriuGameSession:
             restore_res = self.runner.run(restore_args, timeout=120.0)
             handoff_thread.join(timeout=3.0)
             slot.timings.criu_restore_ms = float(restore_res.get("criu_restore_ms", 0.0))
+            gprep = restore_res.get("ghost_prep") or {}
+            if gprep.get("removed_stale") or gprep.get("created_dirs"):
+                self._log(
+                    f"Pre-restore ghost cleanup: total={gprep.get('total', 0)}, "
+                    f"removed_stale={gprep.get('removed_stale', 0)}, "
+                    f"created_dirs={gprep.get('created_dirs', 0)}"
+                )
 
             if restore_res.get("ok"):
                 if use_tcp_close and not self.used_tcp_close_fallback:

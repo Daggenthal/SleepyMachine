@@ -1,13 +1,33 @@
 # SleepyMachine — Session Progress & Pickup Guide
 
-**Last Updated:** 2026-12-25 06:10 CST  
+**Last Updated:** 2026-12-25 06:28 CST  
 **Repository:** `https://github.com/Daggenthal/SleepyMachine`  
 **Workspace:** `/home/deck/Documents/SleepyMachine`  
 **Target Hardware:** Valve Steam Machine (RADV NAVI33, 8 GiB VRAM + 16 GiB RAM, Micron 2500 512 GB NVMe, Linux 7.3.9-valve1, 4K `3840×2160` 240 Hz Wayland/KWin + Xwayland `:0` / Gamescope `:1`). Secondary target: Steam Deck (16 GiB unified APU + optional non-Express MicroSD).
 
 ---
 
-## Latest Update (2026-12-25 06:10 CST) — Fix Gamescope `STEAM_GAME` Focus Tagging, Hide `MIT-SHM` Across `CLONE_NEWIPC`, Wait on Lingering `wineserver`, & Fix `terminate()` Log-Save Race
+## Latest Update (2026-12-25 06:28 CST) — Fix CRIU Ghost Regfile `EEXIST` (`files-reg.c:467`) on Fossilize Shader Cache Restore
+
+### Root Cause Proven (from `SleepyMachine-Report-20261225-061905.txt` + Live CRIU 4.2.1 Repro):
+- **Milestone verified:** Both Gaming Mode fixes from `1bf98fe` worked cleanly (`STEAM_GAME=1374490` tagged automatically, `MIT-SHM` hidden cleanly); first suspend + resume succeeded in 4.3s at 60 FPS, and second suspend inside a loaded `RS:Dragonwilds` single-player world (4.4 GiB VRAM / 8.0 GiB total state) froze & dumped cleanly in 7.45s (compressed `7.99 → 3.14 GiB` at `1473 MB/s`).
+- **Restore failure (`criu/files-reg.c:467: Can't create ghost regfile: File exists`):**
+  - Steam's Fossilize shader cache unlinked `steamapprun_pipeline_cache.8501efbf47cc3e0b.1.foz` while `RS:Dragonwilds` held an open handle, so CRIU dumped it as ghost remap `0x70a -> 0x1`.
+  - Live CRIU 4.2.1 testing proved that `files-reg.c:467` (`open(..., O_CREAT | O_EXCL)`) succeeds when the original `.foz` path exists, and fails with `EEXIST` specifically when a stale `<orig_path>.cr.<hex_remap_id>.ghost` file already exists on persistent NVMe (left behind by an earlier crashed/killed `criu restore`).
+
+### Fixes Implemented & Verified:
+1. **Zero-Dependency Pre- & Post-Restore Ghost Remap Hygiene (`scripts/sqr_criu_helper.py`, `daemon/src/quick_resume_daemon/criu_session.py`):**
+   - Added pure-stdlib CRIU v1.0/v1.1 protobuf parsers (`_read_criu_pb_entries`, `_parse_pb_fields`, `_collect_ghost_remap_paths`) reading `remap-fpath.img` + `files.img` (and legacy `reg-files.img`).
+   - Added `_prepare_ghost_remap_paths()` before `criu restore`: unlinks any stale `<orig_path>.cr.<hex>.ghost` files blocking `O_CREAT | O_EXCL`, and recreates any deleted ghost parent directories (inheriting ancestor ownership) so rotated Fossilize buckets or cleared `/tmp` subdirs never cause `ENOENT`.
+   - Added `_cleanup_ghost_remap_paths()` on failed/killed `criu restore` so crashed restores never poison persistent NVMe with leftover `.cr.*.ghost` files, and surfaced `ghost_prep` counts in session logs.
+2. **Verification:**
+   - Live-verified against real CRIU 4.2.1 via `sqr_criu_helper.sh` for BOTH Case 1 (pre-existing stale `.cr.1.ghost` → `removed_stale=1`, restore `ok=True`) and Case 2 (deleted parent directory → `created_dirs=1`, restore `ok=True`).
+   - Added regression test `test_criu_helper_ghost_remap_prep_clears_stale_ghost_and_recreates_missing_parent`; full suite passed (**102 tests, OK**, 1 sandbox-only skip).
+   - Rebuilt `dist/SleepyMachine-decky.zip`.
+
+---
+
+## Earlier Update (2026-12-25 06:10 CST) — Fix Gamescope `STEAM_GAME` Focus Tagging, Hide `MIT-SHM` Across `CLONE_NEWIPC`, Wait on Lingering `wineserver`, & Fix `terminate()` Log-Save Race
 
 ### Root Causes Proven (from `SleepyMachine-Report-20261225-054905.txt`, `055246.txt`, & `/tmp/sleepymachine-sess-*/game.log`):
 - **Milestone verified:** Stripping `gameoverlayrenderer.so` completely eliminated the `RS:Dragonwilds` AB-BA X11 startup deadlock — both `05:46:37` and `05:51:45` booted in ~2s and ran smoothly at `60.2–60.3 fps` with full audio (`pulse=+1.58 MB/2s`).

@@ -28,13 +28,14 @@ import os
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 from collections import deque
 from pathlib import Path
-from typing import Any, Deque, Dict, List, Optional, Set
+from typing import Any, Deque, Dict, List, Optional, Sequence, Set
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "daemon" / "src"))
@@ -588,6 +589,247 @@ def _cmd_dump(args: argparse.Namespace) -> int:
     )
 
 
+_CRIU_IMG_COMMON = 0x54564319
+_CRIU_IMG_SERVICE = 0x55105940
+
+
+def _read_pb_varint(buf: bytes, pos: int) -> tuple[int, int]:
+    val = 0
+    shift = 0
+    n = len(buf)
+    while pos < n:
+        b = buf[pos]
+        pos += 1
+        val |= (b & 0x7F) << shift
+        if (b & 0x80) == 0:
+            return val, pos
+        shift += 7
+        if shift > 63:
+            raise ValueError("malformed protobuf varint")
+    raise ValueError("truncated protobuf varint")
+
+
+def _parse_pb_fields(payload: bytes) -> Dict[int, List[Any]]:
+    """Minimal zero-dependency protobuf wire-format decoder for CRIU `.img` entries."""
+    out: Dict[int, List[Any]] = {}
+    pos = 0
+    n = len(payload)
+    while pos < n:
+        tag, pos = _read_pb_varint(payload, pos)
+        field_num = tag >> 3
+        wire_type = tag & 0x07
+        if wire_type == 0:
+            val, pos = _read_pb_varint(payload, pos)
+            out.setdefault(field_num, []).append(val)
+        elif wire_type == 1:
+            if pos + 8 > n:
+                break
+            out.setdefault(field_num, []).append(payload[pos : pos + 8])
+            pos += 8
+        elif wire_type == 2:
+            ln, pos = _read_pb_varint(payload, pos)
+            if pos + ln > n:
+                break
+            out.setdefault(field_num, []).append(payload[pos : pos + ln])
+            pos += ln
+        elif wire_type == 5:
+            if pos + 4 > n:
+                break
+            out.setdefault(field_num, []).append(payload[pos : pos + 4])
+            pos += 4
+        else:
+            break
+    return out
+
+
+def _read_criu_pb_entries(img_path: Path) -> List[bytes]:
+    """Read raw protobuf entry payloads from a CRIU v1.0 or v1.1 `.img` file."""
+    if not img_path.is_file():
+        return []
+    raw = img_path.read_bytes()
+    if len(raw) < 4:
+        return []
+    pos = 4
+    magic0 = struct.unpack_from("<I", raw, 0)[0]
+    if magic0 in (_CRIU_IMG_COMMON, _CRIU_IMG_SERVICE):
+        if len(raw) < 8:
+            return []
+        pos = 8
+    entries: List[bytes] = []
+    n = len(raw)
+    while pos + 4 <= n:
+        sz = struct.unpack_from("<I", raw, pos)[0]
+        pos += 4
+        if pos + sz > n:
+            break
+        entries.append(raw[pos : pos + sz])
+        pos += sz
+    return entries
+
+
+def _collect_ghost_remap_paths(images_dir: Path) -> List[Path]:
+    """Return exact host `<orig_path>.cr.<hex_remap_id>.ghost` paths CRIU will create on restore."""
+    remap_img = images_dir / "remap-fpath.img"
+    files_img = images_dir / "files.img"
+    reg_img = images_dir / "reg-files.img"
+    if not remap_img.is_file() or (not files_img.is_file() and not reg_img.is_file()):
+        return []
+
+    ghost_remaps: List[tuple[int, int]] = []
+    needed_orig_ids: Set[int] = set()
+    try:
+        for payload in _read_criu_pb_entries(remap_img):
+            fields = _parse_pb_fields(payload)
+            orig_ids = fields.get(1)
+            remap_ids = fields.get(2)
+            rtypes = fields.get(3)
+            if not orig_ids or not remap_ids:
+                continue
+            # remap_type: 0=LINKED, 1=GHOST, 2=PROCFS
+            rtype = int(rtypes[0]) if rtypes else 0
+            if rtype == 1:
+                oid = int(orig_ids[0])
+                rid = int(remap_ids[0])
+                ghost_remaps.append((oid, rid))
+                needed_orig_ids.add(oid)
+    except Exception:
+        return []
+
+    if not ghost_remaps:
+        return []
+
+    orig_names: Dict[int, str] = {}
+    # CRIU 3.x/4.x stores regular files in `files.img` as `file_entry { 1:type=1(REG), 2:id, 3:reg { 6:name } }`
+    if files_img.is_file():
+        try:
+            for payload in _read_criu_pb_entries(files_img):
+                fields = _parse_pb_fields(payload)
+                ftypes = fields.get(1)
+                ids = fields.get(2)
+                regs = fields.get(3)
+                if not ftypes or int(ftypes[0]) != 1 or not ids or not regs:
+                    continue
+                fid = int(ids[0])
+                if fid not in needed_orig_ids or not isinstance(regs[0], (bytes, bytearray)):
+                    continue
+                reg_fields = _parse_pb_fields(bytes(regs[0]))
+                names = reg_fields.get(6)
+                if names and isinstance(names[0], (bytes, bytearray)):
+                    orig_names[fid] = bytes(names[0]).decode("utf-8", errors="surrogateescape")
+        except Exception:
+            pass
+
+    # Fallback for legacy `reg-files.img`
+    if len(orig_names) < len(needed_orig_ids) and reg_img.is_file():
+        try:
+            for payload in _read_criu_pb_entries(reg_img):
+                fields = _parse_pb_fields(payload)
+                ids = fields.get(1)
+                names = fields.get(6)
+                if not ids or not names:
+                    continue
+                fid = int(ids[0])
+                if fid in needed_orig_ids and fid not in orig_names and isinstance(names[0], (bytes, bytearray)):
+                    orig_names[fid] = bytes(names[0]).decode("utf-8", errors="surrogateescape")
+        except Exception:
+            pass
+
+    out: List[Path] = []
+    seen: Set[str] = set()
+    for oid, rid in ghost_remaps:
+        name = orig_names.get(oid, "")
+        if not name or name in (".", "/"):
+            continue
+        rel = name
+        while rel.startswith("./"):
+            rel = rel[2:]
+        rel = rel.lstrip("/")
+        if not rel or ".." in Path(rel).parts:
+            continue
+        abs_orig = Path("/") / rel
+        ghost_path = Path(f"{abs_orig}.cr.{rid:x}.ghost")
+        key = str(ghost_path)
+        if key not in seen:
+            seen.add(key)
+            out.append(ghost_path)
+    return out
+
+
+def _prepare_ghost_remap_paths(
+    images_dir: Path,
+    chown_uid: Optional[int] = None,
+    chown_gid: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Clear stale `.cr.<hex>.ghost` leftovers and ensure ghost parent dirs exist before `criu restore`.
+
+    Prevents CRIU `files-reg.c:467: Can't create ghost regfile: File exists` (when an earlier
+    crashed/killed restore left `<path>.cr.<id>.ghost` on persistent storage such as Steam's
+    Fossilize `shadercache/.../fozpipelinesv6/` directory) as well as `ENOENT` when a temp
+    bucket/subdir was removed between suspend and restore.
+    """
+    ghost_paths = _collect_ghost_remap_paths(images_dir)
+    removed: List[str] = []
+    created_dirs: List[str] = []
+    for gp in ghost_paths:
+        if ".cr." not in gp.name or not gp.name.endswith(".ghost"):
+            continue
+        try:
+            if gp.is_symlink() or (gp.exists() and not gp.is_dir()):
+                gp.unlink()
+                removed.append(str(gp))
+        except OSError:
+            pass
+        parent = gp.parent
+        if not parent.exists():
+            try:
+                # Find nearest existing ancestor so newly recreated directories inherit proper ownership
+                missing_chain: List[Path] = []
+                cur = parent
+                while not cur.exists() and cur != cur.parent:
+                    missing_chain.append(cur)
+                    cur = cur.parent
+                anc_uid = chown_uid
+                anc_gid = chown_gid
+                if cur.exists():
+                    try:
+                        st = cur.stat()
+                        anc_uid = st.st_uid
+                        anc_gid = st.st_gid
+                    except OSError:
+                        pass
+                parent.mkdir(parents=True, exist_ok=True)
+                if anc_uid is not None and anc_gid is not None:
+                    for d in reversed(missing_chain):
+                        try:
+                            os.chown(d, anc_uid, anc_gid)
+                        except OSError:
+                            pass
+                created_dirs.append(str(parent))
+            except OSError:
+                pass
+    return {
+        "ghost_paths": [str(p) for p in ghost_paths],
+        "removed_stale_ghosts": removed,
+        "created_parent_dirs": created_dirs,
+    }
+
+
+def _cleanup_ghost_remap_paths(ghost_paths: Sequence[str]) -> int:
+    """Remove any leftover `.cr.<hex>.ghost` files after a failed/killed `criu restore`."""
+    cleaned = 0
+    for s in ghost_paths:
+        gp = Path(s)
+        if ".cr." not in gp.name or not gp.name.endswith(".ghost"):
+            continue
+        try:
+            if gp.is_symlink() or (gp.exists() and not gp.is_dir()):
+                gp.unlink()
+                cleaned += 1
+        except OSError:
+            pass
+    return cleaned
+
+
 def _cmd_restore(args: argparse.Namespace) -> int:
     if os.geteuid() != 0:
         return _emit({"ok": False, "error": "restore requires root"}, 1)
@@ -595,6 +837,12 @@ def _cmd_restore(args: argparse.Namespace) -> int:
     images_dir = Path(args.images_dir)
     empty_plugins_dir = Path(args.empty_plugins_dir)
     empty_plugins_dir.mkdir(parents=True, exist_ok=True)
+
+    ghost_prep = _prepare_ghost_remap_paths(
+        images_dir,
+        chown_uid=args.chown_uid,
+        chown_gid=args.chown_gid,
+    )
 
     received_fds: List[int] = []
     inherit_args: List[str] = []
@@ -792,6 +1040,8 @@ def _cmd_restore(args: argparse.Namespace) -> int:
                     proc.wait(timeout=3.0)
                 except subprocess.TimeoutExpired:
                     pass
+            # Sweep any `.cr.<hex>.ghost` files left behind if criu restore crashed/was killed
+            _cleanup_ghost_remap_paths(ghost_prep.get("ghost_paths") or [])
     finally:
         for spath, orig_val in saved_nonlocal_sysctls:
             _write_sysctl(spath, orig_val)
@@ -832,6 +1082,11 @@ def _cmd_restore(args: argparse.Namespace) -> int:
             "reaper_pid": reaper_host_pid,
             "criu_restore_ms": restore_ms,
             "inherited_sockets": len(received_fds),
+            "ghost_prep": {
+                "total": len(ghost_prep.get("ghost_paths") or []),
+                "removed_stale": len(ghost_prep.get("removed_stale_ghosts") or []),
+                "created_dirs": len(ghost_prep.get("created_parent_dirs") or []),
+            },
             "stderr": stderr_text,
             "restore_log_errors": restore_log_tail,
         },

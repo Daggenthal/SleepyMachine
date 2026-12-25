@@ -2202,6 +2202,93 @@ class TestColdBootRebootRecovery(unittest.TestCase):
             self.assertTrue(any("game.log fatal tail:" in ln and "BadValue" in ln for ln in logs))
             self.assertFalse(sess_dir.exists(), "session_dir should be cleaned up after terminate()")
 
+    def test_criu_helper_ghost_remap_prep_clears_stale_ghost_and_recreates_missing_parent(self) -> None:
+        """Regression for 20261225-061905 (`criu/files-reg.c:467: Can't create ghost regfile: File exists`):
+        Pure-stdlib CRIU `remap-fpath.img` + `files.img` parser MUST detect every GHOST remap,
+        unlink stale `<orig>.cr.<hex>.ghost` leftovers before `criu restore`, recreate deleted
+        parent directories (e.g. rotated Fossilize shader cache buckets), and clean up on failure.
+        """
+        import importlib.util
+
+        helper_path = Path(__file__).resolve().parents[1] / "scripts" / "sqr_criu_helper.py"
+        spec = importlib.util.spec_from_file_location("sqr_criu_helper_ghost_test", helper_path)
+        assert spec is not None and spec.loader is not None
+        hmod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hmod)
+
+        def _varint(v: int) -> bytes:
+            out = bytearray()
+            while True:
+                b = v & 0x7F
+                v >>= 7
+                if v:
+                    out.append(b | 0x80)
+                else:
+                    out.append(b)
+                    return bytes(out)
+
+        def _pb_varint(field_num: int, val: int) -> bytes:
+            return _varint((field_num << 3) | 0) + _varint(val)
+
+        def _pb_bytes(field_num: int, data: bytes) -> bytes:
+            return _varint((field_num << 3) | 2) + _varint(len(data)) + data
+
+        def _write_img(path: Path, magic1: int, payloads: list[bytes]) -> None:
+            buf = bytearray(struct.pack("<II", 0x54564319, magic1))
+            for pl in payloads:
+                buf.extend(struct.pack("<I", len(pl)))
+                buf.extend(pl)
+            path.write_bytes(bytes(buf))
+
+        with tempfile.TemporaryDirectory(prefix="sqr-ghost-unit-") as td:
+            root = Path(td)
+            imgs = root / "criu_images"
+            imgs.mkdir()
+
+            bucket1 = root / "foz_bucket_1"
+            bucket1.mkdir()
+            orig1 = bucket1 / "steamapprun_pipeline_cache.1.foz"
+            stale_ghost1 = Path(f"{orig1}.cr.1.ghost")
+            stale_ghost1.write_bytes(b"stale leftover ghost")
+
+            bucket2 = root / "deleted_bucket_2" / "nested"
+            orig2 = bucket2 / "temp_cache.foz"
+            ghost2 = Path(f"{orig2}.cr.a.ghost")
+
+            # Build CRIU v1.1 remap-fpath.img (2 GHOST entries + 1 non-GHOST LINKED entry)
+            _write_img(
+                imgs / "remap-fpath.img",
+                0x59133954,
+                [
+                    _pb_varint(1, 0x70A) + _pb_varint(2, 0x1) + _pb_varint(3, 1),
+                    _pb_varint(1, 0x70B) + _pb_varint(2, 0xA) + _pb_varint(3, 1),
+                    _pb_varint(1, 0x70C) + _pb_varint(2, 0x2) + _pb_varint(3, 0),  # LINKED, ignored
+                ],
+            )
+            # Build CRIU v1.1 files.img (`file_entry { 1:type=1(REG), 2:id, 3:reg { 6:name } }`)
+            _write_img(
+                imgs / "files.img",
+                0x56303138,
+                [
+                    _pb_varint(1, 1) + _pb_varint(2, 0x70A) + _pb_bytes(3, _pb_bytes(6, str(orig1).lstrip("/").encode())),
+                    _pb_varint(1, 1) + _pb_varint(2, 0x70B) + _pb_bytes(3, _pb_bytes(6, str(orig2).lstrip("/").encode())),
+                    _pb_varint(1, 1) + _pb_varint(2, 0x70C) + _pb_bytes(3, _pb_bytes(6, b"tmp/non_ghost.bin")),
+                ],
+            )
+
+            prep = hmod._prepare_ghost_remap_paths(imgs)
+            self.assertEqual(set(prep["ghost_paths"]), {str(stale_ghost1), str(ghost2)})
+            self.assertEqual(prep["removed_stale_ghosts"], [str(stale_ghost1)])
+            self.assertEqual(prep["created_parent_dirs"], [str(bucket2)])
+            self.assertFalse(stale_ghost1.exists())
+            self.assertTrue(bucket2.is_dir())
+
+            # Failed restore cleanup must sweep any recreated ghost files
+            ghost2.write_bytes(b"partial ghost")
+            cleaned = hmod._cleanup_ghost_remap_paths(prep["ghost_paths"])
+            self.assertEqual(cleaned, 1)
+            self.assertFalse(ghost2.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
