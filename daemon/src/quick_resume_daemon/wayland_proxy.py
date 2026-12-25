@@ -906,6 +906,259 @@ def _collect_process_tree_pids(root_pid: int) -> List[int]:
 UnixStreamProxy = WaylandSocketProxy
 
 
+def _pop_complete_dbus_msg(buf: bytearray) -> Optional[Tuple[int, bytes]]:
+    """Pop one complete binary D-Bus message `(msg_type, raw_bytes)` from `buf`, or `None`.
+
+    Header layout (16 bytes):
+      byte 0: endianness (`'l'` = 0x6c little-endian, `'B'` = 0x42 big-endian)
+      byte 1: msg_type (1=METHOD_CALL, 2=METHOD_RETURN, 3=ERROR, 4=SIGNAL)
+      byte 2: flags
+      byte 3: protocol version (1)
+      bytes 4..7:  body_len (u32)
+      bytes 8..11: serial (u32)
+      bytes 12..15: header_fields_len (u32), padded to 8-byte boundary
+    """
+    if len(buf) < 16:
+        return None
+    endian = buf[0]
+    if endian not in (0x6C, 0x42) or buf[3] != 1:
+        return None
+    bo = "<" if endian == 0x6C else ">"
+    msg_type = buf[1]
+    body_len, _serial, fields_len = struct.unpack_from(f"{bo}III", buf, 4)
+    padded_fields = (fields_len + 7) & ~7
+    total = 16 + padded_fields + body_len
+    if total > 128 * 1024 * 1024:
+        return None
+    if len(buf) < total:
+        return None
+    raw = bytes(buf[:total])
+    del buf[:total]
+    return (msg_type, raw)
+
+
+@dataclass
+class _DbusChannelState:
+    c2u_begun: bool = False
+    c2u_tail: bytes = b""
+    u2c_binary: bool = False
+    u2c_buf: bytearray = field(default_factory=bytearray)
+    u2c_paused_filtering: bool = False
+    u2c_already_sent: int = 0
+    dropped_signals: int = 0
+    dropped_bytes: int = 0
+
+
+class DbusStreamProxy(WaylandSocketProxy):
+    """D-Bus Unix stream proxy that drops unsolicited broadcast SIGNALs while paused on disk.
+
+    During multi-hour same-boot sleeps, `dbus-daemon` broadcasts megabytes of system/session
+    signals (UPower, BlueZ, systemd, PipeWire). Dropping `SIGNAL` (`msg_type == 4`) frames
+    while `_paused == True` keeps memory flat while preserving 100% of `METHOD_RETURN`,
+    `ERROR`, `METHOD_CALL`, and exact D-Bus message boundaries.
+    """
+
+    def __init__(self, upstream_path: Path, listen_path: Path, name: str = "DBusProxy") -> None:
+        super().__init__(upstream_path=upstream_path, listen_path=listen_path, name=name)
+        self._dbus_ch: Dict[int, _DbusChannelState] = {}
+
+    def _ensure_dbus_locked(self, cid: int) -> _DbusChannelState:
+        st = self._dbus_ch.get(cid)
+        if st is None:
+            st = _DbusChannelState()
+            self._dbus_ch[cid] = st
+        return st
+
+    def pause_for_checkpoint(self, peer_map: Optional[Dict[int, int]] = None) -> None:
+        super().pause_for_checkpoint(peer_map=peer_map)
+        with self._lock:
+            for cid, ch in self._channels.items():
+                if ch.upstream_sock is None:
+                    continue
+                st = self._ensure_dbus_locked(cid)
+                if not st.u2c_paused_filtering:
+                    st.u2c_paused_filtering = True
+                    st.u2c_already_sent = len(st.u2c_buf)
+                st.dropped_signals = 0
+                st.dropped_bytes = 0
+
+    def resume_after_restore(self) -> None:
+        with self._lock:
+            for cid, st in self._dbus_ch.items():
+                ch = self._channels.get(cid)
+                if st.u2c_paused_filtering and ch is not None and len(st.u2c_buf) > st.u2c_already_sent:
+                    ch.buffered_from_upstream.append((bytes(st.u2c_buf[st.u2c_already_sent:]), []))
+                st.u2c_paused_filtering = False
+                st.u2c_already_sent = 0
+        super().resume_after_restore()
+
+    def _observe_c2u_begin_locked(self, st: _DbusChannelState, data: bytes) -> None:
+        if st.c2u_begun or not data:
+            return
+        window = st.c2u_tail + data
+        if b"BEGIN\r\n" in window:
+            st.c2u_begun = True
+            st.c2u_tail = b""
+        else:
+            st.c2u_tail = window[-16:]
+
+    def _observe_u2c_dbus_locked(self, st: _DbusChannelState, data: bytes, paused_filter: bool) -> bytes:
+        if not data:
+            return b""
+        if not st.u2c_binary:
+            if not st.c2u_begun:
+                return data
+            # Client already sent BEGIN\r\n; any remaining server SASL lines end in \r\n,
+            # and the first binary D-Bus message starts with 'l' (0x6c) or 'B' (0x42).
+            if data[0] in (0x6C, 0x42) and (len(data) < 4 or data[3] == 1):
+                st.u2c_binary = True
+            else:
+                return data
+
+        st.u2c_buf.extend(data)
+        if not paused_filter:
+            while True:
+                if _pop_complete_dbus_msg(st.u2c_buf) is None:
+                    # Guard against non-binary desync
+                    if len(st.u2c_buf) >= 16 and (st.u2c_buf[0] not in (0x6C, 0x42) or st.u2c_buf[3] != 1):
+                        st.u2c_binary = False
+                        st.u2c_buf.clear()
+                    break
+            return data
+
+        out_parts: List[bytes] = []
+        while True:
+            item = _pop_complete_dbus_msg(st.u2c_buf)
+            if item is None:
+                if len(st.u2c_buf) >= 16 and (st.u2c_buf[0] not in (0x6C, 0x42) or st.u2c_buf[3] != 1):
+                    # Unexpected framing; fail open cleanly
+                    rem = bytes(st.u2c_buf[st.u2c_already_sent:])
+                    st.u2c_buf.clear()
+                    st.u2c_already_sent = 0
+                    st.u2c_binary = False
+                    if rem:
+                        out_parts.append(rem)
+                break
+            msg_type, raw_msg = item
+            if st.u2c_already_sent > 0:
+                skip = min(st.u2c_already_sent, len(raw_msg))
+                st.u2c_already_sent -= skip
+                if skip < len(raw_msg):
+                    out_parts.append(raw_msg[skip:])
+                continue
+            if msg_type == 4:  # DBUS_MESSAGE_TYPE_SIGNAL
+                st.dropped_signals += 1
+                st.dropped_bytes += len(raw_msg)
+                continue
+            out_parts.append(raw_msg)
+        return b"".join(out_parts)
+
+    def _handle_client_readable(self, cid: int) -> None:
+        with self._lock:
+            ch = self._channels.get(cid)
+            if ch is None:
+                return
+            cli = ch.client_sock
+            up = ch.upstream_sock
+            paused = self._paused
+        if cli is None or up is None:
+            return
+        try:
+            data, fds = _recv_with_fds(cli)
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                return
+            data, fds = b"", []
+        if not data and not fds:
+            with self._lock:
+                ch = self._channels.get(cid)
+                if ch is not None and ch.client_sock is cli:
+                    try:
+                        cli.close()
+                    except OSError:
+                        pass
+                    ch.client_sock = None
+                    if not self._paused and not paused:
+                        if ch.upstream_sock is not None:
+                            try:
+                                ch.upstream_sock.close()
+                            except OSError:
+                                pass
+                            ch.upstream_sock = None
+                        while ch.buffered_from_upstream:
+                            _, bfds = ch.buffered_from_upstream.popleft()
+                            _close_fds(bfds)
+                        while ch.buffered_from_client:
+                            _, bfds = ch.buffered_from_client.popleft()
+                            _close_fds(bfds)
+                        self._channels.pop(cid, None)
+                        self._dbus_ch.pop(cid, None)
+            return
+        with self._lock:
+            ch = self._channels.get(cid)
+            if ch is None or ch.upstream_sock is None:
+                _close_fds(fds)
+                return
+            st = self._ensure_dbus_locked(cid)
+            self._observe_c2u_begin_locked(st, data)
+            ch.buffered_from_client.append((data, fds))
+            self._flush_c2u_locked(ch)
+
+    def _handle_upstream_readable(self, cid: int) -> None:
+        with self._lock:
+            ch = self._channels.get(cid)
+            if ch is None:
+                return
+            up = ch.upstream_sock
+            paused = self._paused
+        if up is None:
+            return
+        try:
+            data, fds = _recv_with_fds(up)
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                return
+            data, fds = b"", []
+        if not data and not fds:
+            with self._lock:
+                ch = self._channels.get(cid)
+                if ch is not None and ch.upstream_sock is up:
+                    try:
+                        up.close()
+                    except OSError:
+                        pass
+                    ch.upstream_sock = None
+                    if ch.client_sock is not None:
+                        try:
+                            ch.client_sock.close()
+                        except OSError:
+                            pass
+                        ch.client_sock = None
+                    self._channels.pop(cid, None)
+                    self._dbus_ch.pop(cid, None)
+            return
+        with self._lock:
+            ch = self._channels.get(cid)
+            if ch is None:
+                _close_fds(fds)
+                return
+            st = self._ensure_dbus_locked(cid)
+            is_paused_now = self._paused or paused
+            if is_paused_now and not fds:
+                if not st.u2c_paused_filtering:
+                    st.u2c_paused_filtering = True
+                    st.u2c_already_sent = len(st.u2c_buf)
+                out_data = self._observe_u2c_dbus_locked(st, data, paused_filter=True)
+                if out_data:
+                    ch.buffered_from_upstream.append((out_data, []))
+            else:
+                out_data = self._observe_u2c_dbus_locked(st, data, paused_filter=False)
+                if out_data or fds:
+                    ch.buffered_from_upstream.append((out_data, fds))
+                    if not is_paused_now:
+                        self._flush_u2c_locked(ch)
+
+
 def create_x11_proxy(
     upstream_display: str = ":0",
     proxy_display_num: int = 99,
@@ -1184,20 +1437,20 @@ class GameProxyBundle:
             except OSError:
                 pass
 
-        # 5. D-Bus Session Bus proxy
+        # 5. D-Bus Session Bus proxy (drops unsolicited SIGNAL floods while suspended)
         dbus_sess_up = Path(f"/run/user/{self.uid}/bus")
         if dbus_sess_up.exists():
             dbus_sess_listen = self.session_dir / "dbus-session.sock"
-            dbus_sess_proxy = UnixStreamProxy(dbus_sess_up, dbus_sess_listen, name="DBusSessionProxy")
+            dbus_sess_proxy = DbusStreamProxy(dbus_sess_up, dbus_sess_listen, name="DBusSessionProxy")
             dbus_sess_proxy.start(mode=0o666)
             self.proxies["dbus_session"] = dbus_sess_proxy
             env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={dbus_sess_listen}"
 
-        # 6. D-Bus System Bus proxy
+        # 6. D-Bus System Bus proxy (drops unsolicited SIGNAL floods while suspended)
         dbus_sys_up = Path("/run/dbus/system_bus_socket")
         if dbus_sys_up.exists():
             dbus_sys_listen = self.session_dir / "dbus-system.sock"
-            dbus_sys_proxy = UnixStreamProxy(dbus_sys_up, dbus_sys_listen, name="DBusSystemProxy")
+            dbus_sys_proxy = DbusStreamProxy(dbus_sys_up, dbus_sys_listen, name="DBusSystemProxy")
             dbus_sys_proxy.start(mode=0o666)
             self.proxies["dbus_system"] = dbus_sys_proxy
             env["DBUS_SYSTEM_BUS_ADDRESS"] = f"unix:path={dbus_sys_listen}"

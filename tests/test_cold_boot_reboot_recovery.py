@@ -2527,6 +2527,189 @@ class TestColdBootRebootRecovery(unittest.TestCase):
             remove_cold_resume_status(live_slot)
             remove_cold_resume_status(dead_slot)
 
+    def test_pulse_and_dbus_proxies_drop_unsolicited_backlog_during_long_sleep(self) -> None:
+        """Regression for 20261225-103947 (RS:DW 77-minute same-boot sleep -> 34.8 MB PulseAudio
+        backlog -> `memblock.c:236: Assertion stat.allocated_size >= b->length failed`):
+        1. While paused, `PulseProtocolProxy` MUST drop record PCM frames (`chan != 0xFFFFFFFF`)
+           and unsolicited `REQUEST`/`UNDERFLOW`/`SUBSCRIBE_EVENT` floods while preserving exact
+           pstream framing across split chunks, keeping in-flight `REPLY` frames, and emitting ONE
+           clean wake-up `PA_COMMAND_REQUEST` on `resume_after_restore()`.
+        2. While paused, `DbusStreamProxy` MUST drop unsolicited `SIGNAL` (`msg_type=4`) floods
+           while preserving `METHOD_RETURN` (`msg_type=2`) and exact D-Bus message boundaries.
+        """
+        import socket
+        import threading
+        from quick_resume_daemon.pulse_protocol import (
+            PulseProtocolProxy,
+            _PA_CMD_AUTH,
+            _PA_CMD_CREATE_PLAYBACK_STREAM,
+            _PA_CMD_CREATE_RECORD_STREAM,
+            _PA_CMD_GET_PLAYBACK_LATENCY,
+            _PA_CMD_REPLY,
+            _PA_CMD_REQUEST,
+            _PA_CMD_SUBSCRIBE_EVENT,
+            _PA_CMD_UNDERFLOW,
+            _PA_INVALID_INDEX,
+            _PA_PSTREAM_CTRL_CHANNEL,
+            _pack_pstream_frame,
+            _parse_ctrl_header,
+            _read_one_pstream_frame_blocking,
+            _tag_u32,
+        )
+        from quick_resume_daemon.wayland_proxy import DbusStreamProxy
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+
+            # --- Part 1: PulseProtocolProxy long-sleep flood test ---
+            pa_up_path = root / "pa_up.sock"
+            pa_listen = root / "pa_prx.sock"
+            pa_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            pa_srv.bind(str(pa_up_path))
+            pa_srv.listen(2)
+            pa_prx = PulseProtocolProxy(pa_up_path, pa_listen, name="TestPulseLongSleep")
+            pa_prx.start()
+            cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            cli.settimeout(3.0)
+            up_conn: Optional[socket.socket] = None
+            try:
+                cli.connect(str(pa_listen))
+                up_conn, _ = pa_srv.accept()
+                up_conn.settimeout(3.0)
+
+                # Handshake: AUTH + CREATE_PLAYBACK_STREAM(ch=0) + CREATE_RECORD_STREAM(ch=1)
+                def _do_rpc(cmd: int, tag: int, req_args: bytes, rep_args: bytes) -> None:
+                    cli.sendall(_pack_pstream_frame(_PA_PSTREAM_CTRL_CHANNEL, _tag_u32(cmd) + _tag_u32(tag) + req_args))
+                    _read_one_pstream_frame_blocking(up_conn, timeout=3.0)
+                    up_conn.sendall(_pack_pstream_frame(_PA_PSTREAM_CTRL_CHANNEL, _tag_u32(_PA_CMD_REPLY) + _tag_u32(tag) + rep_args))
+                    _read_one_pstream_frame_blocking(cli, timeout=3.0)
+
+                _do_rpc(_PA_CMD_AUTH, 1, _tag_u32(35), _tag_u32(35))
+                _do_rpc(_PA_CMD_CREATE_PLAYBACK_STREAM, 2, b"", _tag_u32(0) + _tag_u32(100))
+                _do_rpc(_PA_CMD_CREATE_RECORD_STREAM, 3, b"", _tag_u32(1) + _tag_u32(101))
+
+                # Send an in-flight GET_PLAYBACK_LATENCY (tag=77) right before pause
+                cli.sendall(_pack_pstream_frame(_PA_PSTREAM_CTRL_CHANNEL, _tag_u32(_PA_CMD_GET_PLAYBACK_LATENCY) + _tag_u32(77) + _tag_u32(0)))
+                _read_one_pstream_frame_blocking(up_conn, timeout=3.0)
+
+                # Send first 12 bytes of a REPLY(tag=88) BEFORE pause to test mid-frame split alignment!
+                split_frame = _pack_pstream_frame(_PA_PSTREAM_CTRL_CHANNEL, _tag_u32(_PA_CMD_REPLY) + _tag_u32(88))
+                up_conn.sendall(split_frame[:12])
+                got_prefix = bytearray()
+                while len(got_prefix) < 12:
+                    got_prefix.extend(cli.recv(12 - len(got_prefix)))
+                self.assertEqual(bytes(got_prefix), split_frame[:12])
+
+                # Pause for 1-hour sleep!
+                pa_prx.pause_for_checkpoint()
+
+                # Finish the split frame, then flood 2 MiB of record PCM + 300 unsolicited events + 1 real REPLY(tag=77)!
+                up_conn.sendall(split_frame[12:])
+                pcm_chunk = _pack_pstream_frame(1, b"\x55" * 4096)
+                req_frame = _pack_pstream_frame(_PA_PSTREAM_CTRL_CHANNEL, _tag_u32(_PA_CMD_REQUEST) + _tag_u32(_PA_INVALID_INDEX) + _tag_u32(0) + _tag_u32(4096))
+                uf_frame = _pack_pstream_frame(_PA_PSTREAM_CTRL_CHANNEL, _tag_u32(_PA_CMD_UNDERFLOW) + _tag_u32(_PA_INVALID_INDEX) + _tag_u32(0))
+                sub_frame = _pack_pstream_frame(_PA_PSTREAM_CTRL_CHANNEL, _tag_u32(_PA_CMD_SUBSCRIBE_EVENT) + _tag_u32(_PA_INVALID_INDEX) + _tag_u32(2) + _tag_u32(999))
+                real_reply = _pack_pstream_frame(_PA_PSTREAM_CTRL_CHANNEL, _tag_u32(_PA_CMD_REPLY) + _tag_u32(77))
+
+                flood = (pcm_chunk * 200) + (req_frame * 100) + (uf_frame * 100) + (sub_frame * 100) + real_reply
+                def _sender() -> None:
+                    assert up_conn is not None
+                    up_conn.sendall(flood)
+                st = threading.Thread(target=_sender, daemon=True)
+                st.start()
+                st.join(timeout=5.0)
+                time.sleep(0.15)
+
+                # Buffered bytes MUST be tiny (ONLY split tail + real_reply, NOT 800+ KiB of flood!)
+                with pa_prx._lock:
+                    ch = next(iter(pa_prx._channels.values()))
+                    proto = next(iter(pa_prx._protos.values()))
+                    queued_bytes = sum(len(d) for d, _ in ch.buffered_from_upstream)
+                self.assertLess(queued_bytes, 4096, f"Paused Pulse backlog leaked: {queued_bytes} bytes!")
+                self.assertGreaterEqual(proto.paused_dropped_frames, 500)
+
+                # Resume and verify exact framing: split tail -> REPLY(77) -> single wake-up REQUEST(ch=0)!
+                pa_prx.resume_after_restore()
+                tail_len = len(split_frame) - 12
+                got_tail = bytearray()
+                while len(got_tail) < tail_len:
+                    got_tail.extend(cli.recv(tail_len - len(got_tail)))
+                self.assertEqual(bytes(got_tail), split_frame[12:])
+
+                f1 = _read_one_pstream_frame_blocking(cli, timeout=3.0)
+                self.assertEqual(f1[0], _PA_PSTREAM_CTRL_CHANNEL)
+                self.assertEqual(_parse_ctrl_header(f1[4]), (_PA_CMD_REPLY, 77))
+
+                f2 = _read_one_pstream_frame_blocking(cli, timeout=3.0)
+                self.assertEqual(f2[0], _PA_PSTREAM_CTRL_CHANNEL)
+                self.assertEqual(_parse_ctrl_header(f2[4]), (_PA_CMD_REQUEST, _PA_INVALID_INDEX))
+
+                # Post-resume frame still flows cleanly with intact framing!
+                post_rep = _pack_pstream_frame(_PA_PSTREAM_CTRL_CHANNEL, _tag_u32(_PA_CMD_REPLY) + _tag_u32(99))
+                up_conn.sendall(post_rep)
+                f3 = _read_one_pstream_frame_blocking(cli, timeout=3.0)
+                self.assertEqual(_parse_ctrl_header(f3[4]), (_PA_CMD_REPLY, 99))
+            finally:
+                cli.close()
+                if up_conn is not None:
+                    up_conn.close()
+                pa_prx.stop()
+                pa_srv.close()
+
+            # --- Part 2: DbusStreamProxy drops SIGNALs while preserving METHOD_RETURN ---
+            db_up_path = root / "dbus_up.sock"
+            db_listen = root / "dbus_prx.sock"
+            db_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            db_srv.bind(str(db_up_path))
+            db_srv.listen(2)
+            db_prx = DbusStreamProxy(db_up_path, db_listen, name="TestDBusLongSleep")
+            db_prx.start()
+            dcli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            dcli.settimeout(3.0)
+            dup: Optional[socket.socket] = None
+            try:
+                dcli.connect(str(db_listen))
+                dup, _ = db_srv.accept()
+                dup.settimeout(3.0)
+
+                def _make_dbus_msg(mtype: int, serial: int, body: bytes) -> bytes:
+                    return struct.pack("<BBBBIII", ord("l"), mtype, 0, 1, len(body), serial, 0) + body
+
+                # SASL handshake
+                dcli.sendall(b"\x00AUTH EXTERNAL 31303030\r\n")
+                dup.recv(64)
+                dup.sendall(b"OK 1234567890abcdef\r\n")
+                dcli.recv(64)
+                dcli.sendall(b"BEGIN\r\n")
+                dup.recv(64)
+
+                # Normal active message enters binary framing
+                m0 = _make_dbus_msg(2, 1, b"hello")
+                dup.sendall(m0)
+                self.assertEqual(dcli.recv(len(m0)), m0)
+
+                db_prx.pause_for_checkpoint()
+                sig_msg = _make_dbus_msg(4, 10, b"X" * 2048)
+                ret_msg = _make_dbus_msg(2, 99, b"ok-reply")
+                dup.sendall(sig_msg * 100 + ret_msg)
+                time.sleep(0.15)
+
+                with db_prx._lock:
+                    dch = next(iter(db_prx._channels.values()))
+                    dst = next(iter(db_prx._dbus_ch.values()))
+                    dqueued = sum(len(d) for d, _ in dch.buffered_from_upstream)
+                self.assertEqual(dqueued, len(ret_msg))
+                self.assertEqual(dst.dropped_signals, 100)
+
+                db_prx.resume_after_restore()
+                self.assertEqual(dcli.recv(len(ret_msg)), ret_msg)
+            finally:
+                dcli.close()
+                if dup is not None:
+                    dup.close()
+                db_prx.stop()
+                db_srv.close()
+
 
 if __name__ == "__main__":
     unittest.main()

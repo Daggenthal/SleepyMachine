@@ -150,6 +150,19 @@ _S2C_CHANNEL_FIRST_ARG_CMDS = {
 }
 
 
+# Unsolicited server->client notifications safe to drop while the game is suspended on disk.
+# Dropping these (along with non-control record PCM frames) prevents multi-hour same-boot
+# sleeps from accumulating 30+ MB of stale frames that overflow libpulse's pa_mempool on wake
+# (`Assertion 'pa_atomic_load(&b->pool->stat.allocated_size) >= (int) b->length' failed`).
+_PA_PAUSED_DROP_CTRL_CMDS = {
+    _PA_CMD_REQUEST,
+    _PA_CMD_OVERFLOW,
+    _PA_CMD_UNDERFLOW,
+    _PA_CMD_SUBSCRIBE_EVENT,
+    _PA_CMD_STARTED,
+}
+
+
 def _tag_u32(val: int) -> bytes:
     return b"L" + struct.pack(">I", int(val) & 0xFFFFFFFF)
 
@@ -408,6 +421,12 @@ class _PulseChannelProto:
     latency_bias: Dict[int, Tuple[int, int]] = field(default_factory=dict)
     # pending requests during translation by tag -> (kind, meta)
     pending_trans: Dict[int, Tuple[str, Any]] = field(default_factory=dict)
+    # Paused-mode u2c frame filtering state (prevents unbounded RAM/memblock storms on long sleeps!)
+    u2c_paused_filtering: bool = False
+    u2c_already_sent: int = 0
+    paused_dropped_requests: Set[int] = field(default_factory=set)
+    paused_dropped_frames: int = 0
+    paused_dropped_bytes: int = 0
 
 
 class PulseProtocolProxy(UnixStreamProxy):
@@ -539,20 +558,33 @@ class PulseProtocolProxy(UnixStreamProxy):
                 _close_fds(fds)
                 return
             proto = self._ensure_proto_locked(cid)
-            if proto.translating:
+            is_paused_now = self._paused or paused
+            if is_paused_now:
+                if not proto.u2c_paused_filtering:
+                    proto.u2c_paused_filtering = True
+                    proto.u2c_already_sent = 0 if proto.translating else len(proto.u2c_buf)
+                try:
+                    out_data = self._process_u2c_paused_locked(proto, data)
+                except Exception:
+                    proto.u2c_buf.clear()
+                    proto.u2c_already_sent = 0
+                    out_data = b""
+                if out_data:
+                    ch.buffered_from_upstream.append((out_data, fds))
+                elif fds:
+                    _close_fds(fds)
+            elif proto.translating:
                 out_data = self._process_u2c_translating_locked(proto, data)
                 if out_data or fds:
                     ch.buffered_from_upstream.append((out_data, fds))
-                    if not self._paused and not paused:
-                        self._flush_u2c_locked(ch)
+                    self._flush_u2c_locked(ch)
             else:
                 try:
                     self._observe_u2c_locked(proto, data)
                 except Exception:
                     proto.u2c_buf.clear()
                 ch.buffered_from_upstream.append((data, fds))
-                if not self._paused and not paused:
-                    self._flush_u2c_locked(ch)
+                self._flush_u2c_locked(ch)
 
     def _drain_client_to_upstream_locked(self, ch: _ProxyChannel) -> None:
         cli = ch.client_sock
@@ -579,11 +611,115 @@ class PulseProtocolProxy(UnixStreamProxy):
         self._flush_c2u_locked(ch)
 
     # ------------------------------------------------------------------
-    # Observation (Zero-Modification Same-Boot Tap)
+    # Observation (Zero-Modification Same-Boot Tap) & Paused Filtering
     # ------------------------------------------------------------------
+    def pause_for_checkpoint(self, peer_map: Optional[Dict[int, int]] = None) -> None:
+        super().pause_for_checkpoint(peer_map=peer_map)
+        with self._lock:
+            for cid, ch in self._channels.items():
+                if ch.upstream_sock is None:
+                    continue
+                proto = self._ensure_proto_locked(cid)
+                if not proto.u2c_paused_filtering:
+                    proto.u2c_paused_filtering = True
+                    proto.u2c_already_sent = 0 if proto.translating else len(proto.u2c_buf)
+                proto.paused_dropped_requests.clear()
+                proto.paused_dropped_frames = 0
+                proto.paused_dropped_bytes = 0
+
+    def _process_u2c_paused_locked(self, proto: _PulseChannelProto, data: bytes) -> bytes:
+        """Filter server->client PulseAudio frames while suspended on disk.
+
+        Drops continuous record-stream PCM chunks (`chan != 0xFFFFFFFF`) and unsolicited
+        streaming/subscription spam (`REQUEST`, `UNDERFLOW`, `OVERFLOW`, `SUBSCRIBE_EVENT`,
+        `STARTED`) while preserving 100% exact 20-byte pstream framing, all `REPLY`/`ERROR`
+        frames for in-flight tags, and rare structural stream notifications.
+        """
+        if not data:
+            return b""
+        proto.u2c_buf.extend(data)
+        out_parts: List[bytes] = []
+        while True:
+            frame = _pop_complete_pstream_frame(proto.u2c_buf)
+            if frame is None:
+                break
+            chan, ohi, olo, flags, payload = frame
+            if proto.translating:
+                frame_bytes = self._translate_u2c_frame_locked(proto, chan, ohi, olo, flags, payload)
+                # After translation, inspect client-space channel/payload
+                out_chan = struct.unpack_from(">I", frame_bytes, 4)[0]
+                out_payload = frame_bytes[_PA_HEADER_LEN:]
+            else:
+                self._record_u2c_frame_locked(proto, chan, payload, ohi=ohi, olo=olo, flags=flags)
+                frame_bytes = _pack_pstream_frame(chan, payload, ohi, olo, flags)
+                out_chan = chan
+                out_payload = payload
+
+            # If a partial prefix of this frame was already forwarded to the client BEFORE
+            # `pause_for_checkpoint()`, we MUST deliver its unsent suffix to keep framing intact!
+            if proto.u2c_already_sent > 0:
+                skip = min(proto.u2c_already_sent, len(frame_bytes))
+                proto.u2c_already_sent -= skip
+                if skip < len(frame_bytes):
+                    out_parts.append(frame_bytes[skip:])
+                continue
+
+            # Clean frame boundary while paused: drop record PCM chunks & unsolicited event spam
+            if out_chan != _PA_PSTREAM_CTRL_CHANNEL:
+                proto.paused_dropped_frames += 1
+                proto.paused_dropped_bytes += len(frame_bytes)
+                continue
+
+            hdr = _parse_ctrl_header(out_payload)
+            if hdr is not None and hdr[0] in _PA_PAUSED_DROP_CTRL_CMDS:
+                cmd = hdr[0]
+                if cmd == _PA_CMD_REQUEST:
+                    cinfo = _read_tag_u32(out_payload, 10)
+                    if cinfo is not None:
+                        proto.paused_dropped_requests.add(int(cinfo[0]))
+                proto.paused_dropped_frames += 1
+                proto.paused_dropped_bytes += len(frame_bytes)
+                continue
+
+            out_parts.append(frame_bytes)
+        return b"".join(out_parts)
+
     def resume_after_restore(self) -> None:
         with self._lock:
-            for proto in self._protos.values():
+            for cid, proto in self._protos.items():
+                ch = self._channels.get(cid)
+                if proto.u2c_paused_filtering and ch is not None:
+                    # If we dropped REQUEST/UNDERFLOW/PCM frames during sleep and we are on a
+                    # clean frame boundary, inject ONE fresh PA_COMMAND_REQUEST per uncorked
+                    # playback stream so winepulse/libpulse immediately resumes writing audio!
+                    if proto.u2c_already_sent == 0:
+                        kick_chans: Set[int] = set(proto.paused_dropped_requests)
+                        if proto.paused_dropped_frames > 0:
+                            for old_ch, st in proto.streams.items():
+                                if st.direction == "playback" and not st.corked:
+                                    kick_chans.add(old_ch)
+                        for old_ch in sorted(kick_chans):
+                            st = proto.streams.get(old_ch)
+                            if st is not None and (st.direction != "playback" or st.corked):
+                                continue
+                            kick_payload = (
+                                _tag_u32(_PA_CMD_REQUEST)
+                                + _tag_u32(_PA_INVALID_INDEX)
+                                + _tag_u32(old_ch)
+                                + _tag_u32(16384)
+                            )
+                            ch.buffered_from_upstream.append(
+                                (_pack_pstream_frame(_PA_PSTREAM_CTRL_CHANNEL, kick_payload), [])
+                            )
+                    # In non-translating mode, forward any unsent partial frame head currently in
+                    # `proto.u2c_buf` so the very next raw upstream read completes that frame cleanly!
+                    if not proto.translating and len(proto.u2c_buf) > proto.u2c_already_sent:
+                        ch.buffered_from_upstream.append(
+                            (bytes(proto.u2c_buf[proto.u2c_already_sent:]), [])
+                        )
+                proto.u2c_paused_filtering = False
+                proto.u2c_already_sent = 0
+                proto.paused_dropped_requests.clear()
                 proto.paused_inflight.clear()
                 proto.paused_u2c_replies.clear()
         super().resume_after_restore()

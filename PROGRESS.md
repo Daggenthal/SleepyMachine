@@ -1,13 +1,33 @@
 # SleepyMachine — Session Progress & Pickup Guide
 
-**Last Updated:** 2026-12-25 07:45 CST  
+**Last Updated:** 2026-12-25 10:50 CST  
 **Repository:** `https://github.com/Daggenthal/SleepyMachine`  
 **Workspace:** `/home/deck/Documents/SleepyMachine`  
 **Target Hardware:** Valve Steam Machine (RADV NAVI33, 8 GiB VRAM + 16 GiB RAM, Micron 2500 512 GB NVMe, Linux 7.3.9-valve1, 4K `3840×2160` 240 Hz Wayland/KWin + Xwayland `:0` / Gamescope `:1`). Secondary target: Steam Deck (16 GiB unified APU + optional non-Express MicroSD).
 
 ---
 
-## Latest Update (2026-12-25 07:45 CST) — Heavy-VRAM / Freeze-Thaw ETA Toasts, Mid-Restore Reassurance Alerts, & Steam-Play Cold-Resume Progress Bridge
+## Latest Update (2026-12-25 10:50 CST) — Fix Long-Sleep PulseAudio `memblock.c:236` Crash (`34.8 MB` Backlog) & D-Bus Signal Floods
+
+### Root Cause Proven (from `SleepyMachine-Report-20261225-103947.txt`):
+- After `RS:Dragonwilds` slept for **77 minutes** (`09:21:55`–`10:39:22`) on the same boot while other games ran, `THAW` completed cleanly (`2.27s`, `246+665+427` torn-frame queries completed), and then `GameThread` aborted 3 seconds later with:
+  ```
+  Assertion 'pa_atomic_load(&b->pool->stat.allocated_size) >= (int) b->length' failed at ../pulseaudio/src/pulsecore/memblock.c:236, function stat_remove(). Aborting.
+  ```
+- `LIVE STALL PROXIES` revealed the exact cause: `pulse(u2c=+34,867,860B, q_u2c=489)` and `dbus_system(u2c=+4,861,687B)`. While the game slept for 77 minutes, `PulseProtocolProxy` kept buffering continuous record-stream PCM chunks + `PA_COMMAND_REQUEST` / `UNDERFLOW` / `SUBSCRIBE_EVENT` spam from `pipewire-pulse` into `buffered_from_upstream`, then blasted **34.8 MiB** at once into `libpulse` on wake, overflowing `libpulse`'s `pa_mempool` accounting.
+
+### Fixes Implemented & Verified:
+1. **Paused Frame Filtering in `PulseProtocolProxy` (`daemon/src/quick_resume_daemon/pulse_protocol.py`):**
+   - While `_paused == True`, parses exact 20-byte `pstream` frames (preserving mid-frame `u2c_already_sent` split boundaries), drops all non-control record PCM frames (`chan != 0xFFFFFFFF`) and unsolicited streaming/subscription spam (`REQUEST`, `UNDERFLOW`, `OVERFLOW`, `SUBSCRIBE_EVENT`, `STARTED`), while keeping 100% of `REPLY`/`ERROR` frames and structural notifications.
+   - On `resume_after_restore()`, injects **one** clean `PA_COMMAND_REQUEST` (`16384` bytes) per uncorked playback stream so audio resumes immediately with zero `pa_mempool` burst even after multi-hour/multi-day sleeps.
+2. **D-Bus Paused Signal Filtering (`daemon/src/quick_resume_daemon/wayland_proxy.py`):**
+   - Added `DbusStreamProxy` for `dbus_session` and `dbus_system` proxies to drop unsolicited `SIGNAL` (`msg_type == 4`) broadcasts while paused on disk while preserving `METHOD_RETURN`, `ERROR`, `METHOD_CALL`, and exact D-Bus binary framing.
+3. **Verification & Packaging:**
+   - Added end-to-end socket regression test `test_pulse_and_dbus_proxies_drop_unsolicited_backlog_during_long_sleep`; full suite passed (**108 tests, OK**, 1 sandbox-only skip); rebuilt `dist/SleepyMachine-decky.zip`.
+
+---
+
+## Earlier Update (2026-12-25 07:45 CST) — Heavy-VRAM / Freeze-Thaw ETA Toasts, Mid-Restore Reassurance Alerts, & Steam-Play Cold-Resume Progress Bridge
 
 ### Features Added:
 1. **Freeze/Thaw + VRAM-Aware Restore Estimator (`daemon/src/quick_resume_daemon/criu_session.py`, `decky_plugin/src/types.ts`):**
