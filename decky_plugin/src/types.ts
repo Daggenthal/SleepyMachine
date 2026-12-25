@@ -119,6 +119,7 @@ export interface RemoteSessionInfo {
   live_log_path?: string;
   live_logging?: boolean;
   thumbnail_data_url?: string;
+  restore_estimate?: RestoreEstimate;
   sentinel_pid: number;
   last_suspend: RemoteOperationResult | null;
   last_resume: RemoteOperationResult | null;

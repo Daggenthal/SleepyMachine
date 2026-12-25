@@ -143,7 +143,17 @@ class SuspendedSessionStore {
         s.app_id !== "0" &&
         (s.state === "SUSPENDED" || s.state === "SUSPENDING" || s.state === "RESUMING")
       ) {
-        next.set(String(s.app_id), s);
+        const est =
+          s.restore_estimate ??
+          estimateRestoreDuration({
+            vramBytes: s.slot_vram_evicted_bytes,
+            rawBytes: s.slot_raw_bytes,
+            compressedBytes: s.slot_compressed_bytes,
+            compression: s.op_progress?.compression_codec || "zstd-fast",
+            timings: s.last_suspend?.timings ?? s.last_resume?.timings ?? null,
+            isColdBoot: false,
+          });
+        next.set(String(s.app_id), { ...s, restore_estimate: est });
       }
       if (s.state === "RESUMING" && s.app_id) {
         const opKey = `warm:${s.app_id}`;
@@ -211,6 +221,7 @@ class SuspendedSessionStore {
         game_on_microsd: false,
         bg_compressing: false,
         last_error: "",
+        restore_estimate: est,
         op_progress: {
           active: true,
           operation: "resume",
@@ -266,6 +277,16 @@ class SuspendedSessionStore {
       if (!aid || aid === "0" || next.has(aid) || !sl.cold_boot_recoverable) {
         continue;
       }
+      const slotEst =
+        sl.restore_estimate ??
+        estimateRestoreDuration({
+          vramBytes: sl.vram_evicted_bytes,
+          rawBytes: sl.raw_bytes,
+          compressedBytes: sl.size_bytes,
+          compression: sl.compression,
+          timings: sl.timings,
+          isColdBoot: Boolean(sl.cold_boot_recoverable),
+        });
       next.set(aid, {
         ok: true,
         session_id: sl.slot_id,
@@ -288,6 +309,7 @@ class SuspendedSessionStore {
         last_error: "",
         persistent_log_path: "",
         thumbnail_data_url: sl.thumbnail_data_url,
+        restore_estimate: slotEst,
         sentinel_pid: 0,
         last_suspend: null,
         last_resume: null,
@@ -538,7 +560,7 @@ function detectActiveDetailAppId(doc: Document): string | null {
  * Uses `TreeWalker(SHOW_TEXT)` over `.Focusable`, `button`, and `[role="button"]` elements
  * so it works even with Valve's hashed CSS module class names AND preserves sibling `<svg>` icons!
  */
-function syncPlayButtonLabelInDoc(doc: Document, targetLabel: string | null): void {
+function syncPlayButtonLabelInDoc(doc: Document, targetLabel: string | null): HTMLElement | null {
   if (!targetLabel) {
     doc.querySelectorAll<HTMLElement>("[data-sqr-orig-play]").forEach((el) => {
       const orig = el.dataset.sqrOrigPlay;
@@ -566,7 +588,7 @@ function syncPlayButtonLabelInDoc(doc: Document, targetLabel: string | null): vo
       btn.style.removeProperty("border");
       delete btn.dataset.sqrPlayBtn;
     });
-    return;
+    return null;
   }
 
   // Match all interactive Steam GamepadUI buttons without relying on un-hashed CSS class prefixes
@@ -574,6 +596,7 @@ function syncPlayButtonLabelInDoc(doc: Document, targetLabel: string | null): vo
     'button, [role="button"], .Focusable, [class*="appactionbutton_"], [class*="appdetailsplaysection_"]'
   );
   const visitedTextNodes = new Set<Node>();
+  let matchedOuterBtn: HTMLElement | null = null;
 
   btnCandidates.forEach((btn) => {
     // Skip hidden, tiny, or off-screen elements
@@ -620,12 +643,170 @@ function syncPlayButtonLabelInDoc(doc: Document, targetLabel: string | null): vo
 
       const outerBtn =
         parent.closest<HTMLElement>('button, [role="button"], .Focusable') || btn;
-      if (outerBtn && !outerBtn.dataset.sqrPlayBtn) {
-        outerBtn.dataset.sqrPlayBtn = "1";
-        outerBtn.style.boxShadow = "0 0 0 2px rgba(103, 193, 245, 0.80)";
+      if (outerBtn) {
+        if (!outerBtn.dataset.sqrPlayBtn) {
+          outerBtn.dataset.sqrPlayBtn = "1";
+          outerBtn.style.boxShadow = "0 0 0 2px rgba(103, 193, 245, 0.80)";
+        }
+        if (!matchedOuterBtn) {
+          matchedOuterBtn = outerBtn;
+        }
       }
     }
   });
+  return matchedOuterBtn;
+}
+
+/**
+ * Render a compact, clickable thaw-time estimate pill button right next to Steam's Play/Resume
+ * button so users see upfront whether a suspended game is a quick (~2-4s) or heavy-VRAM
+ * (~15-35s) restore before clicking Play.
+ */
+function syncThawHintButtonInDoc(
+  doc: Document,
+  session: RemoteSessionInfo | undefined,
+  playBtn: HTMLElement | null
+): void {
+  const existing = doc.querySelectorAll<HTMLElement>("[data-sqr-thaw-pill]");
+  if (!session || !playBtn) {
+    existing.forEach((el) => el.remove());
+    return;
+  }
+
+  const est =
+    session.restore_estimate ??
+    estimateRestoreDuration({
+      vramBytes: session.slot_vram_evicted_bytes,
+      rawBytes: session.slot_raw_bytes,
+      compressedBytes: session.slot_compressed_bytes,
+      compression: session.op_progress?.compression_codec || "zstd-fast",
+      timings: session.last_suspend?.timings ?? session.last_resume?.timings ?? null,
+      isColdBoot: false,
+    });
+
+  const isSusp = session.state === "SUSPENDING";
+  const isRes = session.state === "RESUMING";
+  const prog = session.op_progress;
+  const vramTag =
+    est.vram_bytes >= 1024 * 1024 * 1024 ? ` • ${formatBytes(est.vram_bytes)} VRAM` : "";
+  const label =
+    isRes && prog?.active
+      ? `⚡ ${prog.progress_pct || 5}%${prog.eta_sec > 0.4 ? ` • ~${Math.ceil(prog.eta_sec)}s` : ""}`
+      : isSusp && prog?.active
+        ? `⏳ Saving ${prog.progress_pct || 5}%`
+        : est.is_heavy
+          ? `⏳ ~${est.min_sec}–${est.max_sec}s thaw${vramTag}`
+          : `⚡ ~${est.min_sec}–${est.max_sec}s thaw`;
+
+  // Pick a horizontal flex host directly containing the Play button so the pill sits cleanly
+  // right next to Play without overlapping Play Time / Last Played metadata!
+  let host: HTMLElement | null = playBtn.parentElement;
+  let useInlineFlex = false;
+  for (let cur: HTMLElement | null = playBtn.parentElement, depth = 0; cur && depth < 3; cur = cur.parentElement, depth++) {
+    const cs = doc.defaultView?.getComputedStyle(cur);
+    if (cs && (cs.display === "flex" || cs.display === "inline-flex") && !cs.flexDirection.startsWith("column")) {
+      host = cur;
+      useInlineFlex = true;
+      break;
+    }
+  }
+  if (!host) {
+    existing.forEach((el) => el.remove());
+    return;
+  }
+
+  let pill = host.querySelector<HTMLButtonElement>(`[data-sqr-thaw-pill="${session.app_id}"]`);
+  if (!pill) {
+    existing.forEach((el) => el.remove());
+    pill = doc.createElement("button");
+    pill.type = "button";
+    pill.tabIndex = -1;
+    pill.dataset.sqrThawPill = session.app_id;
+    Object.assign(pill.style, {
+      display: "inline-flex",
+      alignItems: "center",
+      gap: "5px",
+      padding: "0 11px",
+      height: "32px",
+      borderRadius: "6px",
+      fontSize: "11.5px",
+      fontWeight: "700",
+      letterSpacing: "0.01em",
+      whiteSpace: "nowrap",
+      flexShrink: "0",
+      cursor: "pointer",
+      pointerEvents: "auto",
+      boxShadow: "0 2px 8px rgba(0, 0, 0, 0.35)",
+      backdropFilter: "blur(4px)",
+      transition: "background 0.2s ease, border-color 0.2s ease",
+    });
+    if (useInlineFlex) {
+      pill.style.marginLeft = "10px";
+      pill.style.alignSelf = "center";
+      // Insert immediately after the Play button's direct child inside `host`
+      let playAnchor: HTMLElement | null = playBtn;
+      while (playAnchor && playAnchor.parentElement !== host) {
+        playAnchor = playAnchor.parentElement;
+      }
+      if (playAnchor && playAnchor.nextSibling) {
+        host.insertBefore(pill, playAnchor.nextSibling);
+      } else {
+        host.appendChild(pill);
+      }
+    } else {
+      const cs = doc.defaultView?.getComputedStyle(host);
+      if (cs && cs.position === "static") {
+        host.style.position = "relative";
+      }
+      const btnRect = playBtn.getBoundingClientRect();
+      const hostRect = host.getBoundingClientRect();
+      pill.style.position = "absolute";
+      pill.style.left = `${Math.max(0, Math.round(btnRect.left - hostRect.left))}px`;
+      pill.style.top = `${Math.round(btnRect.top - hostRect.top - 36)}px`;
+      pill.style.zIndex = "55";
+      host.appendChild(pill);
+    }
+  }
+
+  // Update click handler with latest snapshot numbers so tapping shows a full breakdown toast
+  pill.onclick = (ev) => {
+    ev.stopPropagation();
+    ev.preventDefault();
+    const sizeParts: string[] = [];
+    if (est.vram_bytes >= 256 * 1024 * 1024) {
+      sizeParts.push(`${formatBytes(est.vram_bytes)} VRAM`);
+    }
+    if (est.raw_bytes >= 256 * 1024 * 1024) {
+      sizeParts.push(`${formatBytes(est.raw_bytes)} state`);
+    }
+    if (session.slot_compressed_bytes > 0) {
+      sizeParts.push(`${formatBytes(session.slot_compressed_bytes)} on disk`);
+    }
+    const detail = sizeParts.length > 0 ? `${sizeParts.join(" • ")}. ` : "";
+    toaster.toast({
+      title: est.is_heavy ? `⏳ Heavy Thaw Estimate — ${session.title}` : `⚡ Thaw Estimate — ${session.title}`,
+      body: `${detail}Estimated ~${est.min_sec}–${est.max_sec}s to restore${est.is_heavy ? " & refill GPU VRAM — please wait once resumed." : "."}`,
+      duration: est.is_heavy ? 7000 : 4500,
+    });
+  };
+
+  pill.title = `SleepyMachine estimated thaw time (~${est.min_sec}–${est.max_sec}s)`;
+  if (pill.textContent !== label) {
+    pill.textContent = label;
+  }
+  if (isRes) {
+    pill.style.background = "rgba(2, 132, 199, 0.90)";
+    pill.style.border = "1px solid rgba(56, 189, 248, 0.85)";
+    pill.style.color = "#f0f9ff";
+  } else if (isSusp || est.is_heavy) {
+    pill.style.background = "rgba(180, 83, 9, 0.88)";
+    pill.style.border = "1px solid rgba(251, 191, 36, 0.85)";
+    pill.style.color = "#fef3c7";
+  } else {
+    pill.style.background = "rgba(17, 29, 45, 0.90)";
+    pill.style.border = "1px solid rgba(103, 193, 245, 0.70)";
+    pill.style.color = "#e0f2fe";
+  }
 }
 
 /**
@@ -662,6 +843,9 @@ function syncDomDetailBannerInDoc(doc: Document, session: RemoteSessionInfo | un
   const speedVal = prog?.speed_mb_per_sec || prog?.compression_mb_per_sec || 0;
   const speedPart = speedVal >= 1 ? ` • ${speedVal.toFixed(0)} MB/s` : "";
   const etaPart = prog && prog.eta_sec > 0.4 ? ` • ~${Math.ceil(prog.eta_sec)}s left` : "";
+  const thawHintPart = session.restore_estimate
+    ? ` • ~${session.restore_estimate.min_sec}–${session.restore_estimate.max_sec}s thaw`
+    : "";
   const text =
     isSusp && prog?.active
       ? `⏳ Suspending to disk ${prog.progress_pct}% • ${prog.stage_label}${speedPart}${etaPart}`
@@ -669,7 +853,7 @@ function syncDomDetailBannerInDoc(doc: Document, session: RemoteSessionInfo | un
         ? `⚡ Resuming from disk ${prog.progress_pct}% • ${prog.stage_label}${speedPart}${etaPart}`
         : session.bg_compressing
           ? `🌙 Suspended on disk • Compressing ${bgProg ? `${bgProg.progress_pct}%` : "…"}${bgProg && bgProg.speed_mb_per_sec > 0 ? ` (${bgProg.speed_mb_per_sec.toFixed(0)} MB/s)` : ""}`
-          : `🌙 Suspended on disk • ${whenStr}${sizeStr ? ` • ${sizeStr}` : ""}`;
+          : `🌙 Suspended on disk • ${whenStr}${sizeStr ? ` • ${sizeStr}` : ""}${thawHintPart}`;
 
   let pill = host.querySelector<HTMLElement>(`[data-sqr-dom-banner="${session.app_id}"]`);
   if (!pill) {
@@ -812,11 +996,12 @@ function syncAllSteamUI(sessions: Map<string, RemoteSessionInfo>): void {
               : sess?.state === "RESUMING"
                 ? `⚡ Resuming (${sess.op_progress?.progress_pct || 5}%)…`
                 : null;
-        syncPlayButtonLabelInDoc(doc, label);
+        const playBtn = syncPlayButtonLabelInDoc(doc, label);
+        syncThawHintButtonInDoc(doc, sess, playBtn);
         syncDomDetailBannerInDoc(doc, sess);
         if (
           sessions.size > 0 ||
-          doc.querySelector("[data-sqr-orig-play], [data-sqr-dom-banner], [data-sqr-tile-badge]")
+          doc.querySelector("[data-sqr-orig-play], [data-sqr-thaw-pill], [data-sqr-dom-banner], [data-sqr-tile-badge]")
         ) {
           anyInjected = true;
         }
@@ -1067,8 +1252,9 @@ export function uninstallSteamPatches(): void {
     for (const doc of getSteamUIDocuments()) {
       try {
         syncPlayButtonLabelInDoc(doc, null);
+        syncThawHintButtonInDoc(doc, undefined, null);
         syncDomDetailBannerInDoc(doc, undefined);
-        doc.querySelectorAll("[data-sqr-tile-badge]").forEach((el) => el.remove());
+        doc.querySelectorAll("[data-sqr-tile-badge], [data-sqr-thaw-pill]").forEach((el) => el.remove());
       } catch {
         // Ignore cleanup errors on detached docs
       }
