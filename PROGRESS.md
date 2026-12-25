@@ -1,13 +1,33 @@
 # SleepyMachine — Session Progress & Pickup Guide
 
-**Last Updated:** 2026-12-25 11:50 CST  
+**Last Updated:** 2026-12-25 13:15 CST  
 **Repository:** `https://github.com/Daggenthal/SleepyMachine`  
 **Workspace:** `/home/deck/Documents/SleepyMachine`  
 **Target Hardware:** Valve Steam Machine (RADV NAVI33, 8 GiB VRAM + 16 GiB RAM, Micron 2500 512 GB NVMe, Linux 7.3.9-valve1, 4K `3840×2160` 240 Hz Wayland/KWin + Xwayland `:0` / Gamescope `:1`). Secondary target: Steam Deck (16 GiB unified APU + optional non-Express MicroSD).
 
 ---
 
-## Latest Update (2026-12-25 11:50 CST) — Freeze/Thaw Speed Optimizations, Transparent Steam Thaw Hint, & QAM UI/QoL Polish
+## Latest Update (2026-12-25 13:15 CST) — Fix Unity `--link-remap` Suspend Failure (`Old School Rally`), SteamOS Menu Flicker/Decky Crash, & Laggy Thaw Hint
+
+### Root Causes Proven (from `SleepyMachine-Report-20261225-130414.txt`):
+- **Verified win:** `RS:Dragonwilds` (4.37 GiB VRAM, 1,942 pipelines) recreated pipelines on `11/12` auto-detected threads in **`308.5 ms`** (down from `985.2 ms`) and finished full THAW in **`1.69 s`**!
+1. **Unity `Old School Rally` (`2824660`) CRIU Dump Failure (`criu/files-reg.c:1122`):**
+   - Unity rotated/unlinked `AppData/LocalLow/.../Player.log (deleted)` while keeping fd `440` open; CRIU refused without `--link-remap` (`Can't create link remap for .../Player.log. Use link-remap option.`).
+2. **SteamOS Menu Flicker & Decky Crash (`decky_plugin/src/steamPatches.tsx`):**
+   - Calling `@decky/ui`'s `wrapReactType(overviewNode)` inside `afterPatch(routeNode.props, "renderFunc")` created a brand-new `element.type` object identity on every render, forcing React to unmount/remount Steam's Game Details tree continuously and thrashing `FocusNavController` until Decky crashed.
+3. **Laggy Thaw Hint on Steam Game Details (`decky_plugin/src/steamPatches.tsx`):**
+   - Hardcoded `[class*="appdetailsplaysection_"]` / `[class*="sharedappdetailsheader_"]` selectors didn't match Valve's hashed CSS module class names in SteamOS GamepadUI, falling back to `doc.body` with `position: fixed` + `getBoundingClientRect()` polled every 300–1500 ms.
+
+### Fixes Implemented & Verified:
+1. **Added `--link-remap` to CRIU Dump & Restore (`scripts/sqr_criu_helper.py`):**
+   - Enables CRIU to safely checkpoint & restore unlinked/rotated regular files (such as Unity `Player.log (deleted)`) on both same-boot and cold-boot resumes.
+2. **Restored Strictly Read-Only Route Patch & In-Flow Hashed-Class Anchoring (`decky_plugin/src/steamPatches.tsx`):**
+   - Removed all React component-type wrapping (`wrapReactType` / `afterPatch` on `AppDetails`), eliminating SteamOS menu flicker & Decky crashes completely.
+   - Resolved Valve's live hashed CSS module class names via `@decky/ui` (`basicAppDetailsSectionStylerClasses.PlaySection` / `ActionRow`, `appActionButtonClasses.PlayButtonContainer`, `appDetailsClasses.Header`, `appDetailsHeaderClasses.TopCapsule`) to inject the transparent thaw hint **in normal CSS document flow (`position: static`)** directly beneath Play/Resume — zero grey box, zero scroll lag, and complete thaw time + VRAM + disk size shown directly at a glance (`pointer-events: none`, no unreachable mouse-only button).
+
+---
+
+## Earlier Update (2026-12-25 11:50 CST) — Freeze/Thaw Speed Optimizations, Transparent Steam Thaw Hint, & QAM UI/QoL Polish
 
 ### Performance Optimizations (Faster Freezes, Thaws, & Regaining Control):
 1. **Transparent Hugepages (`MADV_HUGEPAGE`) for VRAM Backup Buffers (`vk_layer/include/layer_state.hpp`):**

@@ -2765,12 +2765,14 @@ class TestColdBootRebootRecovery(unittest.TestCase):
         self.assertIn("background=True", criu_src)
         self.assertIn("pool.submit(_extract_meta)", snap_src)
 
-        # Thaw hint must be transparent, outside appactionbutton_, AND controller-focusable!
+        # Thaw hint must be transparent, in-flow (no position:fixed lag), read-only (no wrapReactType crash)
         self.assertIn('background: "transparent"', patches_src)
         self.assertIn('border: "none"', patches_src)
-        self.assertIn("data-sqr-react-thaw-pill", patches_src)
-        self.assertIn("onOKActionDescription", patches_src)
-        self.assertIn("<Focusable", patches_src)
+        self.assertIn('position: "static"', patches_src)
+        self.assertNotIn("wrapReactType", patches_src)
+        # Unity/Wine unlinked open files (e.g. Old School Rally Player.log) require --link-remap
+        helper_src = (repo / "scripts" / "sqr_criu_helper.py").read_text(encoding="utf-8")
+        self.assertGreaterEqual(helper_src.count('"--link-remap"'), 3)
         # Collapsed-by-default Recent Games quick-toggle & Suspend All in QAM
         self.assertIn("Recent Games", qam_src)
         self.assertIn("Suspend All Running", qam_src)

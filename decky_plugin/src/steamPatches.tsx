@@ -21,17 +21,15 @@
 
 import { routerHook, toaster } from "@decky/api";
 import {
-  ErrorBoundary,
-  Focusable,
-  Patch,
   Router,
   afterPatch,
+  appActionButtonClasses,
   appDetailsClasses,
+  appDetailsHeaderClasses,
   basicAppDetailsSectionStylerClasses,
   findInReactTree,
-  wrapReactType,
 } from "@decky/ui";
-import { FC, ReactElement, useEffect, useState } from "react";
+import { ReactElement } from "react";
 
 import { getDashboard, quickSuspendActive } from "./api";
 import {
@@ -667,28 +665,32 @@ function syncPlayButtonLabelInDoc(doc: Document, targetLabel: string | null): HT
   return matchedOuterBtn;
 }
 
-function showThawBreakdownToast(
-  session: RemoteSessionInfo,
-  est: ReturnType<typeof estimateRestoreDuration>
-): void {
-  const sizeParts: string[] = [];
-  if (est.vram_bytes >= 256 * 1024 * 1024) {
-    sizeParts.push(`${formatBytes(est.vram_bytes)} VRAM`);
+function cssClassSelector(cls: string | undefined): string | null {
+  if (!cls || typeof cls !== "string") return null;
+  const first = cls.trim().split(/\s+/)[0];
+  if (!first) return null;
+  return `.${first.replace(/([^\w-])/g, "\\$1")}`;
+}
+
+function closestByClass(el: HTMLElement | null, cls: string | undefined): HTMLElement | null {
+  if (!el) return null;
+  const sel = cssClassSelector(cls);
+  if (!sel) return null;
+  try {
+    return el.closest<HTMLElement>(sel);
+  } catch {
+    return null;
   }
-  if (est.raw_bytes >= 256 * 1024 * 1024) {
-    sizeParts.push(`${formatBytes(est.raw_bytes)} state`);
+}
+
+function queryByClass(doc: Document, cls: string | undefined): HTMLElement | null {
+  const sel = cssClassSelector(cls);
+  if (!sel) return null;
+  try {
+    return doc.querySelector<HTMLElement>(sel);
+  } catch {
+    return null;
   }
-  if (session.slot_compressed_bytes > 0) {
-    sizeParts.push(`${formatBytes(session.slot_compressed_bytes)} on disk`);
-  }
-  const detail = sizeParts.length > 0 ? `${sizeParts.join(" • ")}. ` : "";
-  toaster.toast({
-    title: est.is_heavy
-      ? `⏳ Heavy Thaw Estimate — ${session.title}`
-      : `⚡ Thaw Estimate — ${session.title}`,
-    body: `${detail}Estimated ~${est.min_sec}–${est.max_sec}s to restore${est.is_heavy ? " & refill GPU VRAM — please wait once resumed." : "."}`,
-    duration: est.is_heavy ? 7000 : 4500,
-  });
 }
 
 function getThawHintPresentation(session: RemoteSessionInfo) {
@@ -705,106 +707,37 @@ function getThawHintPresentation(session: RemoteSessionInfo) {
   const isSusp = session.state === "SUSPENDING";
   const isRes = session.state === "RESUMING";
   const prog = session.op_progress;
-  const vramTag =
-    est.vram_bytes >= 1024 * 1024 * 1024 ? ` • ${formatBytes(est.vram_bytes)} VRAM` : "";
+  const extras: string[] = [];
+  if (est.vram_bytes >= 512 * 1024 * 1024) {
+    extras.push(`${formatBytes(est.vram_bytes)} VRAM`);
+  }
+  if (session.slot_compressed_bytes >= 16 * 1024 * 1024) {
+    extras.push(`${formatBytes(session.slot_compressed_bytes)} on disk`);
+  }
+  const extraTag = extras.length > 0 ? ` • ${extras.join(" • ")}` : "";
   const label =
     isRes && prog?.active
       ? `⚡ Resuming ${prog.progress_pct || 5}%${prog.eta_sec > 0.4 ? ` • ~${Math.ceil(prog.eta_sec)}s` : ""}`
       : isSusp && prog?.active
         ? `⏳ Saving ${prog.progress_pct || 5}%`
         : est.is_heavy
-          ? `⏳ ~${est.min_sec}–${est.max_sec}s thaw${vramTag}`
-          : `⚡ ~${est.min_sec}–${est.max_sec}s thaw`;
+          ? `⏳ ~${est.min_sec}–${est.max_sec}s thaw${extraTag}`
+          : `⚡ ~${est.min_sec}–${est.max_sec}s thaw${extraTag}`;
   const color = isRes ? "#7dd3fc" : isSusp || est.is_heavy ? "#fde68a" : "#93c5fd";
   return { est, label, color };
 }
 
 /**
- * Native controller-focusable thaw-time estimate badge injected into Steam's Game Details
- * React FocusNavTree. Completely transparent with zero background/connector when unfocused,
- * and shows a crisp cyan controller focus highlight + footer legend when navigated to with
- * D-pad / left thumbstick (press A or click to view the full breakdown toast).
- */
-const ThawEstimateBadge: FC<{ appId: string; placement?: "playSection" | "inner" }> = ({
-  appId,
-  placement = "playSection",
-}) => {
-  const [session, setSession] = useState<RemoteSessionInfo | undefined>(() =>
-    suspendedStore.get(appId)
-  );
-  const [focused, setFocused] = useState(false);
-
-  useEffect(() => {
-    const unsub = suspendedStore.subscribe((map) => {
-      setSession(map.get(appId));
-    });
-    return unsub;
-  }, [appId]);
-
-  if (!session) return null;
-  const { est, label, color } = getThawHintPresentation(session);
-  const triggerToast = () => showThawBreakdownToast(session, est);
-
-  return (
-    <ErrorBoundary>
-      <div
-        data-sqr-react-thaw-pill={appId}
-        style={{
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "flex-start",
-          padding: placement === "inner" ? "4px 24px 0 24px" : "4px 0 2px 2px",
-          margin: 0,
-          background: "transparent",
-          border: "none",
-          boxShadow: "none",
-        }}
-      >
-        <Focusable
-          noFocusRing
-          onActivate={() => triggerToast()}
-          onClick={(ev) => {
-            ev.stopPropagation();
-            ev.preventDefault();
-            triggerToast();
-          }}
-          onGamepadFocus={() => setFocused(true)}
-          onGamepadBlur={() => setFocused(false)}
-          onOKActionDescription="Thaw Estimate Details"
-          style={{
-            display: "inline-flex",
-            alignItems: "center",
-            gap: "4px",
-            padding: focused ? "2px 8px" : "2px 2px",
-            margin: 0,
-            borderRadius: "6px",
-            background: focused ? "rgba(103, 193, 245, 0.18)" : "transparent",
-            border: "none",
-            outline: focused ? "2px solid rgba(103, 193, 245, 0.92)" : "none",
-            boxShadow: focused ? "0 0 10px rgba(103, 193, 245, 0.35)" : "none",
-            color,
-            fontSize: "11.5px",
-            fontWeight: 600,
-            lineHeight: 1.25,
-            letterSpacing: "0.01em",
-            whiteSpace: "nowrap",
-            cursor: "pointer",
-            userSelect: "none",
-            textShadow: "0 1px 4px rgba(0, 0, 0, 0.90)",
-            transition: "background 120ms ease, outline-color 120ms ease, padding 120ms ease",
-          }}
-        >
-          <span>{label}</span>
-        </Focusable>
-      </div>
-    </ErrorBoundary>
-  );
-};
-
-/**
- * Fallback DOM thaw-time hint right below Steam's Play/Resume button.
- * Automatically yields whenever the native controller-focusable React `<ThawEstimateBadge>`
- * is mounted so there are never duplicate indicators.
+ * Render a clean, background-free, IN-FLOW thaw-time hint directly beneath Steam's
+ * Play/Resume row (`PlaySection` -> after `ActionRow`).
+ *
+ * IMPORTANT:
+ * - Never uses `position: fixed` or `getBoundingClientRect()` polling, so it moves at
+ *   native 240 FPS in lockstep with the Game Details page (zero menu scroll lag!).
+ * - Always anchored OUTSIDE Steam's `AppActionButton` / `PlayButtonContainer`, so
+ *   Steam's CSS never draws a grey pill or visual connector to Play/Resume.
+ * - Pure read-only informational text (`pointer-events: none`) showing the complete
+ *   thaw time + VRAM + disk size at a glance (no unreachable mouse-only click target).
  */
 function syncThawHintButtonInDoc(
   doc: Document,
@@ -812,54 +745,65 @@ function syncThawHintButtonInDoc(
   playBtn: HTMLElement | null
 ): void {
   const existing = doc.querySelectorAll<HTMLElement>("[data-sqr-thaw-pill]");
-  if (!session || !playBtn || doc.querySelector(`[data-sqr-react-thaw-pill="${session.app_id}"]`)) {
+  if (!session || !playBtn) {
     existing.forEach((el) => el.remove());
     return;
   }
 
-  const { est, label, color } = getThawHintPresentation(session);
+  const { label, color } = getThawHintPresentation(session);
 
-  // Anchor outside Steam's `appactionbutton_` wrapper so Steam's button group styling NEVER
-  // renders a grey connector background between Play and our hint!
-  const host =
-    doc.querySelector<HTMLElement>('[class*="appdetailsplaysection_"]') ||
-    playBtn.closest<HTMLElement>('[class*="appdetails_Container"]') ||
-    doc.body;
-  if (!host) {
+  // Locate Steam's real hashed ActionRow / PlaySection around playBtn (never fall back to doc.body!)
+  const actionRow =
+    closestByClass(playBtn, basicAppDetailsSectionStylerClasses?.ActionRow) ||
+    playBtn.closest<HTMLElement>('[class*="ActionRow"], [class*="actionrow_"]');
+  const playSection =
+    closestByClass(playBtn, basicAppDetailsSectionStylerClasses?.PlaySection) ||
+    actionRow?.parentElement ||
+    null;
+
+  // Fallback anchor: right after the outer PlayButtonContainer / AppActionButton inside its parent
+  const outerBtnWrap =
+    closestByClass(playBtn, basicAppDetailsSectionStylerClasses?.ActionButtonAndStatusPanel) ||
+    closestByClass(playBtn, basicAppDetailsSectionStylerClasses?.AppActionButton) ||
+    closestByClass(playBtn, appActionButtonClasses?.PlayButtonContainer);
+
+  let anchorEl: HTMLElement | null = null;
+  let hostParent: HTMLElement | null = null;
+  let inlineMode = false;
+
+  if (actionRow && playSection && actionRow.parentElement === playSection) {
+    anchorEl = actionRow;
+    hostParent = playSection;
+    inlineMode = false;
+  } else if (outerBtnWrap && outerBtnWrap.parentElement) {
+    anchorEl = outerBtnWrap;
+    hostParent = outerBtnWrap.parentElement;
+    const cs = doc.defaultView?.getComputedStyle(hostParent);
+    inlineMode = Boolean(
+      cs && (cs.display === "flex" || cs.display === "inline-flex") && !cs.flexDirection.startsWith("column")
+    );
+  }
+
+  if (!anchorEl || !hostParent || hostParent === doc.body) {
     existing.forEach((el) => el.remove());
     return;
   }
 
-  const isBodyFallback = host === doc.body;
-  const btnRect = playBtn.getBoundingClientRect();
-  if (btnRect.width <= 0 || btnRect.height <= 0) {
-    existing.forEach((el) => el.remove());
-    return;
-  }
-  const hostRect = isBodyFallback
-    ? { left: 0, top: 0 }
-    : host.getBoundingClientRect();
-
-  let pill = host.querySelector<HTMLDivElement>(`[data-sqr-thaw-pill="${session.app_id}"]`);
+  let pill = hostParent.querySelector<HTMLDivElement>(`[data-sqr-thaw-pill="${session.app_id}"]`);
   if (!pill) {
     existing.forEach((el) => el.remove());
-    if (!isBodyFallback) {
-      const cs = doc.defaultView?.getComputedStyle(host);
-      if (cs && cs.position === "static") {
-        host.style.position = "relative";
-      }
-    }
     pill = doc.createElement("div");
-    pill.setAttribute("role", "note");
+    pill.setAttribute("role", "status");
     pill.dataset.sqrThawPill = session.app_id;
     Object.assign(pill.style, {
-      position: isBodyFallback ? "fixed" : "absolute",
-      zIndex: "55",
-      display: "inline-flex",
+      position: "static",
+      display: inlineMode ? "inline-flex" : "flex",
       alignItems: "center",
+      alignSelf: inlineMode ? "center" : "flex-start",
+      flexShrink: "0",
       gap: "4px",
       padding: "0",
-      margin: "0",
+      margin: inlineMode ? "0 0 0 12px" : "6px 0 0 2px",
       background: "transparent",
       backgroundColor: "transparent",
       border: "none",
@@ -867,29 +811,16 @@ function syncThawHintButtonInDoc(
       outline: "none",
       fontSize: "11.5px",
       fontWeight: "600",
-      lineHeight: "1.2",
+      lineHeight: "1.25",
       letterSpacing: "0.01em",
       whiteSpace: "nowrap",
-      cursor: "pointer",
-      pointerEvents: "auto",
+      pointerEvents: "none",
       userSelect: "none",
       textShadow: "0 1px 4px rgba(0, 0, 0, 0.90)",
     });
-    host.appendChild(pill);
+    anchorEl.insertAdjacentElement("afterend", pill);
   }
 
-  // Position cleanly right beneath the Play/Resume button with zero grey background or overlap
-  pill.style.left = `${Math.max(0, Math.round(btnRect.left - hostRect.left + 2))}px`;
-  pill.style.top = `${Math.round(btnRect.bottom - hostRect.top + 4)}px`;
-
-  // Clicking/tapping pops a breakdown toast with VRAM / state / thaw estimate details
-  pill.onclick = (ev) => {
-    ev.stopPropagation();
-    ev.preventDefault();
-    showThawBreakdownToast(session, est);
-  };
-
-  pill.title = `SleepyMachine estimated thaw time (~${est.min_sec}–${est.max_sec}s)`;
   if (pill.textContent !== label) {
     pill.textContent = label;
   }
@@ -914,12 +845,18 @@ function syncDomDetailBannerInDoc(doc: Document, session: RemoteSessionInfo | un
   }
 
   const host =
+    queryByClass(doc, appDetailsClasses?.Header) ||
+    queryByClass(doc, appDetailsHeaderClasses?.TopCapsule) ||
+    queryByClass(doc, appDetailsClasses?.InnerContainer) ||
     doc.querySelector<HTMLElement>('[class*="sharedappdetailsheader_"]') ||
     doc.querySelector<HTMLElement>('[class*="appdetails_Container"]') ||
     doc.querySelector<HTMLElement>('[class*="appdetailsplaysection_"]')?.parentElement ||
-    doc.body;
-  if (!host) return;
-  const isBodyFallback = host === doc.body;
+    null;
+  if (!host) {
+    existing.forEach((el) => el.remove());
+    return;
+  }
+  const isBodyFallback = false;
 
   const isSusp = session.state === "SUSPENDING";
   const isRes = session.state === "RESUMING";
@@ -1103,9 +1040,6 @@ function syncAllSteamUI(sessions: Map<string, RemoteSessionInfo>): void {
 }
 
 let activeRoutePatch: any = null;
-let activeReactPatches: Patch[] = [];
-const patchedReactTargets = new WeakSet<object>();
-const wrappedFcCache = new WeakMap<Function, Function>();
 let observers: Array<{ doc: Document; obs: MutationObserver }> = [];
 let observedDocs = new Set<Document>();
 let storeUnsub: (() => void) | null = null;
@@ -1222,150 +1156,12 @@ function ensureObserversAttached(scheduleSync: () => void): void {
   }
 }
 
-function hasClassName(node: any, cls: string | undefined): boolean {
-  if (!cls || typeof node?.props?.className !== "string") return false;
-  return node.props.className.includes(cls);
-}
-
-function spliceThawBadgeIntoNode(
-  container: any,
-  appId: string,
-  placement: "playSection" | "inner",
-  insertIdx?: number
-): boolean {
-  const children = container?.props?.children;
-  if (!Array.isArray(children) || Object.isFrozen(children)) return false;
-  const badgeKey = `sqr-thaw-badge-${appId}`;
-  if (children.some((c: any) => c?.key === badgeKey)) return true;
-  const el = <ThawEstimateBadge key={badgeKey} appId={appId} placement={placement} />;
-  if (typeof insertIdx === "number" && insertIdx >= 0 && insertIdx <= children.length) {
-    children.splice(insertIdx, 0, el);
-  } else {
-    children.push(el);
-  }
-  return true;
-}
-
-function patchReactComponentRenderOnce(
-  element: any,
-  onRender: (args: any[], ret: any) => any
-): boolean {
-  if (!element || !element.type) return false;
-  try {
-    // 1. Class component (prototype.render)
-    if (typeof element.type === "function" && typeof element.type.prototype?.render === "function") {
-      const proto = element.type.prototype;
-      if (patchedReactTargets.has(proto)) return true;
-      patchedReactTargets.add(proto);
-      activeReactPatches.push(afterPatch(proto, "render", onRender));
-      return true;
-    }
-    // 2. React.memo / forwardRef object wrapping a function or class component
-    if (typeof element.type === "object") {
-      if (typeof element.type.type === "function" && typeof element.type.type.prototype?.render === "function") {
-        const proto = element.type.type.prototype;
-        if (patchedReactTargets.has(proto)) return true;
-        patchedReactTargets.add(proto);
-        activeReactPatches.push(afterPatch(proto, "render", onRender));
-        return true;
-      }
-      if (typeof element.type.type === "function") {
-        const wrapped = wrapReactType(element);
-        if (wrapped && typeof wrapped.type === "function") {
-          if (patchedReactTargets.has(wrapped)) return true;
-          patchedReactTargets.add(wrapped);
-          activeReactPatches.push(afterPatch(wrapped, "type", onRender));
-          return true;
-        }
-      }
-    }
-    // 3. Plain function component: cache a stable wrapper per component function (no remounting)
-    if (typeof element.type === "function") {
-      const origFn = element.type as Function;
-      let stableWrapper = wrappedFcCache.get(origFn);
-      if (!stableWrapper) {
-        stableWrapper = function (this: any, ...fnArgs: any[]) {
-          const ret = origFn.apply(this, fnArgs);
-          return onRender(fnArgs, ret);
-        };
-        Object.assign(stableWrapper, origFn);
-        wrappedFcCache.set(origFn, stableWrapper);
-      }
-      if (!Object.isFrozen(element)) {
-        element.type = stableWrapper;
-        return true;
-      }
-    }
-  } catch {
-    // Defensive: never throw inside Steam's render pipeline
-  }
-  return false;
-}
-
-function injectThawBadgeInPlaySectionOrInner(retTree: any, appId: string): boolean {
-  if (!retTree || !appId || appId === "undefined") return false;
-  // Prefer placing right inside PlaySection directly beneath ActionRow (Play/Resume button)
-  const playSectionCls = basicAppDetailsSectionStylerClasses?.PlaySection;
-  const actionRowCls = basicAppDetailsSectionStylerClasses?.ActionRow;
-  if (playSectionCls) {
-    const playSection = findInReactTree(
-      retTree,
-      (x: any) => hasClassName(x, playSectionCls) && Array.isArray(x?.props?.children)
-    );
-    if (playSection) {
-      const actionIdx = actionRowCls
-        ? playSection.props.children.findIndex((c: any) => hasClassName(c, actionRowCls))
-        : -1;
-      return spliceThawBadgeIntoNode(
-        playSection,
-        appId,
-        "playSection",
-        actionIdx >= 0 ? actionIdx + 1 : playSection.props.children.length
-      );
-    }
-  }
-
-  // Otherwise locate InnerContainer and either patch its OverviewPanel child or place cleanly at index 1
-  const innerCls = appDetailsClasses?.InnerContainer;
-  if (innerCls) {
-    const inner = findInReactTree(
-      retTree,
-      (x: any) => hasClassName(x, innerCls) && Array.isArray(x?.props?.children)
-    );
-    if (inner) {
-      // Check if an OverviewPanel child inside InnerContainer can mount directly inside PlaySection
-      const overviewPanelCls = appDetailsClasses?.AppDetailsOverviewPanel;
-      const panelChild = findInReactTree(
-        inner,
-        (x: any) =>
-          x !== inner &&
-          (hasClassName(x, overviewPanelCls) ||
-            (x?.props?.overview?.appid && x?.props?.details))
-      );
-      if (panelChild && patchReactComponentRenderOnce(panelChild, (pArgs, pRet) => {
-        try {
-          const pAppId = String(pArgs?.[0]?.overview?.appid ?? routerReportedAppId ?? appId ?? "");
-          if (pAppId && pAppId !== "undefined") {
-            injectThawBadgeInPlaySectionOrInner(pRet, pAppId);
-          }
-        } catch {
-          // Ignore defensive patch errors
-        }
-        return pRet;
-      })) {
-        return true;
-      }
-      return spliceThawBadgeIntoNode(inner, appId, "inner", Math.min(1, inner.props.children.length));
-    }
-  }
-  return false;
-}
-
 export function installSteamPatches(): void {
   suspendedStore.start();
 
-  // 1. Patch `/library/app/:appid` Game Details route cleanly & idempotently to mount
-  //    a native controller-focusable `<ThawEstimateBadge>` inside Steam's GamepadNavTree.
+  // 1. Observe `/library/app/:appid` Game Details route (STRICTLY READ-ONLY: never wrap
+  //    Steam's React component types or mutate React child arrays, which causes SteamOS
+  //    GamepadUI unmount/remount flicker & Decky crashes!).
   try {
     activeRoutePatch = routerHook.addPatch(
       "/library/app/:appid",
@@ -1375,54 +1171,37 @@ export function installSteamPatches(): void {
             props?.children,
             (x: any) => typeof x?.props?.renderFunc === "function"
           );
-          if (routeNode?.props && !patchedReactTargets.has(routeNode.props)) {
-            patchedReactTargets.add(routeNode.props);
-            activeReactPatches.push(
-              afterPatch(routeNode.props, "renderFunc", (_args: any[], ret: any) => {
-                try {
-                  const overviewNode = findInReactTree(
-                    ret,
-                    (x: any) => Boolean(x?.props?.overview?.appid)
-                  );
-                  const routeArgAppId =
-                    _args?.[0]?.match?.params?.appid ??
-                    (props as any)?.computedMatch?.params?.appid;
-                  const appId = String(
-                    overviewNode?.props?.overview?.appid ??
-                      ret?.props?.children?.props?.overview?.appid ??
-                      ret?.props?.overview?.appid ??
-                      routeArgAppId ??
-                      ""
-                  );
-                  if (appId && appId !== "undefined") {
-                    routerReportedAppId = appId;
-                    routerReportedAtMs = Date.now();
-                    // Try mounting directly if already expanded, otherwise patch AppDetails render once
-                    if (!injectThawBadgeInPlaySectionOrInner(ret, appId) && overviewNode) {
-                      patchReactComponentRenderOnce(overviewNode, (oArgs, oRet) => {
-                        try {
-                          const oAppId = String(
-                            oArgs?.[0]?.overview?.appid ??
-                              routerReportedAppId ??
-                              appId ??
-                              ""
-                          );
-                          if (oAppId && oAppId !== "undefined") {
-                            injectThawBadgeInPlaySectionOrInner(oRet, oAppId);
-                          }
-                        } catch {
-                          // Never break Steam's Game Details render
-                        }
-                        return oRet;
-                      });
-                    }
-                  }
-                } catch {
-                  // Defensive: never break Steam's Game Details render
+          if (routeNode?.props?.renderFunc && !(routeNode.props.renderFunc as any).__sqrPatched) {
+            afterPatch(routeNode.props, "renderFunc", (_args: any[], ret: any) => {
+              try {
+                const overviewNode = findInReactTree(
+                  ret,
+                  (x: any) => Boolean(x?.props?.overview?.appid)
+                );
+                const routeArgAppId =
+                  _args?.[0]?.match?.params?.appid ??
+                  (props as any)?.computedMatch?.params?.appid;
+                const appId = String(
+                  overviewNode?.props?.overview?.appid ??
+                    ret?.props?.children?.props?.overview?.appid ??
+                    ret?.props?.overview?.appid ??
+                    routeArgAppId ??
+                    ""
+                );
+                if (appId && appId !== "undefined") {
+                  routerReportedAppId = appId;
+                  routerReportedAtMs = Date.now();
                 }
-                return ret;
-              })
-            );
+              } catch {
+                // Defensive: never break Steam's Game Details render
+              }
+              return ret;
+            });
+            try {
+              (routeNode.props.renderFunc as any).__sqrPatched = true;
+            } catch {
+              // Ignore non-extensible function objects
+            }
           }
         } catch {
           // Ignore Steam UI structure changes gracefully
@@ -1458,14 +1237,6 @@ export function installSteamPatches(): void {
 }
 
 export function uninstallSteamPatches(): void {
-  for (const p of activeReactPatches) {
-    try {
-      p.unpatch();
-    } catch {
-      // Ignore already-unpatched targets
-    }
-  }
-  activeReactPatches = [];
   if (activeRoutePatch) {
     try {
       routerHook.removePatch("/library/app/:appid", activeRoutePatch);

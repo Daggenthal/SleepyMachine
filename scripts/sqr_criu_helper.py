@@ -474,6 +474,7 @@ def _cmd_dump(args: argparse.Namespace) -> int:
             "--file-locks",
             "--tcp-established",
             "--skip-in-flight",
+            "--link-remap",
             "--ghost-limit",
             "128M",
             "--log-file",
@@ -497,6 +498,7 @@ def _cmd_dump(args: argparse.Namespace) -> int:
             "--file-locks",
             "--tcp-established",
             "--skip-in-flight",
+            "--link-remap",
             "--ghost-limit",
             "128M",
             "--log-file",
@@ -893,6 +895,7 @@ def _cmd_restore(args: argparse.Namespace) -> int:
         extra_flags = [
             "--shell-job",
             "--file-locks",
+            "--link-remap",
             "--tcp-close" if getattr(args, "tcp_close", False) else "--tcp-established",
             "--restore-detached",
         ]
