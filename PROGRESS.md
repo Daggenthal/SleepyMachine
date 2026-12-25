@@ -1,13 +1,41 @@
 # SleepyMachine — Session Progress & Pickup Guide
 
-**Last Updated:** 2026-12-24 20:18 CST  
+**Last Updated:** 2026-12-25 05:38 CST  
 **Repository:** `https://github.com/Daggenthal/SleepyMachine`  
 **Workspace:** `/home/deck/Documents/SleepyMachine`  
 **Target Hardware:** Valve Steam Machine (RADV NAVI33, 8 GiB VRAM + 16 GiB RAM, Micron 2500 512 GB NVMe, Linux 7.3.9-valve1, 4K `3840×2160` 240 Hz Wayland/KWin + Xwayland `:0` / Gamescope `:1`). Secondary target: Steam Deck (16 GiB unified APU + optional non-Express MicroSD).
 
 ---
 
-## Latest Update (2026-12-24 20:18 CST) — Deep X11 Lock-Owner, Thread Table, Lib Maps & Gaming Mode Env Diagnostics (`RS:Dragonwilds` Startup Deadlock)
+## Latest Update (2026-12-25 05:38 CST) — Fix 2nd Post-Reboot CRIU `SIGSEGV` (PID 13 Keepalive Handoff), Strip `gameoverlayrenderer.so` Preload, & Add `XLockDisplay` Ring Buffer
+
+### Root Causes Proven (from `SleepyMachine-Report-20261225-050415.txt` + CRIU logs):
+- **Milestone verified:** `RS:Dragonwilds` (`1374490`) suspended & resumed twice in Gaming Mode AND survived a full system reboot (`RESUME COMPLETE: total=4317ms 1st_frame=4490ms`, running at `59.7 fps`).
+1. **2nd Post-Reboot Resume Freeze (`2: Error (criu/cr-restore.c:1269): 13 killed by signal 11: Segmentation fault`):**
+   - After a cold-boot resume (`05:02:09`), the 3 unproxied D-Bus sockets from Boot 1 are kept alive as unnamed `socketpair(AF_UNIX, SOCK_STREAM)` peers in `GameProxyBundle._held_idle_peers` (`ino 66625 <-> peer 66626, name 0 bytes`).
+   - On the **2nd suspend after reboot** (`05:02:18`), `get_all_proxied_client_inodes()` only scanned `self.proxies` (`x11` + `pulse`), omitting `_held_idle_peers` (`unproxied=3`), so `66625` was dumped as external (`peer 66626, name 0 bytes`) but excluded from `self.dumped_inodes` and `self.dumped_keepalive_inodes`.
+   - On the **2nd warm resume** (`05:02:35`), `prepare_restore_inherit_fds()` did not pass `--inherit-fd` for `66625`, causing CRIU to crash (`SIGSEGV`) in `unix: Connect 66625 to 66626` on PID 13 (`winedevice.exe`).
+2. **Gaming Mode Startup Deadlock (`RS:Dragonwilds`, `05:02:50` & `05:03:45`):**
+   - New `LIVE STALL X11 LOCK` dump proved an exact AB-BA deadlock: Thread 1 (`LWP 103/113`) held `gdi_display->lock` (`SQR_LOCK_LEVEL=1`, `SQR_LOCK_THREAD=Thread 1`, `SQR_ERR_LOCKED=0`) while waiting for `win_data_mutex` (owned by Thread 30 `LWP 153/154`), while Thread 30 held `win_data_mutex` waiting for `gdi_display->lock`.
+   - `LIVE STALL LAUNCH ENV` + `key_maps` also showed Steam's `gameoverlayrenderer.so` remained in `LD_PRELOAD` despite `DISABLE_VK_LAYER_VALVE_steam_overlay_1=1`, injecting `libGLX_mesa.so.0` + `libX11.so.6` and X11 hooks (`XOpenDisplay`/`XCreateWindow`/`XNextEvent`/`XSetErrorHandler`) into every Wine process including `wineserver` and `services.exe`.
+
+### Fixes Implemented & Verified:
+1. **Post-Reboot Multi-Cycle Keepalive Handoff (`wayland_proxy.py`, `criu_session.py`):**
+   - Added `GameProxyBundle.get_held_idle_client_inodes()` (using `NETLINK_SOCK_DIAG` `peer_map`) to resolve client-side inodes for all live sockets in `_held_idle_peers`.
+   - Merged `held_idle_inodes` into `proxied_inodes` and `dumped_keepalive_inodes` on every suspend, closed stale `_held_idle_peers` cleanly when creating fresh keepalive pairs on restore, and passed `keepalive_inodes=self.dumped_keepalive_inodes` unconditionally on both warm and cold resumes.
+2. **Strip `gameoverlayrenderer.so` from `LD_PRELOAD` (`criu_session.py`):**
+   - Stripped `gameoverlayrenderer.so` entries from `LD_PRELOAD` (overridable with `SQR_KEEP_STEAM_OVERLAY_PRELOAD=1`) before prepending `libsqr_steam_shim.so`, keeping `wineserver`/Wine processes clean of Steam's GLX/X11 preload hooks.
+3. **Zero-Overhead `XLockDisplay`/`XUnlockDisplay` Ring Buffer (`vk_layer/src/steam_ipc_shim.c`, `scripts/sqr_criu_helper.py`):**
+   - Added a 32-entry in-RAM ring buffer (`sqr_xlock_ring` + `sqr_xlock_seq`) transparently wrapping `XLockDisplay`/`XUnlockDisplay` in `libsqr_steam_shim.so`, and updated `diag --bt` to dump `dpy->request`/`last_request_read`/`in_ifevent`/`ifevent_thread`/`error_threads` plus the decoded `SQR_XLOCK[...]` ring via atomic `x/128gx &sqr_xlock_ring`.
+   - Rebuilt `vk_layer/build/libsqr_steam_shim.so` in `localhost/quick-resume-builder`.
+4. **Verification:**
+   - Live-verified against `RS:Dragonwilds` (`GDB_STDERR: None`, `gameoverlayrenderer.so` absent from `key_maps`, all `SQR_DPY_STATE` and `SQR_XLOCK[...]` entries cleanly decoded).
+   - Added regression test `test_post_reboot_second_cycle_keepalive_handoff_and_overlay_preload_strip`; full suite passed (**99 tests, OK**, 1 sandbox-only skip).
+   - Rebuilt `dist/SleepyMachine-decky.zip`.
+
+---
+
+## Earlier Update (2026-12-24 20:18 CST) — Deep X11 Lock-Owner, Thread Table, Lib Maps & Gaming Mode Env Diagnostics (`RS:Dragonwilds` Startup Deadlock)
 
 ### Root Cause Narrowed (from `SleepyMachine-Report-20261224-193651.txt` + `libX11.so.6` / `winex11.so` Disassembly):
 - **Confirmed exact Gaming Mode deadlock in `RS:Dragonwilds` (`1374490`):**

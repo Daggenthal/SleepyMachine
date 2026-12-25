@@ -119,3 +119,64 @@ int connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
 
     return real_connect(sockfd, addr, addrlen);
 }
+
+/*
+ * Zero-overhead XLockDisplay / XUnlockDisplay diagnostic ring buffer.
+ * Transparently passes through to libX11 while recording the last 32 lock/unlock
+ * operations in RAM so `sqr_criu_helper.py diag --bt` can prove exact lock balance
+ * and caller PC if a Proton/X11 startup deadlock ever occurs.
+ */
+typedef void (*xlock_fn_t)(void *);
+
+struct SqrXLockEntry {
+    uint32_t seq;
+    uint32_t tid;
+    uint32_t op; /* 'L' (0x4c) or 'U' (0x55) */
+    int32_t level_after;
+    void *dpy;
+    void *ret0;
+};
+
+#define SQR_XLOCK_RING_SIZE 32U
+struct SqrXLockEntry sqr_xlock_ring[SQR_XLOCK_RING_SIZE];
+volatile uint32_t sqr_xlock_seq = 0;
+
+static int32_t sqr_read_x11_lock_level(void *dpy) {
+    if (!dpy) return -1;
+    void *lock_info = *(void **)((char *)dpy + 0x950);
+    if (!lock_info) return -1;
+    return *(int32_t *)((char *)lock_info + 0x34);
+}
+
+static void sqr_record_xlock(uint32_t op, void *dpy, void *ret0, int32_t level_after) {
+    uint32_t seq = __atomic_add_fetch(&sqr_xlock_seq, 1U, __ATOMIC_RELAXED);
+    struct SqrXLockEntry *e = &sqr_xlock_ring[(seq - 1U) % SQR_XLOCK_RING_SIZE];
+    e->seq = seq;
+    e->tid = (uint32_t)syscall(SYS_gettid);
+    e->op = op;
+    e->level_after = level_after;
+    e->dpy = dpy;
+    e->ret0 = ret0;
+}
+
+void XLockDisplay(void *dpy) {
+    static xlock_fn_t real_xlock = NULL;
+    if (!real_xlock) {
+        real_xlock = (xlock_fn_t)dlsym(RTLD_NEXT, "XLockDisplay");
+    }
+    if (real_xlock) {
+        real_xlock(dpy);
+    }
+    sqr_record_xlock('L', dpy, __builtin_return_address(0), sqr_read_x11_lock_level(dpy));
+}
+
+void XUnlockDisplay(void *dpy) {
+    static xlock_fn_t real_xunlock = NULL;
+    if (!real_xunlock) {
+        real_xunlock = (xlock_fn_t)dlsym(RTLD_NEXT, "XUnlockDisplay");
+    }
+    if (real_xunlock) {
+        real_xunlock(dpy);
+    }
+    sqr_record_xlock('U', dpy, __builtin_return_address(0), sqr_read_x11_lock_level(dpy));
+}

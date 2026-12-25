@@ -1914,6 +1914,27 @@ class CriuGameSession:
                 env.pop("ALSOFT_DRIVERS", None)
             if env.get("SDL_AUDIODRIVER") == "pulseaudio":
                 env.pop("SDL_AUDIODRIVER", None)
+        if extra_env:
+            env.update(extra_env)
+
+        # Strip Steam's Linux `gameoverlayrenderer.so` from `LD_PRELOAD` whenever Steam's Vulkan
+        # overlay is disabled (`DISABLE_VK_LAYER_VALVE_steam_overlay_1=1` is set for CRIU safety).
+        # Leaving `gameoverlayrenderer.so` in `LD_PRELOAD` injects `libGLX_mesa.so.0` + `libX11.so.6`
+        # and X11 hooks (`XOpenDisplay`/`XCreateWindow`/`XNextEvent`/`XSetErrorHandler`) into every
+        # Wine process including `wineserver` and `services.exe`.
+        if os.environ.get("SQR_KEEP_STEAM_OVERLAY_PRELOAD") != "1":
+            raw_preload = env.get("LD_PRELOAD", "").strip()
+            if raw_preload:
+                kept_preloads = [
+                    tok
+                    for tok in raw_preload.split(":")
+                    if tok and Path(tok).name != "gameoverlayrenderer.so"
+                ]
+                if kept_preloads:
+                    env["LD_PRELOAD"] = ":".join(kept_preloads)
+                else:
+                    env.pop("LD_PRELOAD", None)
+
         # Route Steamworks IPC (`127.0.0.1:57343`) through SteamIpcProxy so Steam stops showing
         # "Playing" / stops counting playtime while suspended and reconnects cleanly on resume!
         if self.steam_proxy.shim_path.is_file() and self.steam_proxy.is_upstream_steam_listening():
@@ -1929,8 +1950,6 @@ class CriuGameSession:
                     f"Started SteamIpcProxy on 127.0.0.1:{steam_env['SQR_STEAM_IPC_PROXY_PORT']} "
                     "(ephemeral sentinel PID + clean Steam suspend/reconnect)"
                 )
-        if extra_env:
-            env.update(extra_env)
 
         self._launch_env_summary = build_sanitized_launch_env_summary(env)
 
@@ -2217,7 +2236,11 @@ class CriuGameSession:
             self.hidden_window_ids = []
 
         # 5. Gather every connected AF_UNIX SOCK_STREAM inode, O_NONBLOCK flags, & external char devices (/dev/hidraw*)
-        proxied_inodes = set(self.bundle.get_all_proxied_client_inodes())
+        #    Include any post-reboot keepalive socketpairs (`_held_idle_peers`) so the 2nd+ suspend/resume
+        #    after a reboot passes `--inherit-fd` for them instead of letting CRIU crash trying to
+        #    `connect()` to an unnamed peer socket!
+        held_idle_inodes = set(self.bundle.get_held_idle_client_inodes())
+        proxied_inodes = set(self.bundle.get_all_proxied_client_inodes()) | held_idle_inodes
         tree_inodes = set(find_tree_connected_unix_stream_inodes(self.pid))
         nonblock_inodes = find_tree_nonblock_socket_inodes(self.pid)
         ext_devs = find_tree_external_char_devices(self.pid)
@@ -2226,7 +2249,7 @@ class CriuGameSession:
         self._log(
             f"Paused proxies: { {k: len(v) for k, v in proxy_summary.items() if v} } "
             f"(total external unix sockets={len(all_external_inodes)}, nonblock={len(nonblock_inodes & proxied_inodes)}, "
-            f"unproxied={len(unproxied)}, ext_char_devs={len(ext_devs)})"
+            f"keepalive={len(held_idle_inodes)}, unproxied={len(unproxied)}, ext_char_devs={len(ext_devs)})"
         )
 
         # 5. Register SnapshotSlot in NVMe store
@@ -2439,6 +2462,7 @@ class CriuGameSession:
         self.dumped_keepalive_inodes = (
             set(proxy_summary.get("dbus_session") or ())
             | set(proxy_summary.get("dbus_system") or ())
+            | held_idle_inodes
         ) & proxied_inodes
         self.dumped_ext_devs = ext_devs
         self.had_unproxied_sockets = bool(unproxied)
@@ -3125,7 +3149,7 @@ class CriuGameSession:
             inode_to_sock, _criu_args, _pass_fds = self.bundle.prepare_restore_inherit_fds(
                 allowed_inodes=self.dumped_inodes if self.dumped_inodes else None,
                 nonblock_inodes=self.dumped_nonblock_inodes,
-                keepalive_inodes=self.dumped_keepalive_inodes if self._is_cold_boot_resume else None,
+                keepalive_inodes=self.dumped_keepalive_inodes if self.dumped_keepalive_inodes else None,
             )
             handoff_path, handoff_thread = self.bundle.start_fd_handoff_server(inode_to_sock)
 

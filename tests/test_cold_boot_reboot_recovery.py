@@ -1936,6 +1936,62 @@ class TestColdBootRebootRecovery(unittest.TestCase):
             self.assertIn("_XDisplayLockWait", diag_lines[0])
             self.assertEqual(len(sib_lines), 1)
 
+    def test_post_reboot_second_cycle_keepalive_handoff_and_overlay_preload_strip(self) -> None:
+        """Regressions for 20261225-050415 report:
+        1. After cold-boot resume, held keepalive socketpairs (`_held_idle_peers`) MUST be
+           discovered by `get_held_idle_client_inodes()`, included in `dumped_inodes` &
+           `dumped_keepalive_inodes`, and passed via `--inherit-fd` on the 2nd+ warm resume
+           (otherwise CRIU SIGSEGVs in `unix_sk_connect` on unnamed peers, e.g. PID 13).
+        2. `gameoverlayrenderer.so` is stripped from `LD_PRELOAD` while preserving
+           `libsqr_steam_shim.so` and other user preloads.
+        """
+        import os
+        import socket
+        from quick_resume_daemon.wayland_proxy import GameProxyBundle
+
+        with tempfile.TemporaryDirectory(prefix="sqr-keepalive-cycle2-") as td:
+            bundle = GameProxyBundle(session_dir=Path(td) / "proxies", uid=os.getuid())
+            try:
+                # Cycle 1 (cold-boot resume): D-Bus inode 70001 gets a keepalive socketpair
+                ino_map1, args1, _fds1 = bundle.prepare_restore_inherit_fds(
+                    allowed_inodes={70001},
+                    nonblock_inodes={70001},
+                    keepalive_inodes={70001},
+                )
+                self.assertIn(70001, ino_map1)
+                self.assertEqual(len(bundle._held_idle_peers), 1)
+                peer_sock1 = bundle._held_idle_peers[0]
+                cli_sock1 = ino_map1[70001]
+                peer_ino1 = int(os.fstat(peer_sock1.fileno()).st_ino)
+                cli_ino1 = int(os.fstat(cli_sock1.fileno()).st_ino)
+
+                # Cycle 2 suspend: `get_held_idle_client_inodes()` must discover `cli_ino1`
+                discovered = bundle.get_held_idle_client_inodes(peer_map={peer_ino1: cli_ino1})
+                self.assertEqual(discovered, [cli_ino1])
+
+                # Cycle 2 warm resume: old peer is closed & replaced with fresh keepalive `--inherit-fd`
+                ino_map2, args2, _fds2 = bundle.prepare_restore_inherit_fds(
+                    allowed_inodes={cli_ino1},
+                    nonblock_inodes={cli_ino1},
+                    keepalive_inodes={cli_ino1},
+                )
+                self.assertIn(cli_ino1, ino_map2)
+                self.assertTrue(any(f":socket:[{cli_ino1}]" in a for a in args2))
+                self.assertEqual(peer_sock1.fileno(), -1)  # old peer closed cleanly (no fd leak!)
+                self.assertEqual(len(bundle._held_idle_peers), 1)
+                self.assertGreaterEqual(bundle._held_idle_peers[0].fileno(), 0)
+                cli_sock1.close()
+                ino_map2[cli_ino1].close()
+            finally:
+                bundle.stop_all()
+
+        # Verify criu_session.py wires held_idle_inodes + unconditional keepalive_inodes + overlay strip
+        repo = Path(__file__).resolve().parents[1]
+        cs_src = (repo / "daemon" / "src" / "quick_resume_daemon" / "criu_session.py").read_text(encoding="utf-8")
+        self.assertIn("held_idle_inodes = set(self.bundle.get_held_idle_client_inodes())", cs_src)
+        self.assertIn("keepalive_inodes=self.dumped_keepalive_inodes if self.dumped_keepalive_inodes else None", cs_src)
+        self.assertIn('Path(tok).name != "gameoverlayrenderer.so"', cs_src)
+
 
 if __name__ == "__main__":
     unittest.main()

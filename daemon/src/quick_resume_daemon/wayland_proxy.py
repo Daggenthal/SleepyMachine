@@ -1260,6 +1260,38 @@ class GameProxyBundle:
                     out.append(ino)
         return out
 
+    def get_held_idle_client_inodes(self, peer_map: Optional[Dict[int, int]] = None) -> List[int]:
+        """Return client-side socket inodes paired with our held post-reboot keepalive peers.
+
+        On the 2nd+ suspend after a cold-boot reboot, unproxied D-Bus sockets from the prior boot
+        are connected to unnamed `socketpair` peers in `self._held_idle_peers`. Tracking their
+        client inodes ensures we pass `--inherit-fd` for them on subsequent warm resumes (avoiding
+        CRIU `SIGSEGV` in `unix_sk_connect` on unnamed peers) and persist them across another reboot.
+        """
+        if not self._held_idle_peers:
+            return []
+        pmap = peer_map if peer_map is not None else query_unix_socket_peer_map()
+        # peer_map maps `{peer_ino: local_ino}` (and both directions for socketpairs); check both!
+        rev_map: Dict[int, int] = {}
+        for k, v in pmap.items():
+            if v and k:
+                rev_map.setdefault(v, k)
+        out: List[int] = []
+        seen: set[int] = set()
+        for sock in list(self._held_idle_peers):
+            try:
+                fd = sock.fileno()
+                if fd < 0:
+                    continue
+                local_ino = int(os.fstat(fd).st_ino)
+            except OSError:
+                continue
+            client_ino = int(pmap.get(local_ino) or rev_map.get(local_ino) or 0)
+            if client_ino > 0 and client_ino not in seen:
+                seen.add(client_ino)
+                out.append(client_ino)
+        return out
+
     def arm_restore_all(self) -> None:
         for proxy in self.proxies.values():
             proxy.arm_restore_reconnect()
@@ -1273,9 +1305,9 @@ class GameProxyBundle:
         """Prepare exact 1-to-1 socketpairs across all proxies for `criu restore --inherit-fd`.
 
         For any missing inode listed in `keepalive_inodes` (e.g., `dbus_session` / `dbus_system`
-        connections across a full reboot), keep the peer end open instead of closing it so
-        `libdbus-1`'s default `exit_on_disconnect=TRUE` does NOT immediately call `_exit(1)`
-        the instant the restored game wakes up!
+        connections across a full reboot or on subsequent warm cycles after a reboot), keep the
+        peer end open instead of closing it so `libdbus-1`'s default `exit_on_disconnect=TRUE`
+        does NOT immediately call `_exit(1)` the instant the restored game wakes up!
 
         Returns:
             (inode_to_socket, criu_extra_args, pass_fds)
@@ -1283,6 +1315,16 @@ class GameProxyBundle:
         inode_to_sock: Dict[int, socket.socket] = {}
         criu_args: List[str] = []
         pass_fds: List[int] = []
+
+        # Close stale keepalive peers from any prior cycle before creating fresh ones for this restore
+        if self._held_idle_peers:
+            old_peers = list(self._held_idle_peers)
+            self._held_idle_peers.clear()
+            for p in old_peers:
+                try:
+                    p.close()
+                except OSError:
+                    pass
 
         for proxy in self.proxies.values():
             pairs = proxy.prepare_restore_inherit_fds(

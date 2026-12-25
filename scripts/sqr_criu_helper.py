@@ -935,6 +935,16 @@ def _cmd_diag(args: argparse.Namespace) -> int:
             '*(int*)&err_locked_display, '
             '*(void**)&err_callback, '
             '*(void**)&err_callback_display',
+            'printf "SQR_DPY_STATE req=%lu last_req=%lu in_ifevent=%d ifevent_thr=0x%lx err_thrs=%p\\n", '
+            '*(unsigned long*)((char*)(*(void**)&gdi_display) + 0x98), '
+            '*(unsigned long*)((char*)(*(void**)&gdi_display) + 0x90), '
+            '*(int*)((char*)(*(void**)&gdi_display) + 0x1260), '
+            '*(unsigned long*)((char*)(*(void**)&gdi_display) + 0x1268), '
+            '*(void**)((char*)(*(void**)&gdi_display) + 0x1248)',
+            'printf "SQR_XLOCK_SEQ=%u\\n", *(unsigned int*)&sqr_xlock_seq',
+            'printf "SQR_XLOCK_RING_BEGIN\\n"',
+            "x/128gx &sqr_xlock_ring",
+            'printf "SQR_XLOCK_RING_END\\n"',
             'printf "SQR_THREADS_BEGIN\\n"',
             "info threads",
             'printf "SQR_BT_BEGIN\\n"',
@@ -965,9 +975,39 @@ def _cmd_diag(args: argparse.Namespace) -> int:
         x11_lock_lines = [
             ln.strip()
             for ln in stdout_text.splitlines()
-            if ln.strip().startswith(("SQR_GDI_", "SQR_LOCK_", "SQR_WIN_DATA_", "SQR_ERR_"))
+            if ln.strip().startswith(
+                ("SQR_GDI_", "SQR_LOCK_", "SQR_WIN_DATA_", "SQR_ERR_", "SQR_DPY_", "SQR_XLOCK_SEQ=")
+            )
             and ln.strip() != "SQR_LOCK_BEGIN"
         ]
+        if "SQR_XLOCK_RING_BEGIN\n" in stdout_text and "SQR_XLOCK_RING_END\n" in stdout_text:
+            ring_raw = stdout_text.split("SQR_XLOCK_RING_BEGIN\n", 1)[1].split("SQR_XLOCK_RING_END\n", 1)[0]
+            qwords: List[int] = []
+            for rln in ring_raw.splitlines():
+                if ":" not in rln:
+                    continue
+                rhs = rln.split(":", 1)[1]
+                for tok in rhs.split():
+                    if tok.startswith("0x"):
+                        try:
+                            qwords.append(int(tok, 16))
+                        except ValueError:
+                            pass
+            ring_entries: List[tuple[int, str]] = []
+            for idx_e in range(min(32, len(qwords) // 4)):
+                q0, q1, q2, q3 = qwords[idx_e * 4 : idx_e * 4 + 4]
+                seq_v = q0 & 0xFFFFFFFF
+                if seq_v == 0:
+                    continue
+                tid_v = (q0 >> 32) & 0xFFFFFFFF
+                op_c = chr(q1 & 0xFF) if 32 <= (q1 & 0xFF) < 127 else "?"
+                lvl_u = (q1 >> 32) & 0xFFFFFFFF
+                lvl_v = lvl_u - 0x100000000 if lvl_u >= 0x80000000 else lvl_u
+                ring_entries.append(
+                    (seq_v, f"SQR_XLOCK[{seq_v}] tid={tid_v} op={op_c} lvl={lvl_v} dpy=0x{q2:x} ret=0x{q3:x}")
+                )
+            for _sq, fmt in sorted(ring_entries)[-24:]:
+                x11_lock_lines.append(fmt)
         if x11_lock_lines:
             out["x11_lock"] = x11_lock_lines
         if "SQR_THREADS_BEGIN\n" in stdout_text:
