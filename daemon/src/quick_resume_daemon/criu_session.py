@@ -1889,6 +1889,8 @@ class CriuGameSession:
             prev_cpu_ticks: Optional[int] = None
             prev_vram_mib: Optional[float] = None
             prev_rss_mib: Optional[float] = None
+            prev_pcm_total: Optional[int] = None
+            prev_pcm_nonzero: Optional[int] = None
             prev_ts = time.monotonic()
             prev_px = self._snapshot_proxy_bytes()
             zero_frame_secs = 0.0
@@ -1913,6 +1915,8 @@ class CriuGameSession:
                     prev_cpu_ticks = None
                     prev_vram_mib = None
                     prev_rss_mib = None
+                    prev_pcm_total = None
+                    prev_pcm_nonzero = None
                     zero_frame_secs = 0.0
                     startup_stall_secs = 0.0
                     prev_ts = now
@@ -1985,6 +1989,21 @@ class CriuGameSession:
                     x11_c, x11_u = px_deltas.get("x11", (0, 0))
                     steam_c, steam_u = px_deltas.get("steam", (0, 0))
                     audio_active = (pulse_c + pulse_u) > 0
+                    pcm_nz_tag = ""
+                    pa_prx = self.bundle.proxies.get("pulse")
+                    if pa_prx is not None and hasattr(pa_prx, "get_audio_telemetry"):
+                        try:
+                            atelem = pa_prx.get_audio_telemetry()
+                            cur_pt = int(atelem.get("pcm_total", 0))
+                            cur_pnz = int(atelem.get("pcm_nonzero", 0))
+                            d_pt = max(0, cur_pt - prev_pcm_total) if prev_pcm_total is not None else 0
+                            d_pnz = max(0, cur_pnz - prev_pcm_nonzero) if prev_pcm_nonzero is not None else 0
+                            prev_pcm_total = cur_pt
+                            prev_pcm_nonzero = cur_pnz
+                            if d_pt > 0:
+                                pcm_nz_tag = f" nz={d_pnz}/{d_pt}"
+                        except Exception:
+                            pass
 
                     if cur_pres > 0:
                         self._startup_watch_until = 0.0
@@ -2023,7 +2042,7 @@ class CriuGameSession:
                             f"sc={layer_st.tracked_swapchains} vram={vram_mib}MiB rss={rss_mib}MiB "
                             f"cpu={cpu_pct:.1f}% procs={proc_cnt} drm_fds={layer_st.open_drm_fds} "
                             f"sock={self.ipc_socket.name} "
-                            f"x11=(+{x11_c}/+{x11_u}B) pulse=(+{pulse_c}/+{pulse_u}B) steam=(+{steam_c}/+{steam_u}B)"
+                            f"x11=(+{x11_c}/+{x11_u}B) pulse=(+{pulse_c}/+{pulse_u}B{pcm_nz_tag}) steam=(+{steam_c}/+{steam_u}B)"
                         )
 
                     if layer_st.tracked_swapchains > 0 and d_pres == 0:
@@ -3908,6 +3927,12 @@ class CriuGameSession:
             f"restore={slot.timings.criu_restore_ms:.0f}ms thaw={slot.timings.thaw_ms:.0f}ms "
             f"total={slot.timings.total_resume_ms:.0f}ms 1st_frame={frame_note}"
         )
+        if self.live_logging:
+            threading.Thread(
+                target=self._log_post_resume_audio_snapshot,
+                name=f"AudioDiag-{self.app_id}",
+                daemon=True,
+            ).start()
 
         return ResumeOutcome(
             ok=True,
@@ -3922,6 +3947,99 @@ class CriuGameSession:
             timings=slot.timings,
             window_ids_shown=shown_wins,
         )
+
+    def _log_post_resume_audio_snapshot(self) -> None:
+        """Capture a 1-shot post-resume PulseAudio & top-CPU-thread snapshot (~2.5s after THAW).
+
+        Distinguishes whether silent audio after resume is caused by:
+          (a) PipeWire-Pulse sink routing / mute / cork / 0% volume (`pactl list sink-inputs`), OR
+          (b) the game's audio engine itself writing all-zero PCM (`nz=0/N`) or spinning a thread.
+        """
+        try:
+            time.sleep(2.5)
+            if self.state != "RUNNING" or self.pid <= 0:
+                return
+
+            # 1. Proxy PCM non-zero ratio & tracked stream metadata
+            pa_summary: Dict[str, Any] = {}
+            pa_prx = self.bundle.proxies.get("pulse")
+            if pa_prx is not None and hasattr(pa_prx, "get_audio_telemetry"):
+                pa_summary = pa_prx.get_audio_telemetry()
+
+            # 2. Live PipeWire-Pulse sink-inputs summary via pactl (best-effort)
+            pactl_streams: List[Dict[str, str]] = []
+            try:
+                res = subprocess.run(
+                    ["pactl", "list", "sink-inputs"],
+                    capture_output=True,
+                    text=True,
+                    timeout=3.0,
+                )
+                if res.returncode == 0 and res.stdout:
+                    cur: Optional[Dict[str, str]] = None
+                    for raw_line in res.stdout.splitlines():
+                        line = raw_line.strip()
+                        if line.startswith("Sink Input #"):
+                            if cur:
+                                pactl_streams.append(cur)
+                            cur = {"id": line.split("#", 1)[1].strip()}
+                        elif cur is not None:
+                            for key in ("Sink:", "State:", "Corked:", "Mute:", "Volume:", "Sample Specification:"):
+                                if line.startswith(key):
+                                    cur[key[:-1].lower()] = line[len(key):].strip()
+                            if line.startswith("application.name ="):
+                                cur["app"] = line.split("=", 1)[1].strip().strip('"')
+                    if cur:
+                        pactl_streams.append(cur)
+            except Exception:
+                pass
+
+            # 3. Sample top-3 CPU-busy threads in the primary game process over 350ms
+            top_threads: List[str] = []
+            try:
+                target_pid = self._find_primary_game_host_pid() or self.pid
+                task_dir = Path(f"/proc/{target_pid}/task")
+                if task_dir.is_dir():
+                    t0_map: Dict[str, Tuple[str, int]] = {}
+                    for td in task_dir.iterdir():
+                        try:
+                            st = (td / "stat").read_text(encoding="utf-8")
+                            rp = st.rfind(")")
+                            if rp < 0:
+                                continue
+                            comm = st[st.find("(") + 1 : rp]
+                            f = st[rp + 2 :].split()
+                            t0_map[td.name] = (comm, int(f[11]) + int(f[12]))
+                        except (OSError, ValueError, IndexError):
+                            continue
+                    time.sleep(0.35)
+                    deltas: List[Tuple[int, str, str]] = []
+                    for tid, (comm, c0) in t0_map.items():
+                        try:
+                            st = (task_dir / tid / "stat").read_text(encoding="utf-8")
+                            rp = st.rfind(")")
+                            f = st[rp + 2 :].split()
+                            c1 = int(f[11]) + int(f[12])
+                            dc = c1 - c0
+                            if dc > 0:
+                                deltas.append((dc, tid, comm))
+                        except (OSError, ValueError, IndexError):
+                            continue
+                    deltas.sort(reverse=True)
+                    clk_tck = float(os.sysconf("SC_CLK_TCK") or 100)
+                    for dc, tid, comm in deltas[:5]:
+                        pct = (dc / clk_tck) / 0.35 * 100.0
+                        top_threads.append(f"{comm}({tid})={pct:.0f}%")
+            except Exception:
+                pass
+
+            self._log(
+                f"AUDIO POST-RESUME: proxy={json.dumps(pa_summary, default=str)} "
+                f"| pactl_inputs={json.dumps(pactl_streams)} "
+                f"| top_threads={top_threads}"
+            )
+        except Exception as exc:
+            self._log(f"AUDIO POST-RESUME diag warning: {exc}")
 
     def terminate(self, store: Optional[SnapshotStore] = None, discard_slot: bool = False) -> None:
         with self._terminate_lock:

@@ -277,10 +277,47 @@ def _skip_tag_item(data: bytes, off: int) -> Optional[int]:
     return None
 
 
-def _sanitize_create_stream_args(args_bytes: bytes) -> bytes:
+def _parse_create_stream_summary(args_bytes: bytes) -> Dict[str, Any]:
+    """Extract human-readable `(fmt, channels, rate, sink_name, start_corked)` from CREATE_*_STREAM args."""
+    out: Dict[str, Any] = {}
+    if len(args_bytes) >= 7 and args_bytes[0] == ord("a"):
+        out["fmt"] = args_bytes[1]
+        out["channels"] = args_bytes[2]
+        out["rate"] = struct.unpack_from(">I", args_bytes, 3)[0]
+    off = _skip_tag_item(args_bytes, 0)  # sample_spec
+    if off is None:
+        return out
+    off = _skip_tag_item(args_bytes, off)  # channel_map
+    if off is None:
+        return out
+    off = _skip_tag_item(args_bytes, off)  # sink_index
+    if off is None or off >= len(args_bytes):
+        return out
+    if args_bytes[off] == ord("t"):
+        nul = args_bytes.find(b"\x00", off + 1)
+        if nul >= 0:
+            out["sink_name"] = args_bytes[off + 1 : nul].decode("utf-8", errors="replace")
+            off = nul + 1
+    elif args_bytes[off] == ord("N"):
+        out["sink_name"] = None
+        off += 1
+    else:
+        return out
+    off = _skip_tag_item(args_bytes, off)  # maxlength
+    if off is not None and off < len(args_bytes):
+        if args_bytes[off] == ord("1"):
+            out["start_corked"] = True
+        elif args_bytes[off] == ord("0"):
+            out["start_corked"] = False
+    return out
+
+
+def _sanitize_create_stream_args(args_bytes: bytes, reset_device_name: bool = True) -> bytes:
     """In `CREATE_PLAYBACK_STREAM` / `CREATE_RECORD_STREAM` args (after cmd+tag),
     reset stale previous-boot numeric `sink_index`/`source_index` to `PA_INVALID_INDEX`
-    (`0xFFFFFFFF`) so the stream attaches cleanly to the new boot's default device!
+    (`0xFFFFFFFF`) — and for playback streams, also clear any pinned `sink_name` string
+    to `PA_TAG_STRING_NULL` (`N`) so the stream ALWAYS routes to the new boot's active
+    default output device (even if HDMI ports or USB DACs shifted across reboots!).
 
     Wire layout at offset 0 of args_bytes:
       item 0: `a` (sample_spec)
@@ -297,6 +334,11 @@ def _sanitize_create_stream_args(args_bytes: bytes) -> bytes:
     if off + 5 <= len(args_bytes) and args_bytes[off] == ord("L"):
         buf = bytearray(args_bytes)
         struct.pack_into(">I", buf, off + 1, _PA_INVALID_INDEX)
+        name_off = off + 5
+        if reset_device_name and name_off < len(buf) and buf[name_off] == ord("t"):
+            name_end = _skip_tag_item(bytes(buf), name_off)
+            if name_end is not None:
+                buf[name_off:name_end] = b"N"
         return bytes(buf)
     return args_bytes
 
@@ -427,6 +469,9 @@ class _PulseChannelProto:
     paused_dropped_requests: Set[int] = field(default_factory=set)
     paused_dropped_frames: int = 0
     paused_dropped_bytes: int = 0
+    # Lightweight PCM non-zero activity counters (distinguishes silent app PCM vs PipeWire sink mute!)
+    pcm_frames_total: int = 0
+    pcm_frames_nonzero: int = 0
 
 
 class PulseProtocolProxy(UnixStreamProxy):
@@ -748,6 +793,9 @@ class PulseProtocolProxy(UnixStreamProxy):
 
     def _record_c2u_frame_locked(self, proto: _PulseChannelProto, chan: int, payload: bytes) -> None:
         if chan != _PA_PSTREAM_CTRL_CHANNEL:
+            proto.pcm_frames_total += 1
+            if payload and payload.strip(b"\x00"):
+                proto.pcm_frames_nonzero += 1
             st = proto.streams.get(chan)
             if st is not None:
                 st.pcm_bytes_since_latency += len(payload)
@@ -1064,6 +1112,34 @@ class PulseProtocolProxy(UnixStreamProxy):
 
         return _pack_pstream_frame(chan, bytes(buf), ohi, olo, flags)
 
+    def get_audio_telemetry(self) -> Dict[str, Any]:
+        """Return lightweight PCM non-zero counters & stream metadata for live diagnostics."""
+        with self._lock:
+            total = 0
+            nonzero = 0
+            streams_info: List[Dict[str, Any]] = []
+            for cid in sorted(self._protos):
+                proto = self._protos[cid]
+                total += proto.pcm_frames_total
+                nonzero += proto.pcm_frames_nonzero
+                for old_ch in sorted(proto.streams):
+                    st = proto.streams[old_ch]
+                    summary = _parse_create_stream_summary(st.create_args)
+                    summary.update(
+                        {
+                            "cid": cid,
+                            "dir": st.direction,
+                            "ch": old_ch,
+                            "sidx": st.old_stream_idx,
+                            "new_sidx": proto.sidx_c2s.get(st.old_stream_idx, st.old_stream_idx),
+                            "corked": st.corked,
+                            "mute": st.mute_val,
+                            "has_vol": st.volume_args is not None,
+                        }
+                    )
+                    streams_info.append(summary)
+            return {"pcm_total": total, "pcm_nonzero": nonzero, "streams": streams_info}
+
     # ------------------------------------------------------------------
     # State Export (safe to call both pre-dump AND post-dump!)
     # ------------------------------------------------------------------
@@ -1236,7 +1312,9 @@ class PulseProtocolProxy(UnixStreamProxy):
                     old_ch = int(sspec["old_channel"])
                     old_sidx = int(sspec["old_stream_idx"])
                     raw_create = base64.b64decode(str(sspec["create_args"]))
-                    sanitized_create = _sanitize_create_stream_args(raw_create)
+                    sanitized_create = _sanitize_create_stream_args(
+                        raw_create, reset_device_name=(direction == "playback")
+                    )
                     cmd_id = _PA_CMD_CREATE_PLAYBACK_STREAM if direction == "playback" else _PA_CMD_CREATE_RECORD_STREAM
                     crep = self._send_and_await_reply(up, cmd_id, next_tag, sanitized_create, deferred_events)
                     next_tag += 1

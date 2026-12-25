@@ -2773,6 +2773,27 @@ class TestColdBootRebootRecovery(unittest.TestCase):
         # Unity/Wine unlinked open files (e.g. Old School Rally Player.log) require --link-remap
         helper_src = (repo / "scripts" / "sqr_criu_helper.py").read_text(encoding="utf-8")
         self.assertGreaterEqual(helper_src.count('"--link-remap"'), 3)
+        # PulseAudio cold-boot replay must sanitize BOTH sink_index AND pinned playback sink_name
+        from quick_resume_daemon.pulse_protocol import (
+            _PA_INVALID_INDEX,
+            _parse_create_stream_summary,
+            _sanitize_create_stream_args,
+        )
+        raw_pa_args = (
+            b"a" + struct.pack(">BBI", 3, 2, 48000)
+            + b"m" + bytes([2, 1, 2])
+            + b"L" + struct.pack(">I", 157)
+            + b"talsa_output.old-sink\x00"
+            + b"L" + struct.pack(">I", 65536)
+            + b"1"
+        )
+        san_pb = _sanitize_create_stream_args(raw_pa_args, reset_device_name=True)
+        parsed_pb = _parse_create_stream_summary(san_pb)
+        self.assertEqual(parsed_pb.get("rate"), 48000)
+        self.assertEqual(parsed_pb.get("channels"), 2)
+        self.assertIsNone(parsed_pb.get("sink_name"))
+        self.assertTrue(parsed_pb.get("start_corked"))
+        self.assertIn(b"L" + struct.pack(">I", _PA_INVALID_INDEX) + b"N", san_pb)
         # Collapsed-by-default Recent Games quick-toggle & Suspend All in QAM
         self.assertIn("Recent Games", qam_src)
         self.assertIn("Suspend All Running", qam_src)
