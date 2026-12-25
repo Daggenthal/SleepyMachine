@@ -11,9 +11,11 @@ Combines:
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import queue
+import re
 import shutil
 import signal
 import socket
@@ -24,7 +26,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import IO, Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from .criu_controller import compute_restore_clock_offset, read_boottime_seconds
 from .health_guard import (
@@ -65,6 +67,84 @@ def default_helper_path() -> Path:
 
 def default_layer_build_dir() -> Path:
     return Path(__file__).resolve().parents[3] / "vk_layer" / "build"
+
+
+def cold_resume_lock_path(slot_id: str) -> Path:
+    safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(slot_id or "slot"))
+    return Path(f"/tmp/sleepymachine-cold-{safe_id}.lock")
+
+
+def acquire_cold_resume_lock(slot_id: str) -> Optional[IO[str]]:
+    """Acquire a non-blocking process-exclusive flock for cold-boot resume of `slot_id`.
+
+    Prevents concurrent Steam Play + Decky QAM cold-boot restores on the same snapshot
+    slot (which otherwise collide on X11 proxy display, TCP_REPAIR port, ghost remap files,
+    and CRIU inet socket bindings). Returns the held file handle or `None` if already locked.
+    """
+    lock_path = cold_resume_lock_path(slot_id)
+    fd = -1
+    try:
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o666)
+        try:
+            os.chmod(lock_path, 0o666)
+        except OSError:
+            pass
+        fh = os.fdopen(fd, "r+", encoding="utf-8")
+        fd = -1
+    except OSError:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        return None
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        try:
+            fh.close()
+        except OSError:
+            pass
+        return None
+    except OSError:
+        try:
+            fh.close()
+        except OSError:
+            pass
+        return None
+    try:
+        fh.seek(0)
+        fh.truncate()
+        fh.write(f"{os.getpid()}\n")
+        fh.flush()
+    except OSError:
+        pass
+    return fh
+
+
+def release_cold_resume_lock(lock_fh: Optional[IO[str]]) -> None:
+    if lock_fh is None:
+        return
+    try:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+    try:
+        lock_fh.close()
+    except OSError:
+        pass
+
+
+def is_cold_resume_in_progress(slot_id: str) -> bool:
+    """Return True if another process currently holds the cold-boot resume lock for `slot_id`."""
+    lock_path = cold_resume_lock_path(slot_id)
+    if not lock_path.exists():
+        return False
+    fh = acquire_cold_resume_lock(slot_id)
+    if fh is None:
+        return True
+    release_cold_resume_lock(fh)
+    return False
 
 
 def is_pid_alive(pid: int) -> bool:
@@ -656,6 +736,22 @@ def rewrite_dev_meta_for_current_boot(
         # Fast path: original path still has matching hardware identity
         cur_ident = _query_sysfs_dev_identity(orig_path, sys_root=sys_root)
         if cur_ident is not None and _score_dev_identity(want, cur_ident) >= 3:
+            # Ensure the on-disk meta file never carries a stale " (deleted)" suffix (e.g.
+            # when Steam Input recreated its virtual Xbox 360 uinput device during suspend)
+            # or missing hardware identity columns!
+            try:
+                raw_meta = meta_file.read_text(encoding="utf-8", errors="ignore").strip()
+            except OSError:
+                raw_meta = ""
+            raw_parts = raw_meta.split("\t")
+            if " (deleted)" in raw_meta or len(raw_parts) < 6 or raw_parts[1] != orig_path:
+                try:
+                    meta_file.write_text(
+                        f"{flags_s}\t{orig_path}\t{kind}\t{want['id_str']}\t{want['name']}\t{want['phys']}\n",
+                        encoding="utf-8",
+                    )
+                except OSError:
+                    pass
             stats["matched_same"] += 1
             continue
 
@@ -671,7 +767,13 @@ def rewrite_dev_meta_for_current_boot(
 
         target_path = best_path if best_score > 0 else "/dev/null"
         try:
-            meta_file.write_text(f"{flags_s}\t{target_path}\n", encoding="utf-8")
+            if best_score > 0:
+                meta_file.write_text(
+                    f"{flags_s}\t{target_path}\t{kind}\t{want['id_str']}\t{want['name']}\t{want['phys']}\n",
+                    encoding="utf-8",
+                )
+            else:
+                meta_file.write_text(f"{flags_s}\t{target_path}\n", encoding="utf-8")
             if best_score > 0:
                 stats["remapped"] += 1
             else:
@@ -3538,6 +3640,8 @@ class CriuGameSession:
             force_input_focus=was_cold_boot,
             app_id=self._steam_app_id_int() or None,
         )
+        if shown_wins and self._steam_app_id_int() > 0:
+            self._steam_game_tagged_wids.update(shown_wins)
         self.hidden_window_ids = []
         self.saved_wm_state_names = {}
         self._is_cold_boot_resume = False

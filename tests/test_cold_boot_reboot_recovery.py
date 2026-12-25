@@ -1136,8 +1136,8 @@ class TestColdBootRebootRecovery(unittest.TestCase):
 
             stats = rewrite_dev_meta_for_current_boot(images, identities, sys_root=sys2)
             self.assertEqual(stats, {"matched_same": 0, "remapped": 2, "nullified": 1})
-            self.assertEqual((images / "sqr-dev-1.meta").read_text(encoding="utf-8"), "2050\t/dev/hidraw4\n")
-            self.assertEqual((images / "sqr-dev-2.meta").read_text(encoding="utf-8"), "2050\t/dev/input/event22\n")
+            self.assertTrue((images / "sqr-dev-1.meta").read_text(encoding="utf-8").startswith("2050\t/dev/hidraw4\thidraw\t"))
+            self.assertTrue((images / "sqr-dev-2.meta").read_text(encoding="utf-8").startswith("2050\t/dev/input/event22\tevent\t"))
             self.assertEqual((images / "sqr-dev-3.meta").read_text(encoding="utf-8"), "2050\t/dev/null\n")
 
     def test_sqr_criu_helper_nsenter_fix_and_trigger_input_command(self) -> None:
@@ -2310,6 +2310,146 @@ class TestColdBootRebootRecovery(unittest.TestCase):
         self.assertIn("std::unordered_set<uint64_t> seen_slots", ve_src)
         self.assertIn("fast_burst_unblock", dh_src)
         self.assertIn("std::chrono::milliseconds(10)", dh_src)
+
+    def test_x11_protocol_proxy_sanitizes_unrecreated_cursors_after_cold_boot(self) -> None:
+        """Regression for 20261225-071838 Torchlight III crash (`BadCursor` on `X_ChangeWindowAttributes`):
+        Any Boot-1 cursor XID not recreated on Boot 2 (e.g. Wine `RENDER CreateCursor` / `CreateGlyphCursor`)
+        MUST be translated to `None` (0) in ChangeWindowAttributes/CreateWindow/GrabPointer/ChangeActivePointerGrab,
+        and `FreeCursor` / `RecolorCursor` on stale cursors MUST be rewritten in-place to `NoOperation` (op=127)
+        while preserving sequence numbers and live recreated / post-reconnect cursors!
+        """
+        from quick_resume_daemon.x11_protocol import X11ProtocolProxy, _X11ChannelProto
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prx = X11ProtocolProxy(root / "up.sock", root / "listen.sock", name="X11CursorFix")
+            prx._xid_mask = 0x001FFFFF
+            prx._xid_base_c2s[0x05400000] = 0x00800000
+            prx._xid_base_s2c[0x00800000] = 0x05400000
+            # Only 0x05400010 was replayed via core CreateCursor; 0x05400075 was a RENDER cursor!
+            prx._recreated_cursors = {0x05400010}
+
+            proto = _X11ChannelProto(
+                channel_id=17,
+                byte_order="l",
+                client_setup_done=True,
+                server_setup_done=True,
+                old_resource_base=0x05400000,
+                new_resource_base=0x00800000,
+                translating=True,
+            )
+            proto.extensions["RENDER"] = (139, 0, 142)
+            proto.major_to_ext[139] = "RENDER"
+            proto.ext_major_c2s[139] = 139
+
+            # 1. ChangeWindowAttributes(wid=0x05400005, CWCursor=0x05400075 [stale!]) -> cursor becomes 0 (None)
+            cwa_stale = struct.pack("<BBHIII", 2, 0, 4, 0x05400005, 1 << 14, 0x05400075)
+            out1 = prx._process_c2u_translating_locked(proto, cwa_stale)
+            self.assertEqual(len(out1), len(cwa_stale))
+            op1, _, _, wid1, mask1, cur1 = struct.unpack("<BBHIII", out1)
+            self.assertEqual(op1, 2)
+            self.assertEqual(wid1, 0x00800005)
+            self.assertEqual(mask1, 1 << 14)
+            self.assertEqual(cur1, 0)
+
+            # 2. ChangeWindowAttributes(wid=0x05400005, CWCursor=0x05400010 [recreated!]) -> translated to 0x00800010
+            cwa_live = struct.pack("<BBHIII", 2, 0, 4, 0x05400005, 1 << 14, 0x05400010)
+            out2 = prx._process_c2u_translating_locked(proto, cwa_live)
+            _, _, _, _, _, cur2 = struct.unpack("<BBHIII", out2)
+            self.assertEqual(cur2, 0x00800010)
+
+            # 3. GrabPointer with stale cursor -> cursor field (+12 after hdr=4 -> offset 16) becomes 0
+            gp_stale = struct.pack("<BBHIHBBII", 26, 1, 6, 0x05400005, 0, 1, 1, 0x05400005, 0x05400075) + struct.pack("<I", 0)
+            out3 = prx._process_c2u_translating_locked(proto, gp_stale)
+            self.assertEqual(struct.unpack_from("<I", out3, 16)[0], 0)
+
+            # 4. FreeCursor on stale 0x05400075 -> rewritten in-place to 8-byte NoOperation (op=127, len=2)
+            fc_stale = struct.pack("<BBHI", 95, 0, 2, 0x05400075)
+            out4 = prx._process_c2u_translating_locked(proto, fc_stale)
+            self.assertEqual(out4, struct.pack("<BBHI", 127, 0, 2, 0))
+
+            # 5. Client creates a brand-new RENDER CreateCursor(cid=0x05400099) post-reconnect -> tracked & usable!
+            rc_new = struct.pack("<BBHIIHH", 139, 27, 4, 0x05400099, 0x05400098, 0, 0)
+            prx._process_c2u_translating_locked(proto, rc_new)
+            self.assertIn(0x05400099, prx._recreated_cursors)
+            cwa_new = struct.pack("<BBHIII", 2, 0, 4, 0x05400005, 1 << 14, 0x05400099)
+            out5 = prx._process_c2u_translating_locked(proto, cwa_new)
+            self.assertEqual(struct.unpack_from("<I", out5, 12)[0], 0x00800099)
+
+            # 6. FreeCursor on live 0x05400099 -> forwarded translated AND removed from _recreated_cursors
+            fc_live = struct.pack("<BBHI", 95, 0, 2, 0x05400099)
+            out6 = prx._process_c2u_translating_locked(proto, fc_live)
+            self.assertEqual(struct.unpack("<BBHI", out6), (95, 0, 2, 0x00800099))
+            self.assertNotIn(0x05400099, prx._recreated_cursors)
+
+    def test_cold_resume_slot_lock_prevents_concurrent_collision(self) -> None:
+        """Regression for 20261225-071838 RS:Dragonwilds concurrent double cold-resume collision:
+        Holding `acquire_cold_resume_lock(slot_id)` MUST block a second caller immediately and
+        signal `is_cold_resume_in_progress(slot_id) == True` until released.
+        """
+        from quick_resume_daemon.criu_session import (
+            acquire_cold_resume_lock,
+            cold_resume_lock_path,
+            is_cold_resume_in_progress,
+            release_cold_resume_lock,
+        )
+
+        slot_id = f"unit_test_slot_{os.getpid()}_{int(time.time() * 1000)}"
+        lock_file = cold_resume_lock_path(slot_id)
+        try:
+            self.assertFalse(is_cold_resume_in_progress(slot_id))
+            fh1 = acquire_cold_resume_lock(slot_id)
+            self.assertIsNotNone(fh1)
+            self.assertTrue(is_cold_resume_in_progress(slot_id))
+            fh2 = acquire_cold_resume_lock(slot_id)
+            self.assertIsNone(fh2, "Second concurrent acquire_cold_resume_lock MUST fail non-blockingly!")
+            release_cold_resume_lock(fh1)
+            self.assertFalse(is_cold_resume_in_progress(slot_id))
+            fh3 = acquire_cold_resume_lock(slot_id)
+            self.assertIsNotNone(fh3)
+            release_cold_resume_lock(fh3)
+        finally:
+            lock_file.unlink(missing_ok=True)
+
+    def test_dev_meta_strips_deleted_suffix_on_same_path_match_and_plugin_source(self) -> None:
+        """Regression for 20261225-071838 Pathogenic (Godot 4.7.2) post-reboot controller loss:
+        When Steam Input destroys & recreates `Microsoft X-Box 360 pad 0` during suspend, the
+        dumped fd symlink ends in ` (deleted)`. Even when Boot 2's virtual gamepad has the SAME
+        `/dev/input/event22` path (`matched_same`), `rewrite_dev_meta_for_current_boot()` MUST
+        rewrite `sqr-dev-*.meta` without ` (deleted)` so `sqr_dev_plugin` opens the live evdev
+        device instead of falling back to `/dev/null`!
+        """
+        from quick_resume_daemon.criu_session import (
+            capture_dev_meta_identities,
+            rewrite_dev_meta_for_current_boot,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            images = root / "criu_images"
+            images.mkdir()
+            sys_root = root / "sys"
+            (sys_root / "class/input/event22/device/id").mkdir(parents=True)
+            (sys_root / "class/input/event22/device/name").write_text("Microsoft X-Box 360 pad 0\n", encoding="utf-8")
+            (sys_root / "class/input/event22/device/id/bustype").write_text("0003\n", encoding="utf-8")
+            (sys_root / "class/input/event22/device/id/vendor").write_text("045e\n", encoding="utf-8")
+            (sys_root / "class/input/event22/device/id/product").write_text("028e\n", encoding="utf-8")
+
+            # Simulate an older/stale sqr-dev meta file containing ` (deleted)` and empty identity columns
+            (images / "sqr-dev-8.meta").write_text("34818\t/dev/input/event22 (deleted)\t\t\t\t\n", encoding="utf-8")
+            identities = capture_dev_meta_identities(images, sys_root=sys_root)
+            self.assertEqual(identities["sqr-dev-8.meta"]["orig_path"], "/dev/input/event22")
+
+            stats = rewrite_dev_meta_for_current_boot(images, identities, sys_root=sys_root)
+            self.assertEqual(stats, {"matched_same": 1, "remapped": 0, "nullified": 0})
+            rewritten = (images / "sqr-dev-8.meta").read_text(encoding="utf-8")
+            self.assertNotIn(" (deleted)", rewritten)
+            self.assertTrue(rewritten.startswith("34818\t/dev/input/event22\tevent\t0003:045e:028e\tMicrosoft X-Box 360 pad 0\t"))
+
+        plugin_src = (
+            Path(__file__).resolve().parents[1] / "vk_layer" / "src" / "sqr_dev_plugin.c"
+        ).read_text(encoding="utf-8")
+        self.assertIn("strip_deleted_suffix(dev_path);", plugin_src)
 
 
 if __name__ == "__main__":

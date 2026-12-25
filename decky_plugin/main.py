@@ -916,11 +916,54 @@ class Plugin:
 
         def _do_cold_resume() -> Dict[str, Any]:
             import tempfile
-            from quick_resume_daemon.criu_session import discover_live_display_env
+            from quick_resume_daemon.criu_session import (
+                discover_live_display_env,
+                is_cold_resume_in_progress,
+            )
 
             slot = self._store.get_slot(slot_id)
             if slot is None:
                 return {"ok": False, "message": f"Snapshot slot {slot_id} not found"}
+
+            def _wait_in_progress_cold_decky(timeout_s: float = 60.0) -> Dict[str, Any]:
+                w_deadline = time.monotonic() + timeout_s
+                while time.monotonic() < w_deadline:
+                    for rs in discover_remote_sessions():
+                        if str(rs.get("app_id", "")) == str(slot.app_id) and rs.get("state") == "RUNNING":
+                            return {
+                                "ok": True,
+                                "message": f"Resumed {slot.title}",
+                                "pid": int(rs.get("pid") or 0),
+                                "sock_path": str(rs.get("sock_path") or ""),
+                                "auto_suspended_games": [],
+                            }
+                    if not is_cold_resume_in_progress(slot_id):
+                        for rs in discover_remote_sessions():
+                            if str(rs.get("app_id", "")) == str(slot.app_id) and rs.get("state") == "RUNNING":
+                                return {
+                                    "ok": True,
+                                    "message": f"Resumed {slot.title}",
+                                    "pid": int(rs.get("pid") or 0),
+                                    "sock_path": str(rs.get("sock_path") or ""),
+                                    "auto_suspended_games": [],
+                                }
+                        return {
+                            "ok": False,
+                            "in_progress": False,
+                            "message": f"Previous cold-boot resume for {slot.title} did not complete — try resuming again.",
+                        }
+                    time.sleep(0.2)
+                return {
+                    "ok": False,
+                    "in_progress": True,
+                    "message": f"Cold-boot resume is still in progress for {slot.title} — please wait.",
+                }
+
+            if is_cold_resume_in_progress(slot_id):
+                self._dlog(
+                    f"COLD_RESUME coalesced: {slot_id} already resuming — waiting for active restore…"
+                )
+                return _wait_in_progress_cold_decky(60.0)
 
             # Respect Xbox Quick Switch: auto-suspend any currently running managed game first
             auto_suspended: List[str] = []
@@ -1050,6 +1093,8 @@ class Plugin:
                         ready_file.unlink(missing_ok=True)
                     except OSError:
                         pass
+                    if info.get("in_progress"):
+                        return _wait_in_progress_cold_decky(60.0)
                     info["auto_suspended_games"] = auto_suspended
                     return info
                 time.sleep(0.1)

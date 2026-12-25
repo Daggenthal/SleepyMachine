@@ -400,6 +400,12 @@ class X11ProtocolProxy(UnixStreamProxy):
         self._gcs: Dict[int, Tuple[int, int, Dict[int, int]]] = {}     # gcid -> (cid, drawable, vals)
         self._colormaps: Dict[int, Tuple[int, int, int, int]] = {}     # cmid -> (cid, alloc, wid, visual)
         self._cursors: Dict[int, Tuple[int, int, bytes]] = {}          # curid -> (cid, opcode, raw_pkt)
+        # Client-space cursor XIDs guaranteed to exist on the current upstream X11 server after
+        # cold-boot reconnect (replayed core CreateCursor + any cursor created post-reconnect).
+        # Any un-recreated Boot-1 cursor (e.g. RENDER CreateCursor / CreateGlyphCursor from
+        # Wine `winex11.so` + `libXcursor`) is safely translated to None (0) or NoOperation so
+        # Boot-2 Xwayland never aborts the game with `BadCursor`!
+        self._recreated_cursors: Set[int] = set()
 
         # Global cross-channel cold-boot translation tables
         self._xid_base_c2s: Dict[int, int] = {}  # old_base -> new_base
@@ -448,6 +454,14 @@ class X11ProtocolProxy(UnixStreamProxy):
         if old_base is not None:
             return old_base | (xid & mask)
         return xid
+
+    def map_cursor_c2s(self, xid: int) -> int:
+        """Translate a client-space Cursor XID for Boot 2, falling back to None (0) if un-recreated."""
+        if xid == 0:
+            return 0
+        if xid not in self._recreated_cursors:
+            return 0
+        return self.map_xid_c2s(xid)
 
     def map_atom_c2s(self, atom: int) -> int:
         if atom <= 68:
@@ -724,6 +738,7 @@ class X11ProtocolProxy(UnixStreamProxy):
             self._colormaps.pop(cmid, None)
         for curid in [c for c, v in self._cursors.items() if v[0] == cid]:
             self._cursors.pop(curid, None)
+            self._recreated_cursors.discard(curid)
 
     # ------------------------------------------------------------------
     # Observation (Same-Boot Zero-Modification Tap)
@@ -1014,6 +1029,8 @@ class X11ProtocolProxy(UnixStreamProxy):
             curid = struct.unpack_from(f"{bo}I", pkt, hdr)[0]
             if len(pkt) <= 128:
                 self._cursors[curid] = (proto.channel_id, op, pkt)
+            if proto.translating:
+                self._recreated_cursors.add(curid)
         elif op == 95 and len(pkt) >= hdr + 4:  # FreeCursor
             curid = struct.unpack_from(f"{bo}I", pkt, hdr)[0]
             self._cursors.pop(curid, None)
@@ -1053,6 +1070,11 @@ class X11ProtocolProxy(UnixStreamProxy):
                         wst.rr_masks[proto.channel_id] = enable
                     elif wid == proto.old_root_window:
                         proto.root_rr_mask = int(enable)
+                elif ext_name == "RENDER" and sub in (27, 31) and len(pkt) >= hdr + 4:
+                    # RENDER CreateCursor(cid, ...) / CreateAnimCursor(cid, ...)
+                    if proto.translating:
+                        curid = struct.unpack_from(f"{bo}I", pkt, hdr)[0]
+                        self._recreated_cursors.add(curid)
 
     def _destroy_window_tree_locked(self, wid: int) -> None:
         to_remove = [wid]
@@ -1145,15 +1167,33 @@ class X11ProtocolProxy(UnixStreamProxy):
             if nval != val:
                 struct.pack_into(f"{bo}I", buf, off, nval & 0xFFFFFFFF)
 
+    def _rewrite_to_nop(self, buf: bytearray, hdr: int) -> None:
+        """Replace an X11 request in-place with an equal-length core NoOperation (op=127)."""
+        if len(buf) < hdr:
+            return
+        buf[0] = 127
+        buf[1] = 0
+        if len(buf) > hdr:
+            buf[hdr:] = bytes(len(buf) - hdr)
+
     def _translate_value_list_in_place(
-        self, buf: bytearray, bo: str, mask: int, values_off: int, xid_bits: Set[int], max_bit: int
+        self,
+        buf: bytearray,
+        bo: str,
+        mask: int,
+        values_off: int,
+        xid_bits: Set[int],
+        max_bit: int,
+        cursor_bits: Optional[Set[int]] = None,
     ) -> None:
         off = values_off
         for bit in range(max_bit + 1):
             if mask & (1 << bit):
                 if off + 4 > len(buf):
                     break
-                if bit in xid_bits:
+                if cursor_bits and bit in cursor_bits:
+                    self._patch_u32(buf, bo, off, self.map_cursor_c2s)
+                elif bit in xid_bits:
                     self._patch_u32(buf, bo, off, self.map_xid_c2s)
                 off += 4
 
@@ -1198,11 +1238,15 @@ class X11ProtocolProxy(UnixStreamProxy):
             self._patch_u32(buf, bo, hdr + 4, self.map_xid_c2s)   # parent
             self._patch_u32(buf, bo, hdr + 20, self.map_xid_c2s)  # visual
             vmask = struct.unpack_from(f"{bo}I", buf, hdr + 24)[0]
-            self._translate_value_list_in_place(buf, bo, vmask, hdr + 28, _WIN_ATTR_XID_BITS, 14)
+            self._translate_value_list_in_place(
+                buf, bo, vmask, hdr + 28, _WIN_ATTR_XID_BITS, 14, cursor_bits={14}
+            )
         elif op == 2 and len(buf) >= hdr + 8:  # ChangeWindowAttributes
             self._patch_u32(buf, bo, hdr, self.map_xid_c2s)
             vmask = struct.unpack_from(f"{bo}I", buf, hdr + 4)[0]
-            self._translate_value_list_in_place(buf, bo, vmask, hdr + 8, _WIN_ATTR_XID_BITS, 14)
+            self._translate_value_list_in_place(
+                buf, bo, vmask, hdr + 8, _WIN_ATTR_XID_BITS, 14, cursor_bits={14}
+            )
         elif op == 12 and len(buf) >= hdr + 8:  # ConfigureWindow
             self._patch_u32(buf, bo, hdr, self.map_xid_c2s)
             vmask = struct.unpack_from(f"{bo}H", buf, hdr + 4)[0]
@@ -1275,7 +1319,7 @@ class X11ProtocolProxy(UnixStreamProxy):
         elif op in (26, 28):  # GrabPointer, GrabButton
             self._patch_u32(buf, bo, hdr, self.map_xid_c2s)
             self._patch_u32(buf, bo, hdr + 8, self.map_xid_c2s)
-            self._patch_u32(buf, bo, hdr + 12, self.map_xid_c2s)
+            self._patch_u32(buf, bo, hdr + 12, self.map_cursor_c2s)
             if op == 26:
                 self._patch_u32(
                     buf, bo, hdr + 16, lambda t: self.map_time_c2s(t, clamp_future_to_current=True)
@@ -1287,7 +1331,7 @@ class X11ProtocolProxy(UnixStreamProxy):
         elif op == 29:  # UngrabButton
             self._patch_u32(buf, bo, hdr, self.map_xid_c2s)
         elif op == 30:  # ChangeActivePointerGrab
-            self._patch_u32(buf, bo, hdr, self.map_xid_c2s)
+            self._patch_u32(buf, bo, hdr, self.map_cursor_c2s)
             self._patch_u32(
                 buf, bo, hdr + 4, lambda t: self.map_time_c2s(t, clamp_future_to_current=True)
             )
@@ -1311,6 +1355,19 @@ class X11ProtocolProxy(UnixStreamProxy):
             self._patch_u32(buf, bo, hdr, self.map_xid_c2s)
             vmask = struct.unpack_from(f"{bo}I", buf, hdr + 4)[0]
             self._translate_value_list_in_place(buf, bo, vmask, hdr + 8, _GC_ATTR_XID_BITS, 22)
+        elif op == 95 and len(buf) >= hdr + 4:  # FreeCursor
+            curid = struct.unpack_from(f"{bo}I", buf, hdr)[0]
+            if curid not in self._recreated_cursors:
+                self._rewrite_to_nop(buf, hdr)
+            else:
+                self._recreated_cursors.discard(curid)
+                self._patch_u32(buf, bo, hdr, self.map_xid_c2s)
+        elif op == 96 and len(buf) >= hdr + 4:  # RecolorCursor
+            curid = struct.unpack_from(f"{bo}I", buf, hdr)[0]
+            if curid not in self._recreated_cursors:
+                self._rewrite_to_nop(buf, hdr)
+            else:
+                self._patch_u32(buf, bo, hdr, self.map_xid_c2s)
         elif op in _CORE_OP_SINGLE_XID_AT_4:
             self._patch_u32(buf, bo, hdr, self.map_xid_c2s)
         elif op in _CORE_OP_TWO_XIDS_AT_4_8:
@@ -1338,14 +1395,14 @@ class X11ProtocolProxy(UnixStreamProxy):
                     self._patch_u32(
                         buf, bo, hdr + 4, lambda t: self.map_time_c2s(t, clamp_future_to_current=True)
                     )
-                    self._patch_u32(buf, bo, hdr + 8, self.map_xid_c2s)
+                    self._patch_u32(buf, bo, hdr + 8, self.map_cursor_c2s)
                 elif sub in (52, 53):  # XIUngrabDevice / XIAllowEvents
                     self._patch_u32(
                         buf, bo, hdr, lambda t: self.map_time_c2s(t, clamp_future_to_current=True)
                     )
                 elif sub == 54:  # XIPassiveGrabDevice
                     self._patch_u32(buf, bo, hdr + 4, self.map_xid_c2s)
-                    self._patch_u32(buf, bo, hdr + 8, self.map_xid_c2s)
+                    self._patch_u32(buf, bo, hdr + 8, self.map_cursor_c2s)
                 elif sub == 55:  # XIPassiveUngrabDevice
                     self._patch_u32(buf, bo, hdr, self.map_xid_c2s)
                 elif sub in (57, 58):  # XIChangeProperty / XIDeleteProperty
@@ -1364,6 +1421,20 @@ class X11ProtocolProxy(UnixStreamProxy):
                 elif sub == 21:  # SetWindowShapeRegion
                     self._patch_u32(buf, bo, hdr, self.map_xid_c2s)
                     self._patch_u32(buf, bo, hdr + 12, self.map_xid_c2s)
+                elif sub == 23 and len(buf) >= hdr + 4:  # SetCursorName
+                    curid = struct.unpack_from(f"{bo}I", buf, hdr)[0]
+                    if curid not in self._recreated_cursors:
+                        self._rewrite_to_nop(buf, hdr)
+                    else:
+                        self._patch_u32(buf, bo, hdr, self.map_xid_c2s)
+                elif sub == 26 and len(buf) >= hdr + 8:  # ChangeCursor
+                    src_c = struct.unpack_from(f"{bo}I", buf, hdr)[0]
+                    dst_c = struct.unpack_from(f"{bo}I", buf, hdr + 4)[0]
+                    if src_c not in self._recreated_cursors or dst_c not in self._recreated_cursors:
+                        self._rewrite_to_nop(buf, hdr)
+                    else:
+                        self._patch_u32(buf, bo, hdr, self.map_xid_c2s)
+                        self._patch_u32(buf, bo, hdr + 4, self.map_xid_c2s)
                 elif sub == 31:  # CreatePointerBarrier
                     self._patch_u32(buf, bo, hdr, self.map_xid_c2s)
                     self._patch_u32(buf, bo, hdr + 4, self.map_xid_c2s)
@@ -1402,9 +1473,20 @@ class X11ProtocolProxy(UnixStreamProxy):
                 elif sub == 26:  # FillRectangles(op+pad, dst)
                     self._patch_u32(buf, bo, hdr + 4, self.map_xid_c2s)
                 elif sub == 31:  # CreateAnimCursor(cid, [cursor, delay]...)
-                    self._patch_u32(buf, bo, hdr, self.map_xid_c2s)
+                    cid_anim = struct.unpack_from(f"{bo}I", buf, hdr)[0] if len(buf) >= hdr + 4 else 0
+                    missing_elem = False
                     for off in range(hdr + 4, len(buf) - 7, 8):
-                        self._patch_u32(buf, bo, off, self.map_xid_c2s)
+                        ec = struct.unpack_from(f"{bo}I", buf, off)[0]
+                        if ec != 0 and ec not in self._recreated_cursors:
+                            missing_elem = True
+                            break
+                    if missing_elem:
+                        self._recreated_cursors.discard(cid_anim)
+                        self._rewrite_to_nop(buf, hdr)
+                    else:
+                        self._patch_u32(buf, bo, hdr, self.map_xid_c2s)
+                        for off in range(hdr + 4, len(buf) - 7, 8):
+                            self._patch_u32(buf, bo, off, self.map_xid_c2s)
 
         return bytes(buf)
 
@@ -1769,6 +1851,7 @@ class X11ProtocolProxy(UnixStreamProxy):
             self._atom_c2s.clear()
             self._atom_s2c.clear()
             self._window_remap.clear()
+            self._recreated_cursors.clear()
 
         # Phase 1: Open fresh upstream sockets & perform X11 Setup + Extension/Version/Atom replay
         opened: List[Tuple[int, _ProxyChannel, _X11ChannelProto, Dict[str, Any]]] = []
@@ -2315,6 +2398,7 @@ class X11ProtocolProxy(UnixStreamProxy):
                 _send_all_blocking(ch.upstream_sock, bytes(buf))
                 proto.server_seq += 1
                 recreated_cursors.add(curid)
+        self._recreated_cursors = set(recreated_cursors)
 
         # 2f. Apply deferred window attributes (background/border pixmap & cursor) now that pixmaps/cursors exist
         for cid, new_wid, dattrs in deferred_win_attrs:

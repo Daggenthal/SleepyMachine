@@ -232,6 +232,16 @@ static void sqr_dev_exit(int stage, int ret) {
     (void)ret;
 }
 
+static void strip_deleted_suffix(char *path) {
+    if (!path) return;
+    size_t len = strlen(path);
+    const char *suffix = " (deleted)";
+    const size_t suffix_len = 10;
+    if (len > suffix_len && strcmp(path + len - suffix_len, suffix) == 0) {
+        path[len - suffix_len] = '\0';
+    }
+}
+
 static int sqr_dump_file(int fd, int id) {
     struct stat st;
     if (fstat(fd, &st) != 0) {
@@ -249,6 +259,12 @@ static int sqr_dump_file(int fd, int id) {
         return -ENOTSUP;
     }
     dev_path[len] = '\0';
+    /* Steam Input destroys & recreates its virtual Xbox 360 uinput node right when
+       sentinel exits during suspend, causing /proc/self/fd/N to read as
+       "/dev/input/eventN (deleted)". Strip the suffix before querying sysfs identity
+       and writing sqr-dev-*.meta so restore reopens the live recreated evdev node
+       instead of falling back to /dev/null! */
+    strip_deleted_suffix(dev_path);
 
     if (!is_supported_input_chr(dev_path)) {
         return -ENOTSUP;
@@ -338,6 +354,7 @@ static int sqr_restore_file(int id) {
     if (!dev_path || !dev_path[0]) {
         return -EINVAL;
     }
+    strip_deleted_suffix(dev_path);
     int orig_flags = (int)strtol(flags_s, NULL, 10);
 
     struct dev_identity want;

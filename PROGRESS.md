@@ -1,13 +1,41 @@
 # SleepyMachine — Session Progress & Pickup Guide
 
-**Last Updated:** 2026-12-25 07:10 CST  
+**Last Updated:** 2026-12-25 07:35 CST  
 **Repository:** `https://github.com/Daggenthal/SleepyMachine`  
 **Workspace:** `/home/deck/Documents/SleepyMachine`  
 **Target Hardware:** Valve Steam Machine (RADV NAVI33, 8 GiB VRAM + 16 GiB RAM, Micron 2500 512 GB NVMe, Linux 7.3.9-valve1, 4K `3840×2160` 240 Hz Wayland/KWin + Xwayland `:0` / Gamescope `:1`). Secondary target: Steam Deck (16 GiB unified APU + optional non-Express MicroSD).
 
 ---
 
-## Latest Update (2026-12-25 07:10 CST) — Fix Cold-Boot UE5 Occlusion Query Stall (`kMaxRecordedQueries` 512 Truncation + Adaptive Fast-Burst Unblock)
+## Latest Update (2026-12-25 07:35 CST) — Fix Cold-Boot `BadCursor` Crash (Torchlight III), Evdev `(deleted)` Controller Loss (Pathogenic), & Concurrent Cold-Resume Lock Collision (RS:Dragonwilds)
+
+### Root Causes Proven (from `SleepyMachine-Report-20261225-071838.txt`, Steam `controller.txt` / `gameprocess_log.txt`, & `journalctl -k`):
+- **Major milestone verified:** `RS:Dragonwilds` (`1374490`, 4.5 GiB VRAM UE5 world) survived a full cold reboot cleanly (`529 + 870` dropped torn-frame query slots completed on GPU in 10.6s with immediate movement and much faster VRAM flush).
+1. **Torchlight III (`1030210`) Crash on Post-Reboot Resume (`X Error: BadCursor`, `Major opcode 2 (X_ChangeWindowAttributes)`, `Resource 0x5400075`):**
+   - `winex11.so` / `libXcursor` created cursor `0x5400075` on Boot 1 via `RENDER CreateCursor` / `CreateGlyphCursor`, which `X11ProtocolProxy.cold_reconnect_from_state()` does not replay (only core `op=93 CreateCursor` is replayed). When Torchlight III applied cursor `0x5400075` via `ChangeWindowAttributes` after thaw, Boot 2's Xwayland returned `BadCursor` and aborted the process.
+2. **Pathogenic (`3808690`, Godot 4.7.2) Lost Controller Input After Reboot (`fd 8` Silently Restored as `/dev/null`):**
+   - `journalctl -b -1 -k` proved that at the exact second Pathogenic suspended (`07:15:54`), stopping the Steam sentinel caused Steam Input to destroy `input37` (`Microsoft X-Box 360 pad 0`, `/dev/input/event22`) and immediately recreate `input38` at the same path.
+   - `sqr_dev_plugin.c` dumped `readlink(/proc/self/fd/8)` verbatim as `"/dev/input/event22 (deleted)"` with empty hardware identity columns. On Boot 2 cold-boot resume (`07:17:34`), `rewrite_dev_meta_for_current_boot()` matched `/dev/input/event22` (`matched_same=1`) and took its fast-path `continue` without rewriting `sqr-dev-*.meta` — leaving `" (deleted)"` on disk so `sqr_dev_plugin.so` hit `ENOENT` and silently opened `/dev/null`! Because `read(/dev/null)` returns `0` (EOF, not `ENODEV`), Godot's `JoypadLinux` kept `/dev/input/event22` in `attached_devices` and ignored `udevadm trigger --action=add`.
+3. **RS:Dragonwilds (`1374490`) Post-Reboot Restore Failure (`sk-inet.c:1059: Can't bind inet socket (id 1615): Address already in use`):**
+   - `gameprocess_log.txt` proved that Steam Play launched cold-boot restore Attempt 1 (`07:17:51`, PID `4781`, 25s decompression of 8.09 GiB). At `07:18:20`, the user cancelled the Steam launch (`SIGTERM`, exit 143), leaving the detached systemd unit `4781` still mid-`criu restore` (`07:18:16`–`07:18:25`). When the user clicked Resume in Decky QAM 4 seconds later (`07:18:24`, PID `5033`), both restores collided on `DISPLAY=:90`, `127.0.0.1:45119`, `.cr.1.ghost`, and UDP port `50592` (`id 1615`).
+
+### Fixes Implemented & Verified:
+1. **Stale Cursor Sanitization in `X11ProtocolProxy` (`daemon/src/quick_resume_daemon/x11_protocol.py`):**
+   - Persisted `self._recreated_cursors` (populated from replayed `op=93` cursors + newly created post-reconnect core/RENDER cursors).
+   - Translated any un-recreated Boot-1 cursor XID to `0` (`None`) in `CreateWindow`, `ChangeWindowAttributes`, `GrabPointer`, `GrabButton`, `ChangeActivePointerGrab`, `XIGrabDevice`, and `XIPassiveGrabDevice`, and rewrote `FreeCursor`/`RecolorCursor`/`XFixesSetCursorName`/`XFixesChangeCursor`/`RENDER CreateAnimCursor` referencing stale cursors in-place to equal-length `NoOperation` (`op=127`) so sequence numbers stay exact and Xwayland never emits `BadCursor`.
+2. **Strip ` (deleted)` Suffix in Both `sqr_dev_plugin.c` & `criu_session.py` (`vk_layer/src/sqr_dev_plugin.c`, `daemon/src/quick_resume_daemon/criu_session.py`):**
+   - Added `strip_deleted_suffix()` in both `sqr_dump_file()` and `sqr_restore_file()` and rebuilt `vk_layer/build/criu_plugins/sqr_dev_plugin.so` inside `localhost/quick-resume-builder`.
+   - Updated `rewrite_dev_meta_for_current_boot()` so even on `matched_same`, any `sqr-dev-*.meta` containing ` (deleted)` or missing 6-column identity metadata is rewritten cleanly with the live device path & hardware identity.
+3. **Exclusive Per-Slot Cold-Resume Lock & Cancel Safety (`daemon/src/quick_resume_daemon/criu_session.py`, `scripts/sleepymachine_wrap.py`, `decky_plugin/main.py`):**
+   - Added non-blocking `fcntl.flock` lock helpers (`acquire_cold_resume_lock`, `release_cold_resume_lock`, `is_cold_resume_in_progress`) at `/tmp/sleepymachine-cold-<slot_id>.lock`.
+   - Enforced the lock in `_cold_resume_slot()`, coalesced concurrent Steam Play / Decky `COLD_RESUME` requests onto the active restore, and handled `SIGTERM` cancellation cleanly in `sleepymachine_wrap.py` (stopping the in-flight restore unit without discarding the NVMe snapshot).
+4. **Verification & Packaging:**
+   - Added 3 regression tests (`test_x11_protocol_proxy_sanitizes_unrecreated_cursors_after_cold_boot`, `test_cold_resume_slot_lock_prevents_concurrent_collision`, `test_dev_meta_strips_deleted_suffix_on_same_path_match_and_plugin_source`).
+   - Full suite passed (**106 tests, OK**, 1 sandbox-only skip); rebuilt `dist/SleepyMachine-decky.zip`.
+
+---
+
+## Earlier Update (2026-12-25 07:10 CST) — Fix Cold-Boot UE5 Occlusion Query Stall (`kMaxRecordedQueries` 512 Truncation + Adaptive Fast-Burst Unblock)
 
 ### Root Cause Proven (from `SleepyMachine-Report-20261225-070050.txt` + Live `gdb` Backtrace):
 - **Major milestone verified:** Same-boot freeze + thaw inside a loaded `RS:Dragonwilds` single-player world (4.5 GiB VRAM / 8.0 GiB total state) worked immediately (`40–50 FPS`, full audio/controller), AND post-reboot cold-boot recovery restored the entire stack in **11.5s** (`decomp=5.37s, restore=3.54s, thaw=2.61s`, 21 X11 channels / 23 windows, PulseAudio live, Steam TCP_REPAIR 1/1, 2,340 Vulkan pipelines in 1.08s, 4.5 GiB VRAM zero-copy aliased).

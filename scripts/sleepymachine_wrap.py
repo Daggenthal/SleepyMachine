@@ -40,8 +40,11 @@ from quick_resume_daemon.anticheat_guard import AntiCheatGuard  # noqa: E402
 from quick_resume_daemon.criu_session import (
     CriuGameSession,
     PrivilegedCriuRunner,
+    acquire_cold_resume_lock,
     heal_wine_tmp_dir_permissions,
+    is_cold_resume_in_progress,
     is_pid_alive,
+    release_cold_resume_lock,
 )  # noqa: E402
 from quick_resume_daemon.health_guard import (  # noqa: E402
     check_same_app_conflict,
@@ -439,6 +442,17 @@ def _cold_resume_slot(slot_id: str, ready_file: Optional[Path] = None) -> int:
         except OSError:
             pass
 
+    lock_fh = acquire_cold_resume_lock(slot_id)
+    if lock_fh is None:
+        msg = f"Cold-boot resume already in progress for {slot_id}"
+        _log(f"COLD-BOOT SKIPPED (concurrent lock held): {msg}")
+        if ready_file is not None:
+            try:
+                _write_json_atomic(ready_file, {"ok": False, "in_progress": True, "message": msg})
+            except OSError:
+                pass
+        return 2
+
     session: Optional[CriuGameSession] = None
     try:
         session = CriuGameSession.from_cold_boot_slot(
@@ -453,6 +467,8 @@ def _cold_resume_slot(slot_id: str, ready_file: Optional[Path] = None) -> int:
         if not res.ok:
             _log(f"COLD-BOOT RESUME FAILED: {res.message} | {res.error_detail[:800]}")
             session.terminate()
+            release_cold_resume_lock(lock_fh)
+            lock_fh = None
             if ready_file is not None:
                 _write_json_atomic(
                     ready_file,
@@ -468,6 +484,8 @@ def _cold_resume_slot(slot_id: str, ready_file: Optional[Path] = None) -> int:
             session.set_live_logging(True)
 
         server = CriuSessionServer(session=session, store=store, sock_dir=SESSION_SOCK_DIR)
+        release_cold_resume_lock(lock_fh)
+        lock_fh = None
         if ready_file is not None:
             _write_json_atomic(
                 ready_file,
@@ -488,12 +506,16 @@ def _cold_resume_slot(slot_id: str, ready_file: Optional[Path] = None) -> int:
         _log(f"COLD-BOOT FATAL: {exc}\n{tb}")
         if session is not None:
             session.terminate()
+        release_cold_resume_lock(lock_fh)
+        lock_fh = None
         if ready_file is not None:
             try:
                 _write_json_atomic(ready_file, {"ok": False, "message": str(exc), "error": tb[-1200:]})
             except OSError:
                 pass
         return 1
+    finally:
+        release_cold_resume_lock(lock_fh)
 
 
 def _find_cold_boot_slot_for_app(store: SnapshotStore, app_id: str) -> Optional[str]:
@@ -580,6 +602,17 @@ def main() -> int:
     #     If the user clicked "Play" in Steam for a game that is already SUSPENDED ON DISK
     #     under SleepyMachine, auto-resume it instead of launching a colliding second copy
     #     (which would clobber save files and deadlock Proton's wineserver lock)!
+    import signal as _sig
+
+    stop_requested = False
+
+    def _on_sig(_signo: int, _frame: object) -> None:
+        nonlocal stop_requested
+        stop_requested = True
+
+    _sig.signal(_sig.SIGTERM, _on_sig)
+    _sig.signal(_sig.SIGINT, _on_sig)
+
     sess_sock_path: Path | None = None
     if app_id != "0":
         existing_sessions = discover_remote_sessions(SESSION_SOCK_DIR)
@@ -667,129 +700,194 @@ def main() -> int:
             store = SnapshotStore(store_dir)
             cold_slot_id = _find_cold_boot_slot_for_app(store, app_id)
             if cold_slot_id:
-                _append_wrap_log(
-                    app_id,
-                    f"Steam Play detected cold-boot-recoverable NVMe slot {cold_slot_id} after reboot — auto-resuming...",
-                )
-                switch_failed = False
-                try:
-                    if store.config.auto_suspend_on_switch:
-                        other = find_running_steam_games(remote_sessions=existing_sessions, exclude_app_id=app_id)
-                        for other_sess in other.get("managed_running", []):
-                            osock = Path(str(other_sess["sock_path"]))
-                            _append_wrap_log(
-                                app_id,
-                                f"Quick Switch (cold-boot): auto-suspending {other_sess.get('title')}...",
-                            )
-                            sres = RemoteCriuSessionClient(osock, timeout=120.0).suspend(codec=store.config.compression)
-                            if not sres.get("ok"):
-                                switch_failed = True
+                def _wait_in_progress_cold(timeout_s: float = 95.0) -> Optional[Path]:
+                    w_deadline = time.monotonic() + timeout_s
+                    while time.monotonic() < w_deadline and not stop_requested:
+                        for s in discover_remote_sessions(SESSION_SOCK_DIR):
+                            if str(s.get("app_id", "")) == str(app_id) and s.get("state") == "RUNNING":
+                                sp = s.get("sock_path")
+                                if sp:
+                                    return Path(str(sp))
+                        if not is_cold_resume_in_progress(cold_slot_id):
+                            # Check once more right after lock release
+                            for s in discover_remote_sessions(SESSION_SOCK_DIR):
+                                if str(s.get("app_id", "")) == str(app_id) and s.get("state") == "RUNNING":
+                                    sp = s.get("sock_path")
+                                    if sp:
+                                        return Path(str(sp))
+                            break
+                        time.sleep(0.15)
+                    return None
+
+                if is_cold_resume_in_progress(cold_slot_id):
+                    _append_wrap_log(
+                        app_id,
+                        f"Cold-boot resume already in progress for {cold_slot_id} — waiting for active restore instead of spawning duplicate.",
+                    )
+                    sess_sock_path = _wait_in_progress_cold(95.0)
+                    if stop_requested:
+                        return 0
+                else:
+                    _append_wrap_log(
+                        app_id,
+                        f"Steam Play detected cold-boot-recoverable NVMe slot {cold_slot_id} after reboot — auto-resuming...",
+                    )
+                    switch_failed = False
+                    try:
+                        if store.config.auto_suspend_on_switch:
+                            other = find_running_steam_games(remote_sessions=existing_sessions, exclude_app_id=app_id)
+                            for other_sess in other.get("managed_running", []):
+                                osock = Path(str(other_sess["sock_path"]))
                                 _append_wrap_log(
                                     app_id,
-                                    f"Quick Switch (cold-boot) aborted: {sres.get('message')}",
+                                    f"Quick Switch (cold-boot): auto-suspending {other_sess.get('title')}...",
                                 )
-                                break
-                except Exception as exc:
-                    _append_wrap_log(app_id, f"Quick Switch (cold-boot) warning: {exc}")
+                                sres = RemoteCriuSessionClient(osock, timeout=120.0).suspend(codec=store.config.compression)
+                                if not sres.get("ok"):
+                                    switch_failed = True
+                                    _append_wrap_log(
+                                        app_id,
+                                        f"Quick Switch (cold-boot) aborted: {sres.get('message')}",
+                                    )
+                                    break
+                    except Exception as exc:
+                        _append_wrap_log(app_id, f"Quick Switch (cold-boot) warning: {exc}")
 
-                if switch_failed:
-                    return 0
+                    if switch_failed:
+                        return 0
 
-                cold_ready = Path(tempfile.mktemp(prefix="sleepymachine-cold-ready-", dir="/tmp"))
-                cold_cmd = [
-                    sys.executable,
-                    str(Path(__file__).resolve()),
-                    "--cold-resume-slot",
-                    cold_slot_id,
-                    "--ready-file",
-                    str(cold_ready),
-                ]
-                unit_name = f"sleepymachine-cold-{app_id}-{os.getpid()}"
-                sd_cold_cmd: list[str] = [
-                    "systemd-run",
-                    "--user",
-                    "--quiet",
-                    "--collect",
-                    f"--unit={unit_name}",
-                    "--description=SleepyMachine Cold-Boot Resume Session",
-                ]
-                for ek in (
-                    "HOME",
-                    "DISPLAY",
-                    "WAYLAND_DISPLAY",
-                    "GAMESCOPE_WAYLAND_DISPLAY",
-                    "XAUTHORITY",
-                    "STEAM_QUICK_RESUME_STORE",
-                    "XDG_RUNTIME_DIR",
-                    "DBUS_SESSION_BUS_ADDRESS",
-                    "PULSE_SERVER",
-                ):
-                    ev = os.environ.get(ek)
-                    if ev:
-                        sd_cold_cmd.append(f"--setenv={ek}={ev}")
-                sd_cold_cmd.append("--")
-                sd_cold_cmd.extend(cold_cmd)
+                    cold_ready = Path(tempfile.mktemp(prefix="sleepymachine-cold-ready-", dir="/tmp"))
+                    cold_cmd = [
+                        sys.executable,
+                        str(Path(__file__).resolve()),
+                        "--cold-resume-slot",
+                        cold_slot_id,
+                        "--ready-file",
+                        str(cold_ready),
+                    ]
+                    unit_name = f"sleepymachine-cold-{app_id}-{os.getpid()}"
+                    sd_cold_cmd: list[str] = [
+                        "systemd-run",
+                        "--user",
+                        "--quiet",
+                        "--collect",
+                        f"--unit={unit_name}",
+                        "--description=SleepyMachine Cold-Boot Resume Session",
+                    ]
+                    for ek in (
+                        "HOME",
+                        "DISPLAY",
+                        "WAYLAND_DISPLAY",
+                        "GAMESCOPE_WAYLAND_DISPLAY",
+                        "XAUTHORITY",
+                        "STEAM_QUICK_RESUME_STORE",
+                        "XDG_RUNTIME_DIR",
+                        "DBUS_SESSION_BUS_ADDRESS",
+                        "PULSE_SERVER",
+                    ):
+                        ev = os.environ.get(ek)
+                        if ev:
+                            sd_cold_cmd.append(f"--setenv={ek}={ev}")
+                    sd_cold_cmd.append("--")
+                    sd_cold_cmd.extend(cold_cmd)
 
-                launched_sd = False
-                try:
-                    res_sd = subprocess.run(
-                        sd_cold_cmd,
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        timeout=5.0,
-                    )
-                    launched_sd = res_sd.returncode == 0
-                except (OSError, subprocess.SubprocessError):
                     launched_sd = False
-                if not launched_sd:
-                    subprocess.Popen(
-                        cold_cmd,
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        start_new_session=True,
-                        close_fds=True,
-                    )
+                    cold_proc: Optional[subprocess.Popen[bytes]] = None
+                    try:
+                        res_sd = subprocess.run(
+                            sd_cold_cmd,
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=5.0,
+                        )
+                        launched_sd = res_sd.returncode == 0
+                    except (OSError, subprocess.SubprocessError):
+                        launched_sd = False
+                    if not launched_sd:
+                        cold_proc = subprocess.Popen(
+                            cold_cmd,
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            start_new_session=True,
+                            close_fds=True,
+                        )
 
-                c_deadline = time.monotonic() + 100.0
-                while time.monotonic() < c_deadline:
-                    if cold_ready.is_file():
-                        try:
-                            cinfo = json.loads(cold_ready.read_text(encoding="utf-8"))
-                        except (OSError, json.JSONDecodeError):
-                            time.sleep(0.05)
-                            continue
-                        try:
-                            cold_ready.unlink(missing_ok=True)
-                        except OSError:
-                            pass
-                        if cinfo.get("ok") and cinfo.get("sock_path"):
-                            _append_wrap_log(app_id, f"Cold-boot auto-resume succeeded: {cinfo.get('message')}")
-                            sess_sock_path = Path(str(cinfo["sock_path"]))
-                        else:
+                    c_deadline = time.monotonic() + 100.0
+                    cold_in_progress = False
+                    while time.monotonic() < c_deadline:
+                        if stop_requested:
                             _append_wrap_log(
                                 app_id,
-                                f"Cold-boot auto-resume failed for {cold_slot_id} ({cinfo.get('message')}); "
-                                "discarding stale snapshot and launching fresh session.",
+                                f"Steam cancelled cold-boot resume for {cold_slot_id}; stopping in-flight restore and preserving NVMe snapshot.",
                             )
+                            if launched_sd:
+                                try:
+                                    subprocess.run(
+                                        ["systemctl", "--user", "stop", unit_name],
+                                        stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.DEVNULL,
+                                        timeout=5.0,
+                                    )
+                                except (OSError, subprocess.SubprocessError):
+                                    pass
+                            elif cold_proc is not None and cold_proc.poll() is None:
+                                try:
+                                    cold_proc.terminate()
+                                except OSError:
+                                    pass
                             try:
-                                store.discard_slot(cold_slot_id)
-                            except Exception:
+                                cold_ready.unlink(missing_ok=True)
+                            except OSError:
                                 pass
-                        break
-                    time.sleep(0.1)
-                if sess_sock_path is None:
-                    # Also discard on timeout before falling back to a fresh instance so Decky
-                    # never displays a stale phantom snapshot after the fresh game exits.
+                            return 0
+                        if cold_ready.is_file():
+                            try:
+                                cinfo = json.loads(cold_ready.read_text(encoding="utf-8"))
+                            except (OSError, json.JSONDecodeError):
+                                time.sleep(0.05)
+                                continue
+                            try:
+                                cold_ready.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                            if cinfo.get("ok") and cinfo.get("sock_path"):
+                                _append_wrap_log(app_id, f"Cold-boot auto-resume succeeded: {cinfo.get('message')}")
+                                sess_sock_path = Path(str(cinfo["sock_path"]))
+                            elif cinfo.get("in_progress"):
+                                cold_in_progress = True
+                                _append_wrap_log(
+                                    app_id,
+                                    f"Cold-boot auto-resume coalesced with in-flight restore for {cold_slot_id}...",
+                                )
+                                sess_sock_path = _wait_in_progress_cold(95.0)
+                                if stop_requested:
+                                    return 0
+                            else:
+                                _append_wrap_log(
+                                    app_id,
+                                    f"Cold-boot auto-resume failed for {cold_slot_id} ({cinfo.get('message')}); "
+                                    "discarding stale snapshot and launching fresh session.",
+                                )
+                                try:
+                                    store.discard_slot(cold_slot_id)
+                                except Exception:
+                                    pass
+                            break
+                        time.sleep(0.1)
+                    if sess_sock_path is None and not cold_in_progress and not is_cold_resume_in_progress(cold_slot_id):
+                        # Also discard on timeout before falling back to a fresh instance so Decky
+                        # never displays a stale phantom snapshot after the fresh game exits.
+                        try:
+                            store.discard_slot(cold_slot_id)
+                        except Exception:
+                            pass
                     try:
-                        store.discard_slot(cold_slot_id)
-                    except Exception:
+                        cold_ready.unlink(missing_ok=True)
+                    except OSError:
                         pass
-                try:
-                    cold_ready.unlink(missing_ok=True)
-                except OSError:
-                    pass
 
     # 3. Hand off to detached SleepyMachine session host so Steam Overlay/Proton/Input are preserved
     #    and Steam tracks only SteamIpcProxy's ephemeral sentinel PID!
@@ -901,17 +999,6 @@ def main() -> int:
     # Stay alive while the game is RUNNING so `steam-runtime-supervisor` does NOT kill our
     # sentinel or game! Exit 0 cleanly the instant the game transitions to SUSPENDED (so Steam
     # immediately flips to "Not Playing" with 0 fake playtime!) or CLOSED!
-    import signal as _sig
-
-    stop_requested = False
-
-    def _on_sig(_signo: int, _frame: object) -> None:
-        nonlocal stop_requested
-        stop_requested = True
-
-    _sig.signal(_sig.SIGTERM, _on_sig)
-    _sig.signal(_sig.SIGINT, _on_sig)
-
     client = RemoteCriuSessionClient(sess_sock_path, timeout=3.0)
     while True:
         if stop_requested:
