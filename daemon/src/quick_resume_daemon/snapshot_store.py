@@ -295,22 +295,27 @@ def decompress_images_bundle(bundle_dir: Path, dest_dir: Path) -> float:
                 f"{codec} direct decompress failed on {item['rel']}: {res.stderr.decode(errors='replace')}"
             )
 
-    if len(large_files) > 1:
-        with ThreadPoolExecutor(max_workers=min(4, len(large_files))) as pool:
+    def _extract_meta() -> None:
+        if has_meta_tar and (bundle_dir / "meta.tar").is_file():
+            res_tar = subprocess.run(
+                ["tar", "-xf", str(bundle_dir / "meta.tar"), "-C", str(dest_dir)],
+                capture_output=True,
+            )
+            if res_tar.returncode != 0:
+                raise RuntimeError(f"meta.tar extract failed: {res_tar.stderr.decode(errors='replace')}")
+
+    total_jobs = len(large_files) + (1 if (has_meta_tar and (bundle_dir / "meta.tar").is_file()) else 0)
+    if total_jobs > 1:
+        with ThreadPoolExecutor(max_workers=min(4, total_jobs)) as pool:
             futs = [pool.submit(_decode_one, it) for it in large_files]
+            if has_meta_tar and (bundle_dir / "meta.tar").is_file():
+                futs.append(pool.submit(_extract_meta))
             for f in futs:
                 f.result()
     else:
         for it in large_files:
             _decode_one(it)
-
-    if has_meta_tar and (bundle_dir / "meta.tar").is_file():
-        res_tar = subprocess.run(
-            ["tar", "-xf", str(bundle_dir / "meta.tar"), "-C", str(dest_dir)],
-            capture_output=True,
-        )
-        if res_tar.returncode != 0:
-            raise RuntimeError(f"meta.tar extract failed: {res_tar.stderr.decode(errors='replace')}")
+        _extract_meta()
 
     return round((time.perf_counter() - t0) * 1000.0, 2)
 
@@ -554,6 +559,8 @@ class SnapshotStore:
     def list_slots(self) -> List[SnapshotSlot]:
         slots: List[SnapshotSlot] = []
         for meta in sorted(self.root_dir.glob("*/slot.json")):
+            if meta.parent.name.startswith("."):
+                continue
             try:
                 data = json.loads(meta.read_text(encoding="utf-8"))
                 slots.append(self._parse_slot(data))
@@ -691,11 +698,25 @@ class SnapshotStore:
         self.save_slot(slot)
         return slot
 
-    def discard_slot(self, slot_id: str) -> bool:
+    def discard_slot(self, slot_id: str, background: bool = False) -> bool:
         slot_dir = self.root_dir / slot_id
         if not slot_dir.exists():
             return False
-        shutil.rmtree(slot_dir)
+        if background:
+            trash_dir = self.root_dir / f".trash-{slot_id}-{int(time.time() * 1000)}"
+            try:
+                slot_dir.rename(trash_dir)
+                threading.Thread(
+                    target=shutil.rmtree,
+                    args=(trash_dir,),
+                    kwargs={"ignore_errors": True},
+                    name=f"TrashSlot-{slot_id[:16]}",
+                    daemon=True,
+                ).start()
+                return True
+            except OSError:
+                pass
+        shutil.rmtree(slot_dir, ignore_errors=True)
         return True
 
     def check_quota_for_incoming(

@@ -51,16 +51,26 @@ import {
   discardSlot,
   getDashboard,
   getDiagnostics,
+  getInstalledGames,
   installPowerHooks,
+  prepareDisableGame,
+  prepareEnableGame,
   repairCriuHelperAuth,
   resumeRemoteSession,
   resumeSlot,
+  rollbackLaunchRecord,
   runDiskBenchmark,
   setConfig,
+  suspendAllRunning,
   suspendGame,
   suspendRemoteSession,
   switchAndResumeSession,
 } from "./api";
+import {
+  applyAndVerifySteamLaunchOptions,
+  getSteamAppLaunchOptions,
+  getSteamAppsLaunchOptionsBatch,
+} from "./steamLaunchOptions";
 import { installSteamPatches, suspendedStore, uninstallSteamPatches } from "./steamPatches";
 import {
   ActiveColdResumeInfo,
@@ -68,6 +78,7 @@ import {
   DiagnosticsInfo,
   DiskBenchmarkResult,
   EvictableSlotInfo,
+  InstalledSteamGame,
   OperationProgress,
   RemoteOperationResult,
   RemoteSessionInfo,
@@ -253,6 +264,11 @@ const QuickResumeContent: FC = () => {
   } | null>(null);
   const [quotaSliderGiB, setQuotaSliderGiB] = useState<number>(32);
   const [suspendedExpanded, setSuspendedExpanded] = useState<boolean>(false);
+  const [recentExpanded, setRecentExpanded] = useState<boolean>(false);
+  const [recentGames, setRecentGames] = useState<InstalledSteamGame[]>([]);
+  const [recentLoading, setRecentLoading] = useState<boolean>(false);
+  const [recentBusyAppId, setRecentBusyAppId] = useState<string | null>(null);
+  const [settingsExpanded, setSettingsExpanded] = useState<boolean>(false);
   const [quotaFullPrompt, setQuotaFullPrompt] = useState<{
     sess: RemoteSessionInfo;
     message: string;
@@ -739,6 +755,117 @@ const QuickResumeContent: FC = () => {
     }
   };
 
+  const loadRecentGames = useCallback(async () => {
+    setRecentLoading(true);
+    try {
+      const initial = await getInstalledGames(false, null);
+      const supported = initial.games
+        .filter((g) => g.supported)
+        .sort((a, b) => (b.last_played || 0) - (a.last_played || 0))
+        .slice(0, 5);
+      setRecentGames(supported);
+      if (supported.length > 0) {
+        const liveMap = await getSteamAppsLaunchOptionsBatch(supported.map((g) => g.app_id));
+        if (Object.keys(liveMap).length > 0) {
+          const synced = await getInstalledGames(false, liveMap);
+          const syncedTop = synced.games
+            .filter((g) => g.supported)
+            .sort((a, b) => (b.last_played || 0) - (a.last_played || 0))
+            .slice(0, 5);
+          setRecentGames(syncedTop);
+        }
+      }
+    } catch {
+      // Non-fatal; user can still open full Supported Games view
+    } finally {
+      setRecentLoading(false);
+    }
+  }, []);
+
+  const handleToggleRecentExpand = () => {
+    setRecentExpanded((prev) => {
+      const next = !prev;
+      if (next && recentGames.length === 0) {
+        void loadRecentGames();
+      }
+      return next;
+    });
+  };
+
+  const handleQuickToggleRecentGame = async (game: InstalledSteamGame, nextEnabled: boolean) => {
+    if (recentBusyAppId) return;
+    setRecentBusyAppId(game.app_id);
+    try {
+      const liveOpts = (await getSteamAppLaunchOptions(game.app_id)) ?? game.current_launch_options ?? "";
+      let targetOpts = "";
+      let previousRecord = null;
+      if (nextEnabled) {
+        const prep = await prepareEnableGame(game.app_id, liveOpts, game.title);
+        if (!prep.ok) {
+          toaster.toast({
+            title: "Enable Blocked",
+            body: prep.message,
+          });
+          return;
+        }
+        targetOpts = prep.after_launch_options ?? "";
+        previousRecord = prep.previous_record ?? null;
+      } else {
+        const prep = await prepareDisableGame(game.app_id, liveOpts, game.title);
+        if (!prep.ok) {
+          toaster.toast({
+            title: "Disable Failed",
+            body: prep.message,
+          });
+          return;
+        }
+        targetOpts = prep.restored_launch_options ?? prep.after_launch_options ?? "";
+        previousRecord = prep.previous_record ?? null;
+      }
+      const applied = await applyAndVerifySteamLaunchOptions(game.app_id, targetOpts);
+      if (!applied.ok) {
+        await rollbackLaunchRecord(game.app_id, previousRecord);
+        toaster.toast({
+          title: "Steam Launch Options Sync Failed",
+          body: applied.error || "Could not update Steam launch options — rolled back safely.",
+        });
+        return;
+      }
+      toaster.toast({
+        title: nextEnabled ? "SleepyMachine Enabled" : "SleepyMachine Disabled",
+        body: nextEnabled
+          ? `${game.title} will auto-launch with Quick Resume next time you play.`
+          : `${game.title} restored to normal Steam launch.`,
+        duration: 3500,
+      });
+      await Promise.all([loadRecentGames(), refresh(false)]);
+    } catch (err) {
+      toaster.toast({ title: "Quick Toggle Error", body: String(err) });
+    } finally {
+      setRecentBusyAppId(null);
+    }
+  };
+
+  const handleSuspendAllRunning = async () => {
+    setBusyAction("suspend-all");
+    toaster.toast({
+      title: "🌙 Suspending All Running Games",
+      body: "Saving all active SleepyMachine games to disk…",
+    });
+    try {
+      const res = await suspendAllRunning();
+      toaster.toast({
+        title: res.ok ? "🌙 All Games Suspended" : "Suspend All Notice",
+        body: res.message,
+      });
+    } catch (err) {
+      toaster.toast({ title: "Suspend All Error", body: String(err) });
+    } finally {
+      setBusyAction(null);
+      await refresh(false);
+    }
+  };
+
   if (view === "games") {
     return (
       <GameManagerView
@@ -815,6 +942,78 @@ const QuickResumeContent: FC = () => {
 
   return (
     <>
+      {/* 00. Compact Live Status Strip (NVMe / Sleeping / Thermal health at a glance) */}
+      <PanelSection>
+        <PanelSectionRow>
+          <div
+            style={{
+              width: "100%",
+              display: "grid",
+              gridTemplateColumns: "1fr 1fr 1fr",
+              gap: "6px",
+              fontSize: "10.5px",
+            }}
+          >
+            <div
+              style={{
+                padding: "6px 7px",
+                borderRadius: "6px",
+                background: "rgba(255, 255, 255, 0.05)",
+                border: "1px solid rgba(255, 255, 255, 0.09)",
+                textAlign: "center",
+              }}
+            >
+              <div style={{ color: "#8f98a0", fontSize: "9.5px" }}>NVMe Pool</div>
+              <div style={{ color: quotaUsageRatio > 0.85 ? "#fbbf24" : "#67c1f5", fontWeight: 700, marginTop: "1px" }}>
+                {formatBytes(slots.total_usage_bytes)}
+              </div>
+            </div>
+            <div
+              onClick={() => totalSuspendedCount > 0 && setSuspendedExpanded((p) => !p)}
+              style={{
+                padding: "6px 7px",
+                borderRadius: "6px",
+                background: totalSuspendedCount > 0 ? "rgba(103, 193, 245, 0.10)" : "rgba(255, 255, 255, 0.05)",
+                border: totalSuspendedCount > 0 ? "1px solid rgba(103, 193, 245, 0.30)" : "1px solid rgba(255, 255, 255, 0.09)",
+                textAlign: "center",
+                cursor: totalSuspendedCount > 0 ? "pointer" : "default",
+              }}
+            >
+              <div style={{ color: "#8f98a0", fontSize: "9.5px" }}>Sleeping</div>
+              <div style={{ color: totalSuspendedCount > 0 ? "#e0f2fe" : "#9ca3af", fontWeight: 700, marginTop: "1px" }}>
+                {totalSuspendedCount} {totalSuspendedCount === 1 ? "game" : "games"}
+              </div>
+            </div>
+            <div
+              style={{
+                padding: "6px 7px",
+                borderRadius: "6px",
+                background: "rgba(255, 255, 255, 0.05)",
+                border: "1px solid rgba(255, 255, 255, 0.09)",
+                textAlign: "center",
+              }}
+            >
+              <div style={{ color: "#8f98a0", fontSize: "9.5px" }}>GPU / Fan</div>
+              <div
+                style={{
+                  color:
+                    health && !health.fan_control_healthy
+                      ? "#fca5a5"
+                      : health?.gpu_jxn_temp_c && health.gpu_jxn_temp_c >= 85
+                        ? "#fbbf24"
+                        : "#86efac",
+                  fontWeight: 700,
+                  marginTop: "1px",
+                }}
+              >
+                {health?.gpu_jxn_temp_c != null ? `${health.gpu_jxn_temp_c.toFixed(0)}°C` : "OK"}
+                {health?.fan_rpm != null ? ` • ${health.fan_rpm}` : ""}
+              </div>
+            </div>
+          </div>
+        </PanelSectionRow>
+      </PanelSection>
+
       {/* 0. Live Suspend/Resume Progress Banner (visible at the very top while busy) */}
       {(activeProgressSessions.length > 0 || activeColdResumes.length > 0) && (
         <PanelSection title="In Progress">
@@ -1304,6 +1503,22 @@ const QuickResumeContent: FC = () => {
                 </PanelSectionRow>
               </div>
             ))}
+            {runningSessions.length > 1 && (
+              <PanelSectionRow>
+                <ButtonItem
+                  layout="below"
+                  disabled={busyAction !== null}
+                  onClick={() => void handleSuspendAllRunning()}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                    <FaMoon />{" "}
+                    {busyAction === "suspend-all"
+                      ? "Suspending All…"
+                      : `Suspend All Running (${runningSessions.length})`}
+                  </div>
+                </ButtonItem>
+              </PanelSectionRow>
+            )}
           </>
         )}
       </PanelSection>
@@ -1662,25 +1877,65 @@ const QuickResumeContent: FC = () => {
         )}
       </PanelSection>
 
-      {/* 2b. Game Library Auto-Launch Selector (Anti-Cheat Safe) */}
-      <PanelSection title="Supported Games (Auto-Launch)">
+      {/* 2b. Quick Toggle Recent Games (Collapsed by default so QAM stays uncluttered!) */}
+      <PanelSection title="Games">
         <PanelSectionRow>
-          <div style={{ width: "100%", fontSize: "11px", color: "#b8bcbf" }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <span>
-                <FaGamepad style={{ marginRight: "5px", verticalAlign: "middle" }} />
-                Selected Games
+          <ButtonItem layout="below" onClick={handleToggleRecentExpand}>
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                width: "100%",
+                gap: "8px",
+              }}
+            >
+              <span style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                {recentExpanded ? <FaChevronDown /> : <FaChevronRight />}
+                <FaGamepad color="#67c1f5" />
+                Recent Games (Quick Toggle)
               </span>
-              <span style={{ color: "#67c1f5", fontWeight: 600 }}>
-                {dashboard.managed_games_summary?.enabled_count ?? 0} enabled
+              <span style={{ fontSize: "11px", color: "#67c1f5", fontWeight: 600 }}>
+                {dashboard.managed_games_summary?.enabled_count ?? 0} on
               </span>
             </div>
-            <div style={{ color: "#8f98a0", marginTop: "3px" }}>
-              Anti-cheat games are automatically blocked. Existing custom launch options are saved
-              (Before &amp; After) and never overwritten.
-            </div>
-          </div>
+          </ButtonItem>
         </PanelSectionRow>
+
+        {recentExpanded && (
+          <>
+            {recentLoading && recentGames.length === 0 ? (
+              <PanelSectionRow>
+                <div style={{ fontSize: "11px", color: "#8f98a0" }}>Loading recent games…</div>
+              </PanelSectionRow>
+            ) : recentGames.length === 0 ? (
+              <PanelSectionRow>
+                <div style={{ fontSize: "11px", color: "#8f98a0" }}>
+                  No recent supported games found yet.
+                </div>
+              </PanelSectionRow>
+            ) : (
+              recentGames.map((g) => (
+                <PanelSectionRow key={`recent-${g.app_id}`}>
+                  <ToggleField
+                    label={g.title}
+                    description={
+                      recentBusyAppId === g.app_id
+                        ? "Updating Steam launch options…"
+                        : g.enabled
+                          ? "SleepyMachine ON (auto-launches with Quick Resume)"
+                          : "SleepyMachine OFF"
+                    }
+                    checked={g.enabled}
+                    disabled={recentBusyAppId !== null || busyAction !== null}
+                    onChange={(v) => void handleQuickToggleRecentGame(g, v)}
+                  />
+                </PanelSectionRow>
+              ))
+            )}
+          </>
+        )}
+
         <PanelSectionRow>
           <ButtonItem
             layout="below"
@@ -1688,20 +1943,20 @@ const QuickResumeContent: FC = () => {
             onClick={() => setView("games")}
           >
             <div style={{ display: "flex", alignItems: "center", gap: "6px" }}>
-              <FaGamepad /> Select &amp; Filter Supported Games
+              <FaGamepad /> All Supported Games ({dashboard.managed_games_summary?.enabled_count ?? 0} enabled)
             </div>
           </ButtonItem>
         </PanelSectionRow>
       </PanelSection>
 
-      {/* 3. Storage Allocation, NVMe Tip & Disk Speed Check */}
-      <PanelSection title="Storage & Compression">
+      {/* 3. Storage Allocation & Collapsible Behavior Settings */}
+      <PanelSection title="Storage & Settings">
         <PanelSectionRow>
           <div style={{ width: "100%" }}>
             <div style={{ display: "flex", justifyContent: "space-between", fontSize: "12px" }}>
               <span>
                 <FaHdd style={{ marginRight: "5px" }} />
-                NVMe Snapshot Pool ({storage.media_type.toUpperCase()})
+                NVMe Pool ({storage.media_type.toUpperCase()})
               </span>
               <span>
                 {formatBytes(slots.total_usage_bytes)} / {formatBytes(slots.max_quota_bytes)}
@@ -1711,13 +1966,9 @@ const QuickResumeContent: FC = () => {
               ratio={quotaUsageRatio}
               color={quotaUsageRatio > 0.85 ? "#f6c343" : "#1a9fff"}
             />
-            <div style={{ fontSize: "11px", color: "#8f98a0", marginTop: "4px" }}>
-              Free space on drive: {formatBytes(storage.free_bytes)} • Allowed quota: {minGiB}–
-              {maxGiB} GiB
-            </div>
-            <div style={{ fontSize: "11px", color: "#93c5fd", marginTop: "4px" }}>
-              Recommended: Keep games on <strong>Internal NVMe</strong> storage for fastest
-              compression and resume speeds.
+            <div style={{ fontSize: "10.5px", color: "#8f98a0", marginTop: "4px" }}>
+              Free: {formatBytes(storage.free_bytes)} • Codec: <strong>{config.compression}</strong>
+              {bgCompressEnabled ? " (bg)" : ""}
             </div>
             {storage.warning && (
               <div style={{ fontSize: "11px", color: "#f6c343", marginTop: "4px" }}>
@@ -1728,99 +1979,125 @@ const QuickResumeContent: FC = () => {
         </PanelSectionRow>
 
         <PanelSectionRow>
-          <SliderField
-            label="Quick Resume Disk Quota"
-            description="Dynamic bounds reserve free space for SteamOS updates"
-            value={clampedSliderGiB}
-            min={minGiB}
-            max={maxGiB}
-            step={2}
-            showValue={true}
-            valueSuffix=" GiB"
-            onChange={(val) => void handleQuotaCommit(val)}
-          />
-        </PanelSectionRow>
-
-        <PanelSectionRow>
-          <DropdownItem
-            label="Snapshot Compression"
-            rgOptions={CODEC_OPTIONS}
-            selectedOption={config.compression}
-            onChange={(opt) => void handleCodecChange(String(opt.data))}
-          />
-        </PanelSectionRow>
-
-        <PanelSectionRow>
-          <ToggleField
-            label="Zero-Wait Background Compression"
-            description="Close the game immediately after dump and compress on NVMe in the background (~40% faster sleep)"
-            checked={bgCompressEnabled}
-            onChange={(v) => void handleBgCompressToggle(v)}
-          />
-        </PanelSectionRow>
-
-        <PanelSectionRow>
-          <ToggleField
-            label="Auto-Sleep Active Game on Resume"
-            description="Automatically put the running game to sleep when resuming another sleeping game"
-            checked={autoSwitchEnabled}
-            onChange={(v) => void handleAutoSwitchToggle(v)}
-          />
-        </PanelSectionRow>
-
-        <PanelSectionRow>
-          <ToggleField
-            label="Auto-Discard Oldest When Full (LRU)"
-            description="Automatically evict the oldest suspended game when NVMe quota is full (off = prompt first)"
-            checked={autoLruEnabled}
-            onChange={(v) => void handleAutoLruToggle(v)}
-          />
-        </PanelSectionRow>
-
-        <PanelSectionRow>
-          <ToggleField
-            label="Auto-Suspend on Shutdown & Critical Battery"
-            description={
-              health?.battery?.has_battery
-                ? `Auto-sleep active games before power-off or <=${config.critical_battery_pct ?? 5}% battery (now ${health.battery.capacity_pct}% ${health.battery.status})`
-                : "Install systemd user hook to auto-sleep active games before shutdown or reboot"
-            }
-            checked={powerAutoSuspendEnabled}
-            onChange={(v) => void handlePowerAutoSuspendToggle(v)}
-          />
-        </PanelSectionRow>
-
-        <PanelSectionRow>
-          <ToggleField
-            label="Controller Quick-Suspend (L1 + R1 + View)"
-            description="Hold L1 + R1 + View (Select) for 0.4s in-game to suspend without opening Decky QAM"
-            checked={controllerChordEnabled}
-            onChange={(v) => void handleControllerChordToggle(v)}
-          />
-        </PanelSectionRow>
-
-        <PanelSectionRow>
           <ButtonItem
             layout="below"
-            disabled={benchmarking}
-            onClick={() => void handleDiskBenchmark()}
+            onClick={() => setSettingsExpanded((prev) => !prev)}
           >
-            {benchmarking ? "Testing NVMe Speed (64 MiB)…" : "Test Disk Speed (64 MiB)"}
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                width: "100%",
+              }}
+            >
+              <span style={{ display: "flex", alignItems: "center", gap: "6px" }}>
+                {settingsExpanded ? <FaChevronDown /> : <FaChevronRight />}
+                <FaWrench color="#93c5fd" />
+                {settingsExpanded ? "Hide Storage & Behavior Settings" : "Storage, Compression & Behavior"}
+              </span>
+            </div>
           </ButtonItem>
         </PanelSectionRow>
 
-        {bench && (
-          <PanelSectionRow>
-            <div style={{ width: "100%", fontSize: "11px", color: "#b8bcbf" }}>
-              <TimingRow label="Sequential Write" value={`${bench.write_mb_per_sec.toFixed(0)} MB/s`} />
-              <TimingRow label="Sequential Read" value={`${bench.read_mb_per_sec.toFixed(0)} MB/s`} />
-              <TimingRow
-                label="Est. 8 GiB Resume I/O"
-                value={`~${bench.est_8gb_resume_sec.toFixed(1)} s`}
-                highlight
+        {settingsExpanded && (
+          <>
+            <PanelSectionRow>
+              <SliderField
+                label="Quick Resume Disk Quota"
+                description={`Allowed ${minGiB}–${maxGiB} GiB (reserves space for SteamOS updates)`}
+                value={clampedSliderGiB}
+                min={minGiB}
+                max={maxGiB}
+                step={2}
+                showValue={true}
+                valueSuffix=" GiB"
+                onChange={(val) => void handleQuotaCommit(val)}
               />
-            </div>
-          </PanelSectionRow>
+            </PanelSectionRow>
+
+            <PanelSectionRow>
+              <DropdownItem
+                label="Snapshot Compression"
+                rgOptions={CODEC_OPTIONS}
+                selectedOption={config.compression}
+                onChange={(opt) => void handleCodecChange(String(opt.data))}
+              />
+            </PanelSectionRow>
+
+            <PanelSectionRow>
+              <ToggleField
+                label="Zero-Wait Background Compression"
+                description="Close the game immediately after dump and compress on NVMe in the background (~40% faster sleep)"
+                checked={bgCompressEnabled}
+                onChange={(v) => void handleBgCompressToggle(v)}
+              />
+            </PanelSectionRow>
+
+            <PanelSectionRow>
+              <ToggleField
+                label="Auto-Sleep Active Game on Resume"
+                description="Automatically put the running game to sleep when resuming another sleeping game"
+                checked={autoSwitchEnabled}
+                onChange={(v) => void handleAutoSwitchToggle(v)}
+              />
+            </PanelSectionRow>
+
+            <PanelSectionRow>
+              <ToggleField
+                label="Auto-Discard Oldest When Full (LRU)"
+                description="Automatically evict the oldest suspended game when NVMe quota is full (off = prompt first)"
+                checked={autoLruEnabled}
+                onChange={(v) => void handleAutoLruToggle(v)}
+              />
+            </PanelSectionRow>
+
+            <PanelSectionRow>
+              <ToggleField
+                label="Auto-Suspend on Shutdown & Critical Battery"
+                description={
+                  health?.battery?.has_battery
+                    ? `Auto-sleep active games before power-off or <=${config.critical_battery_pct ?? 5}% battery (now ${health.battery.capacity_pct}% ${health.battery.status})`
+                    : "Install systemd user hook to auto-sleep active games before shutdown or reboot"
+                }
+                checked={powerAutoSuspendEnabled}
+                onChange={(v) => void handlePowerAutoSuspendToggle(v)}
+              />
+            </PanelSectionRow>
+
+            <PanelSectionRow>
+              <ToggleField
+                label="Controller Quick-Suspend (L1 + R1 + View)"
+                description="Hold L1 + R1 + View (Select) for 0.4s in-game to suspend without opening Decky QAM"
+                checked={controllerChordEnabled}
+                onChange={(v) => void handleControllerChordToggle(v)}
+              />
+            </PanelSectionRow>
+
+            <PanelSectionRow>
+              <ButtonItem
+                layout="below"
+                disabled={benchmarking}
+                onClick={() => void handleDiskBenchmark()}
+              >
+                {benchmarking ? "Testing NVMe Speed (64 MiB)…" : "Test Disk Speed (64 MiB)"}
+              </ButtonItem>
+            </PanelSectionRow>
+
+            {bench && (
+              <PanelSectionRow>
+                <div style={{ width: "100%", fontSize: "11px", color: "#b8bcbf" }}>
+                  <TimingRow label="Sequential Write" value={`${bench.write_mb_per_sec.toFixed(0)} MB/s`} />
+                  <TimingRow label="Sequential Read" value={`${bench.read_mb_per_sec.toFixed(0)} MB/s`} />
+                  <TimingRow
+                    label="Est. 8 GiB Resume I/O"
+                    value={`~${bench.est_8gb_resume_sec.toFixed(1)} s`}
+                    highlight
+                  />
+                </div>
+              </PanelSectionRow>
+            )}
+          </>
         )}
       </PanelSection>
 

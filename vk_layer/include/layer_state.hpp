@@ -10,6 +10,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <string>
+#include <sys/mman.h>
 #include <unordered_map>
 #include <vector>
 
@@ -233,6 +234,16 @@ public:
         if (new_size > capacity_) {
             data_ = std::make_unique_for_overwrite<uint8_t[]>(new_size);
             capacity_ = new_size;
+#ifdef MADV_HUGEPAGE
+            if (new_size >= (2ull * 1024ull * 1024ull)) {
+                constexpr uintptr_t kPageMask = ~static_cast<uintptr_t>(4095u);
+                uintptr_t start = (reinterpret_cast<uintptr_t>(data_.get()) + 4095u) & kPageMask;
+                uintptr_t end = (reinterpret_cast<uintptr_t>(data_.get()) + new_size) & kPageMask;
+                if (end > start) {
+                    madvise(reinterpret_cast<void*>(start), static_cast<size_t>(end - start), MADV_HUGEPAGE);
+                }
+            }
+#endif
         }
         size_ = new_size;
     }

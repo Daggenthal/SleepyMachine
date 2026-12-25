@@ -658,9 +658,9 @@ function syncPlayButtonLabelInDoc(doc: Document, targetLabel: string | null): HT
 }
 
 /**
- * Render a compact, clickable thaw-time estimate pill button right next to Steam's Play/Resume
- * button so users see upfront whether a suspended game is a quick (~2-4s) or heavy-VRAM
- * (~15-35s) restore before clicking Play.
+ * Render a clean, background-free thaw-time hint right below Steam's Play/Resume button
+ * so users see upfront whether a suspended game is a quick (~2-4s) or heavy-VRAM (~12-28s)
+ * restore — with zero grey connector box or button chrome attached to Steam's Play button.
  */
 function syncThawHintButtonInDoc(
   doc: Document,
@@ -691,84 +691,77 @@ function syncThawHintButtonInDoc(
     est.vram_bytes >= 1024 * 1024 * 1024 ? ` • ${formatBytes(est.vram_bytes)} VRAM` : "";
   const label =
     isRes && prog?.active
-      ? `⚡ ${prog.progress_pct || 5}%${prog.eta_sec > 0.4 ? ` • ~${Math.ceil(prog.eta_sec)}s` : ""}`
+      ? `⚡ Resuming ${prog.progress_pct || 5}%${prog.eta_sec > 0.4 ? ` • ~${Math.ceil(prog.eta_sec)}s` : ""}`
       : isSusp && prog?.active
         ? `⏳ Saving ${prog.progress_pct || 5}%`
         : est.is_heavy
           ? `⏳ ~${est.min_sec}–${est.max_sec}s thaw${vramTag}`
           : `⚡ ~${est.min_sec}–${est.max_sec}s thaw`;
 
-  // Pick a horizontal flex host directly containing the Play button so the pill sits cleanly
-  // right next to Play without overlapping Play Time / Last Played metadata!
-  let host: HTMLElement | null = playBtn.parentElement;
-  let useInlineFlex = false;
-  for (let cur: HTMLElement | null = playBtn.parentElement, depth = 0; cur && depth < 3; cur = cur.parentElement, depth++) {
-    const cs = doc.defaultView?.getComputedStyle(cur);
-    if (cs && (cs.display === "flex" || cs.display === "inline-flex") && !cs.flexDirection.startsWith("column")) {
-      host = cur;
-      useInlineFlex = true;
-      break;
-    }
-  }
+  // Anchor outside Steam's `appactionbutton_` wrapper so Steam's button group styling NEVER
+  // renders a grey connector background between Play and our hint!
+  const host =
+    doc.querySelector<HTMLElement>('[class*="appdetailsplaysection_"]') ||
+    playBtn.closest<HTMLElement>('[class*="appdetails_Container"]') ||
+    doc.body;
   if (!host) {
     existing.forEach((el) => el.remove());
     return;
   }
 
-  let pill = host.querySelector<HTMLButtonElement>(`[data-sqr-thaw-pill="${session.app_id}"]`);
+  const isBodyFallback = host === doc.body;
+  const btnRect = playBtn.getBoundingClientRect();
+  if (btnRect.width <= 0 || btnRect.height <= 0) {
+    existing.forEach((el) => el.remove());
+    return;
+  }
+  const hostRect = isBodyFallback
+    ? { left: 0, top: 0 }
+    : host.getBoundingClientRect();
+
+  let pill = host.querySelector<HTMLDivElement>(`[data-sqr-thaw-pill="${session.app_id}"]`);
   if (!pill) {
     existing.forEach((el) => el.remove());
-    pill = doc.createElement("button");
-    pill.type = "button";
-    pill.tabIndex = -1;
-    pill.dataset.sqrThawPill = session.app_id;
-    Object.assign(pill.style, {
-      display: "inline-flex",
-      alignItems: "center",
-      gap: "5px",
-      padding: "0 11px",
-      height: "32px",
-      borderRadius: "6px",
-      fontSize: "11.5px",
-      fontWeight: "700",
-      letterSpacing: "0.01em",
-      whiteSpace: "nowrap",
-      flexShrink: "0",
-      cursor: "pointer",
-      pointerEvents: "auto",
-      boxShadow: "0 2px 8px rgba(0, 0, 0, 0.35)",
-      backdropFilter: "blur(4px)",
-      transition: "background 0.2s ease, border-color 0.2s ease",
-    });
-    if (useInlineFlex) {
-      pill.style.marginLeft = "10px";
-      pill.style.alignSelf = "center";
-      // Insert immediately after the Play button's direct child inside `host`
-      let playAnchor: HTMLElement | null = playBtn;
-      while (playAnchor && playAnchor.parentElement !== host) {
-        playAnchor = playAnchor.parentElement;
-      }
-      if (playAnchor && playAnchor.nextSibling) {
-        host.insertBefore(pill, playAnchor.nextSibling);
-      } else {
-        host.appendChild(pill);
-      }
-    } else {
+    if (!isBodyFallback) {
       const cs = doc.defaultView?.getComputedStyle(host);
       if (cs && cs.position === "static") {
         host.style.position = "relative";
       }
-      const btnRect = playBtn.getBoundingClientRect();
-      const hostRect = host.getBoundingClientRect();
-      pill.style.position = "absolute";
-      pill.style.left = `${Math.max(0, Math.round(btnRect.left - hostRect.left))}px`;
-      pill.style.top = `${Math.round(btnRect.top - hostRect.top - 36)}px`;
-      pill.style.zIndex = "55";
-      host.appendChild(pill);
     }
+    pill = doc.createElement("div");
+    pill.setAttribute("role", "note");
+    pill.dataset.sqrThawPill = session.app_id;
+    Object.assign(pill.style, {
+      position: isBodyFallback ? "fixed" : "absolute",
+      zIndex: "55",
+      display: "inline-flex",
+      alignItems: "center",
+      gap: "4px",
+      padding: "0",
+      margin: "0",
+      background: "transparent",
+      backgroundColor: "transparent",
+      border: "none",
+      boxShadow: "none",
+      outline: "none",
+      fontSize: "11.5px",
+      fontWeight: "600",
+      lineHeight: "1.2",
+      letterSpacing: "0.01em",
+      whiteSpace: "nowrap",
+      cursor: "pointer",
+      pointerEvents: "auto",
+      userSelect: "none",
+      textShadow: "0 1px 4px rgba(0, 0, 0, 0.90)",
+    });
+    host.appendChild(pill);
   }
 
-  // Update click handler with latest snapshot numbers so tapping shows a full breakdown toast
+  // Position cleanly right beneath the Play/Resume button with zero grey background or overlap
+  pill.style.left = `${Math.max(0, Math.round(btnRect.left - hostRect.left + 2))}px`;
+  pill.style.top = `${Math.round(btnRect.bottom - hostRect.top + 4)}px`;
+
+  // Clicking/tapping pops a breakdown toast with VRAM / state / thaw estimate details
   pill.onclick = (ev) => {
     ev.stopPropagation();
     ev.preventDefault();
@@ -794,19 +787,11 @@ function syncThawHintButtonInDoc(
   if (pill.textContent !== label) {
     pill.textContent = label;
   }
-  if (isRes) {
-    pill.style.background = "rgba(2, 132, 199, 0.90)";
-    pill.style.border = "1px solid rgba(56, 189, 248, 0.85)";
-    pill.style.color = "#f0f9ff";
-  } else if (isSusp || est.is_heavy) {
-    pill.style.background = "rgba(180, 83, 9, 0.88)";
-    pill.style.border = "1px solid rgba(251, 191, 36, 0.85)";
-    pill.style.color = "#fef3c7";
-  } else {
-    pill.style.background = "rgba(17, 29, 45, 0.90)";
-    pill.style.border = "1px solid rgba(103, 193, 245, 0.70)";
-    pill.style.color = "#e0f2fe";
-  }
+  pill.style.color = isRes
+    ? "#7dd3fc"
+    : isSusp || est.is_heavy
+      ? "#fde68a"
+      : "#93c5fd";
 }
 
 /**

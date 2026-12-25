@@ -1,13 +1,39 @@
 # SleepyMachine — Session Progress & Pickup Guide
 
-**Last Updated:** 2026-12-25 10:50 CST  
+**Last Updated:** 2026-12-25 11:50 CST  
 **Repository:** `https://github.com/Daggenthal/SleepyMachine`  
 **Workspace:** `/home/deck/Documents/SleepyMachine`  
 **Target Hardware:** Valve Steam Machine (RADV NAVI33, 8 GiB VRAM + 16 GiB RAM, Micron 2500 512 GB NVMe, Linux 7.3.9-valve1, 4K `3840×2160` 240 Hz Wayland/KWin + Xwayland `:0` / Gamescope `:1`). Secondary target: Steam Deck (16 GiB unified APU + optional non-Express MicroSD).
 
 ---
 
-## Latest Update (2026-12-25 10:50 CST) — Fix Long-Sleep PulseAudio `memblock.c:236` Crash (`34.8 MB` Backlog) & D-Bus Signal Floods
+## Latest Update (2026-12-25 11:50 CST) — Freeze/Thaw Speed Optimizations, Transparent Steam Thaw Hint, & QAM UI/QoL Polish
+
+### Performance Optimizations (Faster Freezes, Thaws, & Regaining Control):
+1. **Transparent Hugepages (`MADV_HUGEPAGE`) for VRAM Backup Buffers (`vk_layer/include/layer_state.hpp`):**
+   - Advises `MADV_HUGEPAGE` on `RawByteBuffer` allocations `>= 2 MiB` so multi-gigabyte VRAM backups (e.g. `RS:Dragonwilds` 4.37 GiB) incur 512× fewer page faults during FREEZE allocation and CRIU dump/restore.
+2. **4-Thread Parallel VRAM Copy + 2-Wave Parallel Pipeline Recreation (`vk_layer/src/vram_eviction.cpp`):**
+   - Added 4-thread `parallel_memcpy()` for `>= 16 MiB` staging chunks in `evict_device_local_allocation()` (FREEZE) and `upload_device_local_allocation()` (THAW) to remove single-core page-fault bottlenecks on PCIe DMA readback/upload.
+   - Parallelized THAW Step 15 pipeline recreation (previously `985.2 ms` single-threaded for `2,379` pipelines on `RS:Dragonwilds`) across up to 8 worker threads in two dependency-safe waves (Wave 1: standalone graphics, compute, and GPL library pipelines; Wave 2: linked GPL pipelines referencing Wave 1 handles).
+3. **Parallel Multi-Process FREEZE/THAW & Concurrent `meta.tar` Extraction (`criu_session.py`, `snapshot_store.py`):**
+   - Overlaps `FREEZE` and `THAW` IPC commands across sibling Vulkan processes (`ThreadPoolExecutor`) so helper processes (`xalia.exe`, `explorer.exe`) don't stall returning window focus & control.
+   - Extracts `meta.tar` concurrently with large compressed `.zst`/`.lz4` memory blobs in `decompress_images_bundle()`.
+4. **Instant Non-Blocking Post-Resume Slot Cleanup (`snapshot_store.py`, `criu_session.py`):**
+   - Added `SnapshotStore.discard_slot(..., background=True)` (atomic rename to `.trash-*` + background daemon `rmtree`, hidden from `list_slots()`) and async raw-image cleanup so deleting 3–8 GiB after resume returns control immediately.
+
+### UI Polish & QoL (`decky_plugin/src/steamPatches.tsx`, `decky_plugin/src/index.tsx`):
+1. **Fixed Steam Game Details Thaw-Time Hint Styling:**
+   - Replaced the `<button>` inside Steam's `appactionbutton_` wrapper (which inherited Steam's grey pill/connector styling) with a completely transparent `<div role="note">` (`background: transparent; border: none; box-shadow: none;`) anchored in `[class*="appdetailsplaysection_"]` directly beneath Play/Resume — zero background or visual connector, while still clickable for the detailed breakdown toast.
+2. **Collapsed-by-Default "Recent Games (Quick Toggle)" in QAM:**
+   - Lazy-loads on expand and lists only the top 5 recently played supported games (sorted by `last_played`) with 1-tap ON/OFF toggles using the full verified launch-option & rollback flow.
+3. **Cleaner QAM Layout & QoL:**
+   - Added a compact top 3-pill **Live Status Strip** (`NVMe Pool`, clickable `Sleeping` count, `GPU / Fan` temp + RPM).
+   - Added a 1-tap **Suspend All Running** button when multiple games are running.
+   - Made **Storage, Compression & Behavior Settings** collapsible (collapsed by default while keeping the compact NVMe usage bar always visible).
+
+---
+
+## Earlier Update (2026-12-25 10:50 CST) — Fix Long-Sleep PulseAudio `memblock.c:236` Crash (`34.8 MB` Backlog) & D-Bus Signal Floods
 
 ### Root Cause Proven (from `SleepyMachine-Report-20261225-103947.txt`):
 - After `RS:Dragonwilds` slept for **77 minutes** (`09:21:55`–`10:39:22`) on the same boot while other games ran, `THAW` completed cleanly (`2.27s`, `246+665+427` torn-frame queries completed), and then `GameThread` aborted 3 seconds later with:

@@ -22,6 +22,37 @@ namespace {
 
 constexpr VkDeviceSize kMaxStagingChunkBytes = 64ull * 1024ull * 1024ull; // 64 MiB per async DMA slot
 
+// Parallelize large (>= 16 MiB) host RAM <-> staging buffer copies across up to 4 threads
+// so single-core 4 KiB/2 MiB page-faulting never bottlenecks PCIe DMA readback/upload.
+void parallel_memcpy(void* dst, const void* src, size_t bytes) {
+    if (bytes < (16ull * 1024ull * 1024ull)) {
+        std::memcpy(dst, src, bytes);
+        return;
+    }
+    const unsigned hw = std::thread::hardware_concurrency();
+    const size_t nthreads = std::min<size_t>(4, hw > 1 ? hw : 1);
+    if (nthreads <= 1) {
+        std::memcpy(dst, src, bytes);
+        return;
+    }
+    auto* d = static_cast<uint8_t*>(dst);
+    const auto* s = static_cast<const uint8_t*>(src);
+    const size_t stripe = ((bytes / nthreads) + 4095u) & ~static_cast<size_t>(4095u);
+    std::vector<std::thread> workers;
+    workers.reserve(nthreads - 1);
+    for (size_t t = 1; t < nthreads; ++t) {
+        const size_t off = t * stripe;
+        if (off >= bytes) break;
+        const size_t len = (t + 1 == nthreads) ? (bytes - off) : std::min(stripe, bytes - off);
+        workers.emplace_back([d, s, off, len]() { std::memcpy(d + off, s + off, len); });
+    }
+    const size_t main_len = std::min(stripe, bytes);
+    std::memcpy(d, s, main_len);
+    for (auto& w : workers) {
+        w.join();
+    }
+}
+
 // Lightweight one-shot progress reporter for live UI speed / % / ETA during VRAM FREEZE & THAW.
 // Opens, writes a single JSON line, and closes immediately (zero lingering FDs for CRIU).
 void write_vram_progress(
@@ -1255,7 +1286,7 @@ sqr_ipc_status_t VramEvictionController::evict_device_local_allocation(
             range.size = VK_WHOLE_SIZE;
             dev.dispatch.InvalidateMappedMemoryRanges(dev.real_device, 1, &range);
         }
-        std::memcpy(
+        parallel_memcpy(
             rec.host_backup.data() + pending[s].offset,
             slot.mapped_ptr,
             static_cast<size_t>(pending[s].size));
@@ -2155,7 +2186,7 @@ sqr_ipc_status_t VramEvictionController::upload_device_local_allocation(
         }
 
         VkDeviceSize chunk = std::min(copy_total - offset, staging.staging_size);
-        std::memcpy(slot.mapped_ptr, rec.host_backup.data() + offset, static_cast<size_t>(chunk));
+        parallel_memcpy(slot.mapped_ptr, rec.host_backup.data() + offset, static_cast<size_t>(chunk));
 
         if (!staging.is_host_coherent && dev.dispatch.FlushMappedMemoryRanges) {
             VkMappedMemoryRange range{};
@@ -3097,24 +3128,33 @@ sqr_ipc_status_t VramEvictionController::restore_device(
         if (res != VK_SUCCESS) return SQR_STATUS_ERR_VULKAN;
     }
 
-    // 15. Recreate Graphics & Compute VkPipelines in monotonic creation order (GPL libraries first)
+    // 15. Recreate Graphics & Compute VkPipelines in parallel waves (Wave 1: independent
+    //     pipelines + GPL libraries; Wave 2: GPL-linked pipelines referencing Wave 1 handles).
+    //     VkDevice / VkPipelineCache / vkCreate*Pipelines are thread-safe per the Vulkan spec.
     SQR_LOG_INFO("THAW: restore_device step 15 (pipelines=%zu, pcaches=%zu, rps=%zu, fbs=%zu, dsls=%zu, playouts=%zu)...",
                  dev.pipelines.size(), dev.pipeline_caches.size(), dev.render_passes.size(), dev.framebuffers.size(),
                  dev.descriptor_set_layouts.size(), dev.pipeline_layouts.size());
     const auto t_step15_start = std::chrono::steady_clock::now();
-    size_t recreated_graphics = 0;
-    size_t recreated_compute = 0;
-    size_t recreated_mod_id = 0;
-    std::vector<VkPipeline> ordered_pipes;
-    ordered_pipes.reserve(dev.pipelines.size());
-    for (const auto& [k, _] : dev.pipelines) {
-        ordered_pipes.push_back(k);
+    std::atomic<size_t> recreated_graphics{0};
+    std::atomic<size_t> recreated_compute{0};
+    std::atomic<size_t> recreated_mod_id{0};
+    std::vector<VkPipeline> wave1_pipes;
+    std::vector<VkPipeline> wave2_pipes;
+    wave1_pipes.reserve(dev.pipelines.size());
+    for (const auto& [k, prec] : dev.pipelines) {
+        if (prec.library_pipelines.empty()) {
+            wave1_pipes.push_back(k);
+        } else {
+            wave2_pipes.push_back(k);
+        }
     }
-    std::sort(ordered_pipes.begin(), ordered_pipes.end(), [](VkPipeline a, VkPipeline b) {
+    auto ptr_less = [](VkPipeline a, VkPipeline b) {
         return reinterpret_cast<uintptr_t>(a) < reinterpret_cast<uintptr_t>(b);
-    });
+    };
+    std::sort(wave1_pipes.begin(), wave1_pipes.end(), ptr_less);
+    std::sort(wave2_pipes.begin(), wave2_pipes.end(), ptr_less);
 
-    for (VkPipeline pipe_key : ordered_pipes) {
+    auto recreate_one_pipeline = [&](VkPipeline pipe_key) -> sqr_ipc_status_t {
         auto& prec = dev.pipelines.at(pipe_key);
         std::vector<VkPipelineShaderStageCreateInfo> stages(prec.stages.size());
         std::vector<VkSpecializationInfo> spec_infos(prec.stages.size());
@@ -3122,6 +3162,7 @@ sqr_ipc_status_t VramEvictionController::restore_device(
         std::vector<VkPipelineShaderStageRequiredSubgroupSizeCreateInfo> subgrp_infos(prec.stages.size());
         std::vector<VkShaderModule> temp_shader_modules;
         bool uses_module_identifier = false;
+        VkResult local_res = VK_SUCCESS;
         for (size_t i = 0; i < prec.stages.size(); ++i) {
             const auto& sr = prec.stages[i];
             stages[i].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -3137,8 +3178,8 @@ sqr_ipc_status_t VramEvictionController::restore_device(
                 smci.codeSize = sr.spirv_code->size() * sizeof(uint32_t);
                 smci.pCode = sr.spirv_code->data();
                 VkShaderModule tmp_mod = VK_NULL_HANDLE;
-                res = dev.dispatch.CreateShaderModule(new_dev, &smci, nullptr, &tmp_mod);
-                if (res != VK_SUCCESS) {
+                local_res = dev.dispatch.CreateShaderModule(new_dev, &smci, nullptr, &tmp_mod);
+                if (local_res != VK_SUCCESS) {
                     for (auto m : temp_shader_modules) dev.dispatch.DestroyShaderModule(new_dev, m, nullptr);
                     return SQR_STATUS_ERR_VULKAN;
                 }
@@ -3202,28 +3243,28 @@ sqr_ipc_status_t VramEvictionController::restore_device(
                 cpci.pNext = &cflags2;
             }
             prec.real_handle = VK_NULL_HANDLE;
-            res = dev.dispatch.CreateComputePipelines(new_dev, real_cache, 1, &cpci, nullptr, &prec.real_handle);
-            if ((res != VK_SUCCESS || prec.real_handle == VK_NULL_HANDLE) && uses_module_identifier) {
+            local_res = dev.dispatch.CreateComputePipelines(new_dev, real_cache, 1, &cpci, nullptr, &prec.real_handle);
+            if ((local_res != VK_SUCCESS || prec.real_handle == VK_NULL_HANDLE) && uses_module_identifier) {
                 for (const auto& [_, pcrec] : dev.pipeline_caches) {
                     if (pcrec.real_handle != VK_NULL_HANDLE && pcrec.real_handle != real_cache) {
                         prec.real_handle = VK_NULL_HANDLE;
-                        res = dev.dispatch.CreateComputePipelines(
+                        local_res = dev.dispatch.CreateComputePipelines(
                             new_dev, pcrec.real_handle, 1, &cpci, nullptr, &prec.real_handle);
-                        if (res == VK_SUCCESS && prec.real_handle != VK_NULL_HANDLE) break;
+                        if (local_res == VK_SUCCESS && prec.real_handle != VK_NULL_HANDLE) break;
                     }
                 }
             }
             for (auto m : temp_shader_modules) {
                 dev.dispatch.DestroyShaderModule(new_dev, m, nullptr);
             }
-            if (res != VK_SUCCESS || prec.real_handle == VK_NULL_HANDLE) {
+            if (local_res != VK_SUCCESS || prec.real_handle == VK_NULL_HANDLE) {
                 SQR_LOG_ERROR("THAW: vkCreateComputePipelines failed (VkResult=%d, mod_id=%d, cache=%p)",
-                              static_cast<int>(res), uses_module_identifier ? 1 : 0, static_cast<void*>(real_cache));
+                              static_cast<int>(local_res), uses_module_identifier ? 1 : 0, static_cast<void*>(real_cache));
                 return SQR_STATUS_ERR_VULKAN;
             }
-            ++recreated_compute;
-            if (uses_module_identifier) ++recreated_mod_id;
-            continue;
+            recreated_compute.fetch_add(1, std::memory_order_relaxed);
+            if (uses_module_identifier) recreated_mod_id.fetch_add(1, std::memory_order_relaxed);
+            return SQR_STATUS_OK;
         }
 
         VkPipelineVertexInputStateCreateInfo vi{};
@@ -3341,29 +3382,71 @@ sqr_ipc_status_t VramEvictionController::restore_device(
         }
 
         prec.real_handle = VK_NULL_HANDLE;
-        res = dev.dispatch.CreateGraphicsPipelines(new_dev, real_cache, 1, &gpci, nullptr, &prec.real_handle);
-        if ((res != VK_SUCCESS || prec.real_handle == VK_NULL_HANDLE) && uses_module_identifier) {
+        local_res = dev.dispatch.CreateGraphicsPipelines(new_dev, real_cache, 1, &gpci, nullptr, &prec.real_handle);
+        if ((local_res != VK_SUCCESS || prec.real_handle == VK_NULL_HANDLE) && uses_module_identifier) {
             for (const auto& [_, pcrec] : dev.pipeline_caches) {
                 if (pcrec.real_handle != VK_NULL_HANDLE && pcrec.real_handle != real_cache) {
                     prec.real_handle = VK_NULL_HANDLE;
-                    res = dev.dispatch.CreateGraphicsPipelines(
+                    local_res = dev.dispatch.CreateGraphicsPipelines(
                         new_dev, pcrec.real_handle, 1, &gpci, nullptr, &prec.real_handle);
-                    if (res == VK_SUCCESS && prec.real_handle != VK_NULL_HANDLE) break;
+                    if (local_res == VK_SUCCESS && prec.real_handle != VK_NULL_HANDLE) break;
                 }
             }
         }
         for (auto m : temp_shader_modules) {
             dev.dispatch.DestroyShaderModule(new_dev, m, nullptr);
         }
-        if (res != VK_SUCCESS || prec.real_handle == VK_NULL_HANDLE) {
+        if (local_res != VK_SUCCESS || prec.real_handle == VK_NULL_HANDLE) {
             SQR_LOG_ERROR(
                 "THAW: vkCreateGraphicsPipelines failed (VkResult=%d, mod_id=%d, stages=%zu, libs=%zu, gpl=0x%x, cache=%p)",
-                static_cast<int>(res), uses_module_identifier ? 1 : 0, stages.size(), prec.library_pipelines.size(),
+                static_cast<int>(local_res), uses_module_identifier ? 1 : 0, stages.size(), prec.library_pipelines.size(),
                 static_cast<unsigned>(prec.gpl_flags), static_cast<void*>(real_cache));
             return SQR_STATUS_ERR_VULKAN;
         }
-        ++recreated_graphics;
-        if (uses_module_identifier) ++recreated_mod_id;
+        recreated_graphics.fetch_add(1, std::memory_order_relaxed);
+        if (uses_module_identifier) recreated_mod_id.fetch_add(1, std::memory_order_relaxed);
+        return SQR_STATUS_OK;
+    };
+
+    const unsigned hw_threads = std::thread::hardware_concurrency();
+    const size_t max_pipe_workers = std::min<size_t>(8, hw_threads > 1 ? hw_threads : 1);
+    auto run_pipeline_wave = [&](const std::vector<VkPipeline>& wave) -> sqr_ipc_status_t {
+        if (wave.empty()) return SQR_STATUS_OK;
+        if (wave.size() < 16 || max_pipe_workers <= 1) {
+            for (VkPipeline pk : wave) {
+                sqr_ipc_status_t st = recreate_one_pipeline(pk);
+                if (st != SQR_STATUS_OK) return st;
+            }
+            return SQR_STATUS_OK;
+        }
+        std::atomic<size_t> next_idx{0};
+        std::atomic<int> failed{0};
+        const size_t nworkers = std::min(max_pipe_workers, wave.size());
+        std::vector<std::thread> workers;
+        workers.reserve(nworkers);
+        for (size_t w = 0; w < nworkers; ++w) {
+            workers.emplace_back([&]() {
+                while (failed.load(std::memory_order_relaxed) == 0) {
+                    const size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+                    if (idx >= wave.size()) break;
+                    if (recreate_one_pipeline(wave[idx]) != SQR_STATUS_OK) {
+                        failed.store(1, std::memory_order_relaxed);
+                        break;
+                    }
+                }
+            });
+        }
+        for (auto& t : workers) {
+            t.join();
+        }
+        return (failed.load(std::memory_order_relaxed) == 0) ? SQR_STATUS_OK : SQR_STATUS_ERR_VULKAN;
+    };
+
+    if (run_pipeline_wave(wave1_pipes) != SQR_STATUS_OK) {
+        return SQR_STATUS_ERR_VULKAN;
+    }
+    if (run_pipeline_wave(wave2_pipes) != SQR_STATUS_OK) {
+        return SQR_STATUS_ERR_VULKAN;
     }
 
     // Release temporary pipeline cache CPU snapshots now that Step 15 succeeded
@@ -3373,8 +3456,9 @@ sqr_ipc_status_t VramEvictionController::restore_device(
     }
     const double step15_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_step15_start).count();
-    SQR_LOG_INFO("THAW: step 15 complete (%zu graphics, %zu compute, %zu via module_identifier) in %.1f ms",
-                 recreated_graphics, recreated_compute, recreated_mod_id, step15_ms);
+    SQR_LOG_INFO("THAW: step 15 complete (%zu graphics, %zu compute, %zu via module_identifier, threads=%zu) in %.1f ms",
+                 recreated_graphics.load(), recreated_compute.load(), recreated_mod_id.load(),
+                 max_pipe_workers, step15_ms);
 
     SQR_LOG_INFO("THAW: restore_device step 16-18 (dpools=%zu dsets=%zu utmpl=%zu pdata=%zu cpools=%zu cbufs=%zu fences=%zu sems=%zu qpools=%zu events=%zu)...",
                  dev.descriptor_pools.size(), dev.descriptor_sets.size(),

@@ -2710,6 +2710,67 @@ class TestColdBootRebootRecovery(unittest.TestCase):
                 db_prx.stop()
                 db_srv.close()
 
+    def test_background_slot_discard_parallel_optimizations_and_transparent_thaw_pill(self) -> None:
+        """Verify performance optimizations and UI fixes:
+        1. SnapshotStore.discard_slot(..., background=True) immediately hides the slot from
+           list_slots() and deletes its renamed .trash-* directory asynchronously.
+        2. vk_layer includes MADV_HUGEPAGE backing, 4-thread parallel_memcpy, and 2-wave
+           parallel pipeline recreation on THAW.
+        3. criu_session parallelizes multi-process FREEZE/THAW and uses background discard.
+        4. steamPatches renders the Steam Play-button thaw hint as a background-free note
+           outside appactionbutton_ (no grey connecting box).
+        """
+        from quick_resume_daemon.snapshot_store import SnapshotStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = SnapshotStore(root)
+            slot_id = "slot-bg-discard-test"
+            store.register_slot(
+                slot_id=slot_id,
+                app_id="1374490",
+                title="RSDragonwilds",
+                pid=12345,
+                size_bytes=4096,
+            )
+            slot_dir = store.root_dir / slot_id
+            (slot_dir / "payload.bin").write_bytes(b"0" * 4096)
+            self.assertEqual(len(store.list_slots()), 1)
+
+            store.discard_slot(slot_id, background=True)
+            # Slot must disappear immediately from list_slots() and its directory!
+            self.assertFalse(slot_dir.exists())
+            self.assertEqual(store.list_slots(), [])
+            # Background reaper thread removes the .trash-* directory shortly after
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and any(p.name.startswith(".trash-") for p in root.iterdir()):
+                time.sleep(0.02)
+            self.assertFalse(any(p.name.startswith(".trash-") for p in root.iterdir()))
+
+        repo = Path(__file__).resolve().parents[1]
+        layer_hdr = (repo / "vk_layer" / "include" / "layer_state.hpp").read_text(encoding="utf-8")
+        evict_src = (repo / "vk_layer" / "src" / "vram_eviction.cpp").read_text(encoding="utf-8")
+        criu_src = (repo / "daemon" / "src" / "quick_resume_daemon" / "criu_session.py").read_text(encoding="utf-8")
+        snap_src = (repo / "daemon" / "src" / "quick_resume_daemon" / "snapshot_store.py").read_text(encoding="utf-8")
+        patches_src = (repo / "decky_plugin" / "src" / "steamPatches.tsx").read_text(encoding="utf-8")
+        qam_src = (repo / "decky_plugin" / "src" / "index.tsx").read_text(encoding="utf-8")
+
+        self.assertIn("MADV_HUGEPAGE", layer_hdr)
+        self.assertIn("parallel_memcpy", evict_src)
+        self.assertIn("wave1_pipes", evict_src)
+        self.assertIn("wave2_pipes", evict_src)
+        self.assertIn("ThreadPoolExecutor", criu_src)
+        self.assertIn("background=True", criu_src)
+        self.assertIn("pool.submit(_extract_meta)", snap_src)
+
+        # Thaw hint must be transparent & outside appactionbutton_ (no grey connecting box)
+        self.assertIn('background: "transparent"', patches_src)
+        self.assertIn('border: "none"', patches_src)
+        self.assertIn('role", "note"', patches_src)
+        # Collapsed-by-default Recent Games quick-toggle & Suspend All in QAM
+        self.assertIn("Recent Games", qam_src)
+        self.assertIn("Suspend All Running", qam_src)
+
 
 if __name__ == "__main__":
     unittest.main()

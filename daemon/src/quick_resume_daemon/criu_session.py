@@ -2558,49 +2558,59 @@ class CriuGameSession:
             compression_codec=eff_codec_plan,
         )
 
-        # 2. FREEZE ALL live Vulkan layer processes in this session (e.g. Proton helper + game .exe)
+        # 2. FREEZE ALL live Vulkan layer processes in parallel (e.g. Proton helpers + game .exe)
+        from concurrent.futures import ThreadPoolExecutor
+
         t_freeze0 = time.perf_counter()
         frozen_sockets: List[Path] = []
         vram_evicted = 0
         primary_presents = 0
-        for sock_path, _ls in live_layers:
-            c = LayerIpcClient(sock_path, timeout_seconds=45.0)
-            try:
-                fr = c.freeze()
-            except OSError as exc:
-                for fs in frozen_sockets:
-                    try:
-                        LayerIpcClient(fs, timeout_seconds=30.0).thaw()
-                    except OSError:
-                        pass
-                self._set_progress(active=False, stage="failed", stage_label="Suspend failed during GPU save")
-                self.state = "RUNNING"
-                return SuspendOutcome(ok=False, message=f"Layer FREEZE IPC failed on {sock_path.name}: {exc}")
 
+        def _freeze_one(sp: Path) -> Tuple[Path, Any, Optional[str]]:
+            c = LayerIpcClient(sp, timeout_seconds=45.0)
+            try:
+                fr_resp = c.freeze()
+                return (sp, fr_resp, None)
+            except OSError as exc:
+                return (sp, None, str(exc))
+
+        if len(live_layers) > 1:
+            with ThreadPoolExecutor(max_workers=min(4, len(live_layers))) as pool:
+                freeze_results = list(pool.map(lambda pair: _freeze_one(pair[0]), live_layers))
+        else:
+            freeze_results = [_freeze_one(live_layers[0][0])]
+
+        freeze_err: Optional[str] = None
+        for sock_path, fr, err_s in freeze_results:
+            if err_s is not None:
+                if freeze_err is None:
+                    freeze_err = f"Layer FREEZE IPC failed on {sock_path.name}: {err_s}"
+                continue
             if fr.status != IpcStatus.OK or fr.layer_status is None or fr.layer_status.open_drm_fds != 0:
                 try:
-                    c.abort_freeze()
+                    LayerIpcClient(sock_path, timeout_seconds=10.0).abort_freeze()
                 except OSError:
                     pass
-                for fs in frozen_sockets:
-                    try:
-                        LayerIpcClient(fs, timeout_seconds=30.0).thaw()
-                    except OSError:
-                        pass
-                self._set_progress(active=False, stage="failed", stage_label="Suspend failed during GPU save")
-                self.state = "RUNNING"
-                return SuspendOutcome(
-                    ok=False,
-                    message=(
+                if freeze_err is None:
+                    freeze_err = (
                         f"Layer FREEZE failed on {sock_path.name} "
                         f"(status={fr.status.name}, drm_fds={fr.layer_status.open_drm_fds if fr.layer_status else '?'})"
-                    ),
-                    timings=timings,
-                )
+                    )
+                continue
             frozen_sockets.append(sock_path)
             vram_evicted += fr.layer_status.evicted_host_bytes
             if sock_path == primary_sock:
                 primary_presents = fr.layer_status.present_count
+
+        if freeze_err is not None:
+            for fs in frozen_sockets:
+                try:
+                    LayerIpcClient(fs, timeout_seconds=30.0).thaw()
+                except OSError:
+                    pass
+            self._set_progress(active=False, stage="failed", stage_label="Suspend failed during GPU save")
+            self.state = "RUNNING"
+            return SuspendOutcome(ok=False, message=freeze_err, timings=timings)
 
         timings.freeze_ms = round((time.perf_counter() - t_freeze0) * 1000.0, 2)
         self._clear_vk_progress_file()
@@ -3741,12 +3751,24 @@ class CriuGameSession:
             self.state = "SUSPENDED"
             self._set_progress(active=False, stage="failed", stage_label="Resume failed during GPU restore")
 
-        for sock_path in thaw_targets:
-            c = LayerIpcClient(sock_path, timeout_seconds=45.0)
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _thaw_one(sp: Path) -> Tuple[Path, Any, Optional[str]]:
+            c = LayerIpcClient(sp, timeout_seconds=45.0)
             try:
-                resp = c.thaw()
+                return (sp, c.thaw(), None)
             except OSError as exc:
-                msg = f"Layer THAW IPC failed after restore on {sock_path.name}: {exc}"
+                return (sp, None, str(exc))
+
+        if len(thaw_targets) > 1:
+            with ThreadPoolExecutor(max_workers=min(4, len(thaw_targets))) as pool:
+                thaw_results = list(pool.map(_thaw_one, thaw_targets))
+        else:
+            thaw_results = [_thaw_one(thaw_targets[0])]
+
+        for sock_path, resp, err_s in thaw_results:
+            if err_s is not None:
+                msg = f"Layer THAW IPC failed after restore on {sock_path.name}: {err_s}"
                 _cleanup_failed_thaw(msg, failed_sock=sock_path)
                 return ResumeOutcome(
                     ok=False,
@@ -3842,9 +3864,20 @@ class CriuGameSession:
         elif store.config.verbose_logging:
             self._save_criu_log(images_dir, "restore")
         if cleanup_slot:
-            store.discard_slot(slot_id)
+            store.discard_slot(slot_id, background=True)
         elif images_dir.exists():
-            shutil.rmtree(images_dir, ignore_errors=True)
+            trash_imgs = images_dir.parent / f".trash-imgs-{int(time.time() * 1000)}"
+            try:
+                images_dir.rename(trash_imgs)
+                threading.Thread(
+                    target=shutil.rmtree,
+                    args=(trash_imgs,),
+                    kwargs={"ignore_errors": True},
+                    name=f"TrashImgs-{self.app_id}",
+                    daemon=True,
+                ).start()
+            except OSError:
+                shutil.rmtree(images_dir, ignore_errors=True)
 
         self.suspended_slot_id = None
         self.last_error = ""
