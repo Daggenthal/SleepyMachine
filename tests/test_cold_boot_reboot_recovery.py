@@ -2874,6 +2874,218 @@ class TestColdBootRebootRecovery(unittest.TestCase):
             self.assertTrue(any("AUDIO SILENCE DIAG" in ln for ln in logs), logs)
             self.assertTrue(any("diag" in c and "--pid" in c for c in runner.calls), runner.calls)
 
+    def test_pulse_proxy_auto_cork_on_pause_deferred_cold_uncork_and_negative_credit_guard(self) -> None:
+        """Exact regression for 20261225-133706 & 20261225-135242 Old School Rally silent audio
+        (`nz=0/203`–`0/204`):
+        1. `pause_for_checkpoint()` auto-corks active playback streams on upstream `pipewire-pulse`
+           so `read_index` freezes during sleep (preventing a 620KB `pulse_write_index_catchup`
+           burst on wake that drives libpulse's signed `s->requested_bytes` permanently `< 0`).
+        2. `resume_after_restore()` auto-uncorks them and cleanly swallows both proxy-internal
+           private-tag `REPLY` frames so the game never sees unexpected replies.
+        3. `cold_reconnect_from_state()` creates playback streams with `start_corked=True` and
+           defers uncorking until `resume_after_restore()` so Boot 2's `pipewire-pulse` never
+           runs dry during `criu restore` + `THAW`.
+        4. If a client catchup write (`pulse_write_index_catchup`) ever writes more bytes than
+           `est_requested_bytes`, the proxy immediately injects a compensatory `PA_COMMAND_REQUEST`
+           lifting `s->requested_bytes` back to 0 (and injects nothing during normal writes).
+        """
+        from quick_resume_daemon.pulse_protocol import (
+            PulseProtocolProxy,
+            _PA_CMD_AUTH,
+            _PA_CMD_CORK_PLAYBACK_STREAM,
+            _PA_CMD_CREATE_PLAYBACK_STREAM,
+            _PA_CMD_REPLY,
+            _PA_CMD_REQUEST,
+            _PA_CMD_SET_CLIENT_NAME,
+            _PA_PSTREAM_CTRL_CHANNEL,
+            _pack_pstream_frame,
+            _parse_create_stream_summary,
+            _parse_ctrl_header,
+            _read_one_pstream_frame_blocking,
+            _read_tag_u32,
+            _sanitize_create_stream_args,
+            _tag_arb,
+            _tag_bool,
+            _tag_u32,
+        )
+
+        # Verify `_sanitize_create_stream_args(..., force_start_corked=True)` sets item 5 -> '1'
+        raw_uncorked = (
+            b"a" + struct.pack(">BBI", 3, 2, 48000)
+            + b"m" + bytes([2, 1, 2])
+            + b"L" + struct.pack(">I", 42)
+            + b"talsa_output.hdmi\x00"
+            + b"L" + struct.pack(">I", 65536)
+            + b"0"  # start_corked = False
+        )
+        san_corked = _sanitize_create_stream_args(raw_uncorked, reset_device_name=True, force_start_corked=True)
+        self.assertTrue(_parse_create_stream_summary(san_corked).get("start_corked"))
+        self.assertIsNone(_parse_create_stream_summary(san_corked).get("sink_name"))
+
+        with tempfile.TemporaryDirectory(prefix="sqr-pa-cork-") as td:
+            td_p = Path(td)
+            up_sock_path = td_p / "up-pulse"
+            px_sock_path = td_p / "px-pulse"
+
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(up_sock_path))
+            srv.listen(4)
+            srv.settimeout(5.0)
+
+            server_cork_events: list[tuple[int, bool]] = []
+            server_seen_create_corked: list[bool] = []
+            stop_srv = threading.Event()
+
+            def _mock_pulse_server() -> None:
+                while not stop_srv.is_set():
+                    try:
+                        conn, _ = srv.accept()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+
+                    def _handle_conn(c: socket.socket) -> None:
+                        c.settimeout(0.5)
+                        try:
+                            while not stop_srv.is_set():
+                                try:
+                                    ch, _ohi, _olo, _fl, body = _read_one_pstream_frame_blocking(c, timeout=0.5)
+                                except socket.timeout:
+                                    continue
+                                except (ConnectionError, OSError):
+                                    break
+                                if ch != _PA_PSTREAM_CTRL_CHANNEL:
+                                    continue
+                                hdr = _parse_ctrl_header(body)
+                                if hdr is None:
+                                    continue
+                                cmd, tag = hdr
+                                if cmd == _PA_CMD_AUTH:
+                                    rep = _tag_u32(_PA_CMD_REPLY) + _tag_u32(tag) + _tag_u32(35)
+                                    c.sendall(_pack_pstream_frame(_PA_PSTREAM_CTRL_CHANNEL, rep))
+                                elif cmd == _PA_CMD_SET_CLIENT_NAME:
+                                    rep = _tag_u32(_PA_CMD_REPLY) + _tag_u32(tag) + _tag_u32(7)
+                                    c.sendall(_pack_pstream_frame(_PA_PSTREAM_CTRL_CHANNEL, rep))
+                                elif cmd == _PA_CMD_CREATE_PLAYBACK_STREAM:
+                                    server_seen_create_corked.append(
+                                        bool(_parse_create_stream_summary(body[10:]).get("start_corked"))
+                                    )
+                                    # Reply: ch=0, sidx=55, missing=16384
+                                    rep = (
+                                        _tag_u32(_PA_CMD_REPLY)
+                                        + _tag_u32(tag)
+                                        + _tag_u32(0)
+                                        + _tag_u32(55)
+                                        + _tag_u32(16384)
+                                    )
+                                    c.sendall(_pack_pstream_frame(_PA_PSTREAM_CTRL_CHANNEL, rep))
+                                elif cmd == _PA_CMD_CORK_PLAYBACK_STREAM:
+                                    cinfo = _read_tag_u32(body, 10)
+                                    if cinfo is not None and cinfo[1] < len(body):
+                                        server_cork_events.append((cinfo[0], body[cinfo[1]] == ord("1")))
+                                    rep = _tag_u32(_PA_CMD_REPLY) + _tag_u32(tag)
+                                    c.sendall(_pack_pstream_frame(_PA_PSTREAM_CTRL_CHANNEL, rep))
+                        finally:
+                            c.close()
+
+                    threading.Thread(target=_handle_conn, args=(conn,), daemon=True).start()
+
+            srv_th = threading.Thread(target=_mock_pulse_server, daemon=True)
+            srv_th.start()
+
+            proxy = PulseProtocolProxy(upstream_path=up_sock_path, listen_path=px_sock_path)
+            proxy.start()
+            cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            cli.settimeout(3.0)
+            try:
+                cli.connect(str(px_sock_path))
+                # 1. Handshake + create uncorked playback stream (missing=16384)
+                cli.sendall(
+                    _pack_pstream_frame(
+                        _PA_PSTREAM_CTRL_CHANNEL,
+                        _tag_u32(_PA_CMD_AUTH) + _tag_u32(1) + _tag_u32(35) + _tag_arb(b"\x00" * 256),
+                    )
+                )
+                _read_one_pstream_frame_blocking(cli, timeout=2.0)
+
+                cli.sendall(
+                    _pack_pstream_frame(
+                        _PA_PSTREAM_CTRL_CHANNEL,
+                        _tag_u32(_PA_CMD_CREATE_PLAYBACK_STREAM) + _tag_u32(2) + raw_uncorked,
+                    )
+                )
+                _read_one_pstream_frame_blocking(cli, timeout=2.0)
+
+                # Normal write within credit (4096 <= 16384): must NOT inject synthetic REQUEST!
+                cli.sendall(_pack_pstream_frame(0, b"\x01" * 4096))
+                cli.settimeout(0.15)
+                with self.assertRaises(socket.timeout):
+                    cli.recv(64)
+
+                # Catchup write exceeding remaining 12288 credit (writes 20000 -> deficit=7712):
+                # proxy MUST immediately inject PA_COMMAND_REQUEST(ch=0, nbytes=7712)!
+                cli.settimeout(2.0)
+                cli.sendall(_pack_pstream_frame(0, b"\x00" * 20000))
+                rch, _, _, _, rbody = _read_one_pstream_frame_blocking(cli, timeout=2.0)
+                self.assertEqual(rch, _PA_PSTREAM_CTRL_CHANNEL)
+                rhdr = _parse_ctrl_header(rbody)
+                self.assertIsNotNone(rhdr)
+                self.assertEqual(rhdr[0], _PA_CMD_REQUEST)
+                cinfo = _read_tag_u32(rbody, 10)
+                ninfo = _read_tag_u32(rbody, cinfo[1])
+                self.assertEqual(cinfo[0], 0)
+                self.assertEqual(ninfo[0], 7712)
+
+                # 2. Same-boot pause_for_checkpoint() MUST auto-cork upstream playback stream!
+                proxy.pause_for_checkpoint()
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and (0, True) not in server_cork_events:
+                    time.sleep(0.02)
+                self.assertIn((0, True), server_cork_events)
+
+                # Exported state while paused MUST still show client's true state `corked=False`!
+                exported = proxy.export_state()
+                self.assertEqual(len(exported["channels"]), 1)
+                self.assertFalse(exported["channels"][0]["streams"][0]["corked"])
+
+                # 3. Same-boot resume_after_restore() MUST auto-uncork and swallow private REPLY!
+                proxy.resume_after_restore()
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and (0, False) not in server_cork_events:
+                    time.sleep(0.02)
+                self.assertIn((0, False), server_cork_events)
+
+                # Verify NO unexpected private-tag REPLY leaks to client!
+                cli.settimeout(0.2)
+                with self.assertRaises(socket.timeout):
+                    cli.recv(64)
+
+                # 4. Cold-boot reconnect MUST create stream corked & defer uncork until resume_after_restore!
+                server_cork_events.clear()
+                server_seen_create_corked.clear()
+                proxy2 = PulseProtocolProxy(upstream_path=up_sock_path, listen_path=td_p / "px-pulse-2")
+                proxy2.start()
+                try:
+                    rec = proxy2.cold_reconnect_from_state(exported)
+                    self.assertEqual(rec["streams"], 1)
+                    self.assertEqual(server_seen_create_corked, [True])
+                    # Stream MUST stay corked while waiting for criu restore!
+                    self.assertEqual(server_cork_events, [])
+                    # Uncork MUST happen on resume_after_restore()!
+                    proxy2.resume_after_restore()
+                    deadline = time.monotonic() + 2.0
+                    while time.monotonic() < deadline and (0, False) not in server_cork_events:
+                        time.sleep(0.02)
+                    self.assertIn((0, False), server_cork_events)
+                finally:
+                    proxy2.stop()
+            finally:
+                cli.close()
+                proxy.stop()
+                stop_srv.set()
+                srv.close()
+
 
 if __name__ == "__main__":
     unittest.main()

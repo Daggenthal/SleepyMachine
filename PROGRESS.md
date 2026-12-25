@@ -1,13 +1,37 @@
 # SleepyMachine — Session Progress & Pickup Guide
 
-**Last Updated:** 2026-12-25 13:50 CST  
+**Last Updated:** 2026-12-25 14:02 CST  
 **Repository:** `https://github.com/Daggenthal/SleepyMachine`  
 **Workspace:** `/home/deck/Documents/SleepyMachine`  
 **Target Hardware:** Valve Steam Machine (RADV NAVI33, 8 GiB VRAM + 16 GiB RAM, Micron 2500 512 GB NVMe, Linux 7.3.9-valve1, 4K `3840×2160` 240 Hz Wayland/KWin + Xwayland `:0` / Gamescope `:1`). Secondary target: Steam Deck (16 GiB unified APU + optional non-Express MicroSD).
 
 ---
 
-## Latest Update (2026-12-25 13:50 CST) — Proven Root Cause Scope for Unity `Old School Rally` Post-Resume Silence (`nz=0/203` + `+100%` CPU Spin) & Automatic Silent-PCM Thread Stack Capture
+## Latest Update (2026-12-25 14:02 CST) — Fixed Permanent Post-Resume Silence Bug (`libpulse` Signed `s->requested_bytes < 0` Catchup Trap in `winepulse.so`)
+
+### Root Cause Proven (from `SleepyMachine-Report-20261225-135242.txt` + `libpulse.so.0` & `winepulse.so` Disassembly):
+- `AUDIO SILENCE DIAG` proved PipeWire-Pulse (`sidx=325`, uncorked, unmuted, 100%), `audio_client_ma` (`winepulse.so`), and all FMOD threads were alive — yet right after same-boot resume `[13:52:31]` emitted `pulse=(+620913/+0B)`, followed forever by `pulse=(+401024/+28406B nz=0/204)` (`d_pcm=0/50`).
+- Disassembling `/usr/lib/libpulse.so.0` and Proton 11.0 `winepulse.so` revealed the exact 3-instruction trap:
+  1. In `libpulse.so.0`, `s->requested_bytes` (`0x138(s)`) is a **signed `int64_t`**: `pa_stream_write_ext_free` (`0x32800`) unconditionally subtracts `length` (`sub %rax, 0x138(%rbx)`), while `pa_stream_writable_size` (`0x29d09`) clamps `< 0` to `0` (`test %rax,%rax; cmovs %rdx,%rax`).
+  2. In `winepulse.so`, `pulse_write()` checks `pa_stream_writable_size()` before writing real game audio from `local_buffer`, whereas `pulse_write_index_catchup()` (`0x4d40`, run on every 10 ms `GET_PLAYBACK_LATENCY` reply whenever `read_index > write_index`) calls `pa_stream_write(silence_buf, read_index - write_index)` **without** checking `pa_stream_writable_size()`.
+  3. On **same-boot sleep**, upstream `pipewire-pulse` stayed uncorked and kept advancing `read_index` (`+620 KB` over 11s); on **cold-boot resume**, `cold_reconnect_from_state()` uncorked the recreated stream *before* `criu restore` + `THAW` (`~700 ms`), so Boot 2's `pipewire-pulse` also ran `read_index` far ahead of `write_index`.
+  4. On wake, `pulse_write_index_catchup()` wrote a massive silence burst (`+620,913 B`), driving `s->requested_bytes` deeply negative (`~ -604 KB`). Every 10 ms thereafter, `pipewire-pulse` sent `+1920 B` `PA_COMMAND_REQUEST` and `pulse_write_index_catchup()` consumed `-1920 B` — locking `s->requested_bytes < 0` (`pa_stream_writable_size() == 0`) permanently so **100% of real game audio was discarded forever** while only `silence_buf` packets (`202–204/2s`) went out!
+
+### Three-Layer Fix Implemented & Verified (`daemon/src/quick_resume_daemon/pulse_protocol.py`):
+1. **Same-Boot Auto-Cork on Pause & Auto-Uncork on Resume:**
+   - `pause_for_checkpoint()` sends proxy-internal `PA_COMMAND_CORK_PLAYBACK_STREAM(srv_ch, True)` (using private tags `>= 0x7F100001` whose `REPLY`/`ERROR` are intercepted & swallowed) for every uncorked playback stream, freezing `read_index` during sleep (whether 5s or 5 days!) without altering the game's tracked `st.corked` state.
+   - `resume_after_restore()` auto-uncorks those streams right as the restored process wakes up and restores any pre-cork dropped `REQUEST` credits.
+2. **Cold-Boot Deferred Uncork (`force_start_corked=True`):**
+   - `cold_reconnect_from_state()` creates recreated playback streams with `start_corked=True` (forcing item 5 -> `1` in `_sanitize_create_stream_args()`) and defers uncorking until `resume_after_restore()`, so Boot 2's `pipewire-pulse` never advances `read_index` during `criu restore`.
+3. **Exact `s->requested_bytes` Negative-Credit Recovery Guard:**
+   - Tracks `st.est_requested_bytes` across `CREATE_PLAYBACK_STREAM` (`missing`), delivered `PA_COMMAND_REQUEST`s (`+nbytes`), and client PCM writes (`-len`, persisted in `export_state()`). If any catchup burst (`pulse_write_index_catchup()`) ever drives `est_requested_bytes < 0`, `PulseProtocolProxy` immediately injects a compensatory `PA_COMMAND_REQUEST(old_ch, -est_requested_bytes)` on the next clean frame boundary to lift `s->requested_bytes` back to `0` (never inflating normal headroom).
+4. **Verification & Packaging:**
+   - Added end-to-end socket regression test `test_pulse_proxy_auto_cork_on_pause_deferred_cold_uncork_and_negative_credit_guard` in `tests/test_cold_boot_reboot_recovery.py`; full suite passed (**111 tests, OK**, 1 sandbox-only skip).
+   - Rebuilt `dist/SleepyMachine-decky.zip`.
+
+---
+
+## Earlier Update (2026-12-25 13:50 CST) — Proven Root Cause Scope for Unity `Old School Rally` Post-Resume Silence (`nz=0/203` + `+100%` CPU Spin) & Automatic Silent-PCM Thread Stack Capture
 
 ### Smoking-Gun Proof (from `SleepyMachine-Report-20261225-133706.txt` + `winepulse.so` / `UnityPlayer.dll` Disassembly):
 - **PipeWire-Pulse routing/volume/mute is NOT the issue:**

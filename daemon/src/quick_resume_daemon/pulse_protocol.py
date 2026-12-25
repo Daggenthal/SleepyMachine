@@ -312,18 +312,28 @@ def _parse_create_stream_summary(args_bytes: bytes) -> Dict[str, Any]:
     return out
 
 
-def _sanitize_create_stream_args(args_bytes: bytes, reset_device_name: bool = True) -> bytes:
+def _sanitize_create_stream_args(
+    args_bytes: bytes,
+    reset_device_name: bool = True,
+    force_start_corked: bool = False,
+) -> bytes:
     """In `CREATE_PLAYBACK_STREAM` / `CREATE_RECORD_STREAM` args (after cmd+tag),
     reset stale previous-boot numeric `sink_index`/`source_index` to `PA_INVALID_INDEX`
     (`0xFFFFFFFF`) — and for playback streams, also clear any pinned `sink_name` string
     to `PA_TAG_STRING_NULL` (`N`) so the stream ALWAYS routes to the new boot's active
     default output device (even if HDMI ports or USB DACs shifted across reboots!).
 
+    When `force_start_corked=True`, also forces item 5 (`corked`) to `1` (`True`) so a
+    cold-boot recreated playback stream stays corked during `criu restore` + `THAW` and
+    never advances `read_index` ahead of `write_index` before the game unfreezes!
+
     Wire layout at offset 0 of args_bytes:
       item 0: `a` (sample_spec)
       item 1: `m` (channel_map)
       item 2: `L` (sink_index / source_index)
       item 3: `t` or `N` (sink_name / source_name)
+      item 4: `L` (maxlength)
+      item 5: `1` or `0` (corked)
     """
     off = _skip_tag_item(args_bytes, 0)  # sample_spec
     if off is None:
@@ -339,6 +349,13 @@ def _sanitize_create_stream_args(args_bytes: bytes, reset_device_name: bool = Tr
             name_end = _skip_tag_item(bytes(buf), name_off)
             if name_end is not None:
                 buf[name_off:name_end] = b"N"
+        if force_start_corked:
+            cur_bytes = bytes(buf)
+            after_name = _skip_tag_item(cur_bytes, name_off)  # item 3: sink_name
+            if after_name is not None:
+                cork_off = _skip_tag_item(cur_bytes, after_name)  # item 4: maxlength
+                if cork_off is not None and cork_off < len(buf) and buf[cork_off] in (ord("0"), ord("1")):
+                    buf[cork_off] = ord("1")
         return bytes(buf)
     return args_bytes
 
@@ -418,6 +435,11 @@ class _PulseStreamState:
     last_write_index: int = 0
     last_read_index: int = 0
     pcm_bytes_since_latency: int = 0
+    # Mirror of libpulse's signed `int64_t s->requested_bytes` (`pa_stream_writable_size`
+    # clamps `< 0` to `0`, while winepulse's `pulse_write_index_catchup` writes silence
+    # unconditionally and can permanently trap `s->requested_bytes < 0`!).
+    est_requested_bytes: int = 0
+    requested_bytes_known: bool = False
 
 
 @dataclass
@@ -467,8 +489,14 @@ class _PulseChannelProto:
     u2c_paused_filtering: bool = False
     u2c_already_sent: int = 0
     paused_dropped_requests: Set[int] = field(default_factory=set)
+    paused_dropped_request_bytes: Dict[int, int] = field(default_factory=dict)
     paused_dropped_frames: int = 0
     paused_dropped_bytes: int = 0
+    # Proxy-internal auto-cork / auto-uncork state & frame-aligned synthetic u2c injections
+    private_tags: Set[int] = field(default_factory=set)
+    next_private_tag: int = 0x7F100001
+    proxy_corked_streams: Set[int] = field(default_factory=set)
+    pending_u2c_injections: List[bytes] = field(default_factory=list)
     # Lightweight PCM non-zero activity counters (distinguishes silent app PCM vs PipeWire sink mute!)
     pcm_frames_total: int = 0
     pcm_frames_nonzero: int = 0
@@ -560,6 +588,18 @@ class PulseProtocolProxy(UnixStreamProxy):
                     proto.c2u_buf.clear()
                 ch.buffered_from_client.append((data, fds))
                 self._flush_c2u_locked(ch)
+            # If a client catchup write drove `s->requested_bytes < 0` and we are on a clean u2c
+            # frame boundary, deliver the compensatory PA_COMMAND_REQUEST immediately!
+            if (
+                proto.pending_u2c_injections
+                and not self._paused
+                and ch.client_sock is not None
+                and (proto.translating or len(proto.u2c_buf) == 0)
+            ):
+                for inj in proto.pending_u2c_injections:
+                    ch.buffered_from_upstream.append((inj, []))
+                proto.pending_u2c_injections.clear()
+                self._flush_u2c_locked(ch)
 
     def _handle_upstream_readable(self, cid: int) -> None:
         with self._lock:
@@ -620,6 +660,20 @@ class PulseProtocolProxy(UnixStreamProxy):
                     _close_fds(fds)
             elif proto.translating:
                 out_data = self._process_u2c_translating_locked(proto, data)
+                if proto.pending_u2c_injections:
+                    out_data = out_data + b"".join(proto.pending_u2c_injections)
+                    proto.pending_u2c_injections.clear()
+                if out_data or fds:
+                    ch.buffered_from_upstream.append((out_data, fds))
+                    self._flush_u2c_locked(ch)
+            elif proto.private_tags or proto.pending_u2c_injections:
+                try:
+                    out_data = self._process_u2c_filtered_passthrough_locked(proto, data)
+                except Exception:
+                    proto.u2c_buf.clear()
+                    proto.private_tags.clear()
+                    proto.pending_u2c_injections.clear()
+                    out_data = data
                 if out_data or fds:
                     ch.buffered_from_upstream.append((out_data, fds))
                     self._flush_u2c_locked(ch)
@@ -658,6 +712,33 @@ class PulseProtocolProxy(UnixStreamProxy):
     # ------------------------------------------------------------------
     # Observation (Zero-Modification Same-Boot Tap) & Paused Filtering
     # ------------------------------------------------------------------
+    def _send_proxy_cork_locked(
+        self, ch: _ProxyChannel, proto: _PulseChannelProto, old_ch: int, cork: bool
+    ) -> bool:
+        """Send a proxy-internal `PA_COMMAND_CORK_PLAYBACK_STREAM` directly to upstream.
+
+        Uses a high private tag (`>= 0x7F100001`) whose REPLY/ERROR is intercepted and dropped
+        by the proxy so the game's `libpulse` never sees unexpected replies. Only sends on a
+        clean client->upstream frame boundary (`len(proto.c2u_buf) == 0`).
+        """
+        if ch.upstream_sock is None or len(proto.c2u_buf) != 0:
+            return False
+        srv_ch = proto.chan_c2s.get(old_ch, old_ch) if proto.translating else old_ch
+        ptag = proto.next_private_tag
+        proto.next_private_tag += 1
+        if proto.next_private_tag > 0x7FFFFFF0:
+            proto.next_private_tag = 0x7F100001
+        proto.private_tags.add(ptag)
+        payload = (
+            _tag_u32(_PA_CMD_CORK_PLAYBACK_STREAM)
+            + _tag_u32(ptag)
+            + _tag_u32(srv_ch)
+            + _tag_bool(bool(cork))
+        )
+        ch.buffered_from_client.append((_pack_pstream_frame(_PA_PSTREAM_CTRL_CHANNEL, payload), []))
+        self._flush_c2u_locked(ch)
+        return True
+
     def pause_for_checkpoint(self, peer_map: Optional[Dict[int, int]] = None) -> None:
         super().pause_for_checkpoint(peer_map=peer_map)
         with self._lock:
@@ -669,16 +750,50 @@ class PulseProtocolProxy(UnixStreamProxy):
                     proto.u2c_paused_filtering = True
                     proto.u2c_already_sent = 0 if proto.translating else len(proto.u2c_buf)
                 proto.paused_dropped_requests.clear()
+                proto.paused_dropped_request_bytes.clear()
                 proto.paused_dropped_frames = 0
                 proto.paused_dropped_bytes = 0
+                # Auto-cork every active (uncorked) playback stream on upstream pipewire-pulse
+                # while the game is suspended on disk! This freezes `read_index` in place so
+                # winepulse's `pulse_write_index_catchup()` NEVER writes a huge silence burst
+                # on resume that drives libpulse's signed `s->requested_bytes` permanently < 0!
+                for old_ch in sorted(proto.streams):
+                    st = proto.streams[old_ch]
+                    if st.direction == "playback" and not st.corked and old_ch not in proto.proxy_corked_streams:
+                        if self._send_proxy_cork_locked(ch, proto, old_ch, True):
+                            proto.proxy_corked_streams.add(old_ch)
+
+    def _process_u2c_filtered_passthrough_locked(self, proto: _PulseChannelProto, data: bytes) -> bytes:
+        """Frame-aligned passthrough used briefly while draining proxy-internal private-tag replies
+        or flushing pending synthetic `PA_COMMAND_REQUEST` credit injections."""
+        if not data:
+            return b""
+        proto.u2c_buf.extend(data)
+        out_parts: List[bytes] = []
+        while True:
+            frame = _pop_complete_pstream_frame(proto.u2c_buf)
+            if frame is None:
+                break
+            chan, ohi, olo, flags, payload = frame
+            if chan == _PA_PSTREAM_CTRL_CHANNEL:
+                hdr = _parse_ctrl_header(payload)
+                if hdr is not None and hdr[0] in (_PA_CMD_REPLY, _PA_CMD_ERROR) and hdr[1] in proto.private_tags:
+                    proto.private_tags.discard(hdr[1])
+                    continue
+            self._record_u2c_frame_locked(proto, chan, payload, ohi=ohi, olo=olo, flags=flags)
+            out_parts.append(_pack_pstream_frame(chan, payload, ohi, olo, flags))
+            if proto.pending_u2c_injections:
+                out_parts.extend(proto.pending_u2c_injections)
+                proto.pending_u2c_injections.clear()
+        return b"".join(out_parts)
 
     def _process_u2c_paused_locked(self, proto: _PulseChannelProto, data: bytes) -> bytes:
         """Filter server->client PulseAudio frames while suspended on disk.
 
         Drops continuous record-stream PCM chunks (`chan != 0xFFFFFFFF`) and unsolicited
         streaming/subscription spam (`REQUEST`, `UNDERFLOW`, `OVERFLOW`, `SUBSCRIBE_EVENT`,
-        `STARTED`) while preserving 100% exact 20-byte pstream framing, all `REPLY`/`ERROR`
-        frames for in-flight tags, and rare structural stream notifications.
+        `STARTED`) plus replies to proxy-internal auto-cork tags while preserving 100% exact
+        20-byte pstream framing, all client `REPLY`/`ERROR` frames, and structural notifications.
         """
         if not data:
             return b""
@@ -689,8 +804,17 @@ class PulseProtocolProxy(UnixStreamProxy):
             if frame is None:
                 break
             chan, ohi, olo, flags, payload = frame
+            # Swallow replies to proxy-internal auto-cork commands BEFORE recording or forwarding!
+            if chan == _PA_PSTREAM_CTRL_CHANNEL and proto.u2c_already_sent == 0:
+                raw_hdr = _parse_ctrl_header(payload)
+                if raw_hdr is not None and raw_hdr[0] in (_PA_CMD_REPLY, _PA_CMD_ERROR) and raw_hdr[1] in proto.private_tags:
+                    proto.private_tags.discard(raw_hdr[1])
+                    continue
+
             if proto.translating:
                 frame_bytes = self._translate_u2c_frame_locked(proto, chan, ohi, olo, flags, payload)
+                if not frame_bytes:
+                    continue
                 # After translation, inspect client-space channel/payload
                 out_chan = struct.unpack_from(">I", frame_bytes, 4)[0]
                 out_payload = frame_bytes[_PA_HEADER_LEN:]
@@ -721,7 +845,14 @@ class PulseProtocolProxy(UnixStreamProxy):
                 if cmd == _PA_CMD_REQUEST:
                     cinfo = _read_tag_u32(out_payload, 10)
                     if cinfo is not None:
-                        proto.paused_dropped_requests.add(int(cinfo[0]))
+                        rch, nxt = int(cinfo[0]), cinfo[1]
+                        proto.paused_dropped_requests.add(rch)
+                        ninfo = _read_tag_u32(out_payload, nxt)
+                        if ninfo is not None:
+                            proto.paused_dropped_request_bytes[rch] = min(
+                                65536,
+                                proto.paused_dropped_request_bytes.get(rch, 0) + int(ninfo[0]),
+                            )
                 proto.paused_dropped_frames += 1
                 proto.paused_dropped_bytes += len(frame_bytes)
                 continue
@@ -733,10 +864,19 @@ class PulseProtocolProxy(UnixStreamProxy):
         with self._lock:
             for cid, proto in self._protos.items():
                 ch = self._channels.get(cid)
+                # 1. Auto-uncork every playback stream we corked during pause or cold-boot reconnect
+                #    now that the restored game process is actually awake and ready to stream PCM!
+                if ch is not None and proto.proxy_corked_streams:
+                    for old_ch in sorted(proto.proxy_corked_streams):
+                        st = proto.streams.get(old_ch)
+                        if st is not None and not st.corked:
+                            self._send_proxy_cork_locked(ch, proto, old_ch, False)
+                    proto.proxy_corked_streams.clear()
+
                 if proto.u2c_paused_filtering and ch is not None:
-                    # If we dropped REQUEST/UNDERFLOW/PCM frames during sleep and we are on a
-                    # clean frame boundary, inject ONE fresh PA_COMMAND_REQUEST per uncorked
-                    # playback stream so winepulse/libpulse immediately resumes writing audio!
+                    # 2. If we dropped REQUEST/UNDERFLOW/PCM frames during sleep and we are on a
+                    #    clean frame boundary, restore the dropped REQUEST credit (bounded safely)
+                    #    so libpulse/winepulse immediately resumes writing audio!
                     if proto.u2c_already_sent == 0:
                         kick_chans: Set[int] = set(proto.paused_dropped_requests)
                         if proto.paused_dropped_frames > 0:
@@ -747,24 +887,32 @@ class PulseProtocolProxy(UnixStreamProxy):
                             st = proto.streams.get(old_ch)
                             if st is not None and (st.direction != "playback" or st.corked):
                                 continue
+                            dropped_b = proto.paused_dropped_request_bytes.get(old_ch, 0)
+                            kick_b = min(max(dropped_b, 16384), 32768) if dropped_b > 0 else 16384
                             kick_payload = (
                                 _tag_u32(_PA_CMD_REQUEST)
                                 + _tag_u32(_PA_INVALID_INDEX)
                                 + _tag_u32(old_ch)
-                                + _tag_u32(16384)
+                                + _tag_u32(kick_b)
                             )
                             ch.buffered_from_upstream.append(
                                 (_pack_pstream_frame(_PA_PSTREAM_CTRL_CHANNEL, kick_payload), [])
                             )
-                    # In non-translating mode, forward any unsent partial frame head currently in
-                    # `proto.u2c_buf` so the very next raw upstream read completes that frame cleanly!
+                            if st is not None:
+                                st.est_requested_bytes += kick_b
+                    # In non-translating mode, if we are NOT keeping `u2c_buf` for private-tag
+                    # filtering (or if a partial frame head was already sent), flush the unsent tail.
                     if not proto.translating and len(proto.u2c_buf) > proto.u2c_already_sent:
-                        ch.buffered_from_upstream.append(
-                            (bytes(proto.u2c_buf[proto.u2c_already_sent:]), [])
-                        )
+                        if proto.u2c_already_sent > 0 or not proto.private_tags:
+                            ch.buffered_from_upstream.append(
+                                (bytes(proto.u2c_buf[proto.u2c_already_sent:]), [])
+                            )
+                            if proto.u2c_already_sent > 0:
+                                proto.u2c_buf.clear()
                 proto.u2c_paused_filtering = False
                 proto.u2c_already_sent = 0
                 proto.paused_dropped_requests.clear()
+                proto.paused_dropped_request_bytes.clear()
                 proto.paused_inflight.clear()
                 proto.paused_u2c_replies.clear()
         super().resume_after_restore()
@@ -798,7 +946,27 @@ class PulseProtocolProxy(UnixStreamProxy):
                 proto.pcm_frames_nonzero += 1
             st = proto.streams.get(chan)
             if st is not None:
-                st.pcm_bytes_since_latency += len(payload)
+                plen = len(payload)
+                st.pcm_bytes_since_latency += plen
+                if st.direction == "playback" and st.requested_bytes_known:
+                    st.est_requested_bytes -= plen
+                    # Defense against libpulse signed `s->requested_bytes < 0` permanent silence trap:
+                    # `winepulse.so`'s `pulse_write_index_catchup()` calls `pa_stream_write(silence_buf)`
+                    # without checking `pa_stream_writable_size()`, which can push `s->requested_bytes`
+                    # deeply negative and lock `pa_stream_writable_size() == 0` forever! Lifting the
+                    # deficit back to 0 guarantees normal game audio never stalls permanently.
+                    if st.est_requested_bytes < 0:
+                        deficit = min(-st.est_requested_bytes, 8 * 1024 * 1024)
+                        st.est_requested_bytes += deficit
+                        comp_payload = (
+                            _tag_u32(_PA_CMD_REQUEST)
+                            + _tag_u32(_PA_INVALID_INDEX)
+                            + _tag_u32(st.old_channel)
+                            + _tag_u32(deficit)
+                        )
+                        proto.pending_u2c_injections.append(
+                            _pack_pstream_frame(_PA_PSTREAM_CTRL_CHANNEL, comp_payload)
+                        )
             return
 
         hdr = _parse_ctrl_header(payload)
@@ -888,6 +1056,16 @@ class PulseProtocolProxy(UnixStreamProxy):
         if hdr is None:
             return
         cmd, tag = hdr
+        if cmd == _PA_CMD_REQUEST and not self._paused:
+            cinfo = _read_tag_u32(payload, 10)
+            if cinfo is not None:
+                old_ch, nxt = cinfo
+                ninfo = _read_tag_u32(payload, nxt)
+                if ninfo is not None:
+                    st = proto.streams.get(old_ch)
+                    if st is not None and st.direction == "playback":
+                        st.est_requested_bytes += int(ninfo[0])
+            return
         if cmd in (_PA_CMD_REPLY, _PA_CMD_ERROR):
             popped = proto.pending_inflight.pop(tag, None)
             if self._paused:
@@ -925,12 +1103,19 @@ class PulseProtocolProxy(UnixStreamProxy):
                 old_ch, nxt = cinfo
                 sinfo = _read_tag_u32(payload, nxt)
                 if sinfo is not None:
-                    old_sidx = sinfo[0]
+                    old_sidx, nxt2 = sinfo
+                    is_pb = kind == "create_playback"
+                    missing_info = _read_tag_u32(payload, nxt2) if is_pb else None
+                    create_raw = bytes(meta)
+                    summary = _parse_create_stream_summary(create_raw)
                     proto.streams[old_ch] = _PulseStreamState(
-                        direction="playback" if kind == "create_playback" else "record",
+                        direction="playback" if is_pb else "record",
                         old_channel=old_ch,
                         old_stream_idx=old_sidx,
-                        create_args=bytes(meta),
+                        create_args=create_raw,
+                        corked=summary.get("start_corked"),
+                        est_requested_bytes=int(missing_info[0]) if missing_info is not None else 0,
+                        requested_bytes_known=(missing_info is not None),
                     )
                     proto.sidx_to_chan[old_sidx] = old_ch
         elif kind == "get_playback_latency":
@@ -1044,11 +1229,17 @@ class PulseProtocolProxy(UnixStreamProxy):
         buf = bytearray(payload)
 
         if cmd == _PA_CMD_ERROR:
+            if tag in proto.private_tags:
+                proto.private_tags.discard(tag)
+                return b""
             proto.pending_trans.pop(tag, None)
             self._record_u2c_frame_locked(proto, chan, bytes(buf), ohi=ohi, olo=olo, flags=flags)
             return _pack_pstream_frame(chan, bytes(buf), ohi, olo, flags)
 
         if cmd == _PA_CMD_REPLY:
+            if tag in proto.private_tags:
+                proto.private_tags.discard(tag)
+                return b""
             pend = proto.pending_trans.pop(tag, None)
             if pend is not None:
                 kind, meta = pend
@@ -1093,9 +1284,15 @@ class PulseProtocolProxy(UnixStreamProxy):
         if cmd in _S2C_CHANNEL_FIRST_ARG_CMDS:
             cinfo = _read_tag_u32(payload, 10)
             if cinfo is not None:
-                new_ch = cinfo[0]
+                new_ch, nxt = cinfo
                 old_ch = proto.chan_s2c.get(new_ch, new_ch)
                 struct.pack_into(">I", buf, 11, old_ch & 0xFFFFFFFF)
+                if cmd == _PA_CMD_REQUEST and not self._paused:
+                    ninfo = _read_tag_u32(payload, nxt)
+                    if ninfo is not None:
+                        st = proto.streams.get(old_ch)
+                        if st is not None and st.direction == "playback":
+                            st.est_requested_bytes += int(ninfo[0])
         elif cmd == _PA_CMD_SUBSCRIBE_EVENT:
             # SUBSCRIBE_EVENT: L(event_type) L(index)
             einfo = _read_tag_u32(payload, 10)
@@ -1133,6 +1330,8 @@ class PulseProtocolProxy(UnixStreamProxy):
                             "sidx": st.old_stream_idx,
                             "new_sidx": proto.sidx_c2s.get(st.old_stream_idx, st.old_stream_idx),
                             "corked": st.corked,
+                            "proxy_corked": old_ch in proto.proxy_corked_streams,
+                            "req_b": st.est_requested_bytes if st.requested_bytes_known else None,
                             "mute": st.mute_val,
                             "has_vol": st.volume_args is not None,
                         }
@@ -1174,6 +1373,8 @@ class PulseProtocolProxy(UnixStreamProxy):
                             "mute_val": st.mute_val,
                             "last_write_index": st.last_write_index + st.pcm_bytes_since_latency,
                             "last_read_index": st.last_read_index,
+                            "est_requested_bytes": st.est_requested_bytes,
+                            "requested_bytes_known": st.requested_bytes_known,
                         }
                     )
                 inflight_out: List[Dict[str, Any]] = []
@@ -1312,8 +1513,13 @@ class PulseProtocolProxy(UnixStreamProxy):
                     old_ch = int(sspec["old_channel"])
                     old_sidx = int(sspec["old_stream_idx"])
                     raw_create = base64.b64decode(str(sspec["create_args"]))
+                    # Keep recreated playback streams CORKED during criu restore + THAW so
+                    # Boot 2's pipewire-pulse NEVER advances read_index ahead of write_index
+                    # before the restored game wakes up! `resume_after_restore()` uncorks them.
                     sanitized_create = _sanitize_create_stream_args(
-                        raw_create, reset_device_name=(direction == "playback")
+                        raw_create,
+                        reset_device_name=(direction == "playback"),
+                        force_start_corked=(direction == "playback"),
                     )
                     cmd_id = _PA_CMD_CREATE_PLAYBACK_STREAM if direction == "playback" else _PA_CMD_CREATE_RECORD_STREAM
                     crep = self._send_and_await_reply(up, cmd_id, next_tag, sanitized_create, deferred_events)
@@ -1360,16 +1566,32 @@ class PulseProtocolProxy(UnixStreamProxy):
                         mute_val=sspec.get("mute_val"),
                         last_write_index=sym_bias,
                         last_read_index=sym_bias,
+                        est_requested_bytes=int(sspec.get("est_requested_bytes") or 0),
+                        requested_bytes_known=bool(sspec.get("requested_bytes_known", False)),
                     )
                     proto.streams[old_ch] = st
                     proto.sidx_to_chan[old_sidx] = old_ch
 
-                    # Replay cork state if explicitly set after stream creation
-                    if st.corked is not None:
-                        cork_cmd = _PA_CMD_CORK_PLAYBACK_STREAM if direction == "playback" else _PA_CMD_CORK_RECORD_STREAM
+                    # For playback streams: keep corked during criu restore (we passed
+                    # `force_start_corked=True` above) and defer uncorking to `resume_after_restore()`
+                    # so pipewire-pulse never runs dry while the game is still restoring!
+                    # For record streams: replay cork state directly.
+                    if direction == "playback":
+                        if _parse_create_stream_summary(sanitized_create).get("start_corked") is not True:
+                            self._send_and_await_reply(
+                                up,
+                                _PA_CMD_CORK_PLAYBACK_STREAM,
+                                next_tag,
+                                _tag_u32(new_ch) + _tag_bool(True),
+                                deferred_events,
+                            )
+                            next_tag += 1
+                        if not st.corked:
+                            proto.proxy_corked_streams.add(old_ch)
+                    elif st.corked is not None:
                         self._send_and_await_reply(
                             up,
-                            cork_cmd,
+                            _PA_CMD_CORK_RECORD_STREAM,
                             next_tag,
                             _tag_u32(new_ch) + _tag_bool(bool(st.corked)),
                             deferred_events,
@@ -1396,17 +1618,24 @@ class PulseProtocolProxy(UnixStreamProxy):
                         )
                         next_tag += 1
 
-                    # Queue an immediate PA_COMMAND_REQUEST so libpulse/winepulse wakes up and
-                    # resumes streaming audio as soon as the restored process unpauses!
-                    if direction == "playback" and missing_bytes > 0 and not st.corked:
-                        kick_nbytes = min(int(missing_bytes), 65536)
-                        kick_payload = (
-                            _tag_u32(_PA_CMD_REQUEST)
-                            + _tag_u32(_PA_INVALID_INDEX)
-                            + _tag_u32(old_ch)
-                            + _tag_u32(kick_nbytes)
-                        )
-                        initial_kicks.append(_pack_pstream_frame(_PA_PSTREAM_CTRL_CHANNEL, kick_payload))
+                    # Queue an immediate PA_COMMAND_REQUEST so libpulse/winepulse wakes up with
+                    # positive `s->requested_bytes` headroom as soon as the restored process unpauses!
+                    if direction == "playback" and not st.corked:
+                        target_headroom = min(max(int(missing_bytes or 16384), 16384), 65536)
+                        if st.requested_bytes_known:
+                            kick_nbytes = max(0, target_headroom - st.est_requested_bytes)
+                        else:
+                            kick_nbytes = target_headroom if missing_bytes > 0 else 16384
+                        if kick_nbytes > 0:
+                            kick_payload = (
+                                _tag_u32(_PA_CMD_REQUEST)
+                                + _tag_u32(_PA_INVALID_INDEX)
+                                + _tag_u32(old_ch)
+                                + _tag_u32(kick_nbytes)
+                            )
+                            initial_kicks.append(_pack_pstream_frame(_PA_PSTREAM_CTRL_CHANNEL, kick_payload))
+                            st.est_requested_bytes += kick_nbytes
+                            st.requested_bytes_known = True
 
                     reconnected_streams += 1
 
@@ -1450,7 +1679,8 @@ class PulseProtocolProxy(UnixStreamProxy):
                 # Translate any events that arrived during replay and buffer them for delivery on resume
                 for ev_ch, ev_ohi, ev_olo, ev_flags, ev_body in deferred_events:
                     t_frame = self._translate_u2c_frame_locked(proto, ev_ch, ev_ohi, ev_olo, ev_flags, ev_body)
-                    ch_obj.buffered_from_upstream.append((t_frame, []))
+                    if t_frame:
+                        ch_obj.buffered_from_upstream.append((t_frame, []))
                 for br_b64 in ch_spec.get("buffered_u2c_replies") or []:
                     try:
                         ch_obj.buffered_from_upstream.append((base64.b64decode(str(br_b64)), []))
