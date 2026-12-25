@@ -2759,14 +2759,18 @@ class TestColdBootRebootRecovery(unittest.TestCase):
         self.assertIn("parallel_memcpy", evict_src)
         self.assertIn("wave1_pipes", evict_src)
         self.assertIn("wave2_pipes", evict_src)
+        self.assertIn("hardware_concurrency()", evict_src)
+        self.assertIn("STEAM_QUICK_RESUME_PIPELINE_THREADS", evict_src)
         self.assertIn("ThreadPoolExecutor", criu_src)
         self.assertIn("background=True", criu_src)
         self.assertIn("pool.submit(_extract_meta)", snap_src)
 
-        # Thaw hint must be transparent & outside appactionbutton_ (no grey connecting box)
+        # Thaw hint must be transparent, outside appactionbutton_, AND controller-focusable!
         self.assertIn('background: "transparent"', patches_src)
         self.assertIn('border: "none"', patches_src)
-        self.assertIn('role", "note"', patches_src)
+        self.assertIn("data-sqr-react-thaw-pill", patches_src)
+        self.assertIn("onOKActionDescription", patches_src)
+        self.assertIn("<Focusable", patches_src)
         # Collapsed-by-default Recent Games quick-toggle & Suspend All in QAM
         self.assertIn("Recent Games", qam_src)
         self.assertIn("Suspend All Running", qam_src)

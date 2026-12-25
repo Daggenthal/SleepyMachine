@@ -3409,7 +3409,22 @@ sqr_ipc_status_t VramEvictionController::restore_device(
     };
 
     const unsigned hw_threads = std::thread::hardware_concurrency();
-    const size_t max_pipe_workers = std::min<size_t>(8, hw_threads > 1 ? hw_threads : 1);
+    size_t auto_workers = 1;
+    if (hw_threads >= 3) {
+        // Dynamically scale to detected hardware threads minus 1 (leaving 1 thread for Gamescope/DRM),
+        // capped at 12 to avoid RADV VkPipelineCache mutex contention on high-core desktops.
+        auto_workers = std::min<size_t>(12, static_cast<size_t>(hw_threads - 1));
+    } else if (hw_threads == 2) {
+        auto_workers = 2;
+    }
+    if (const char* env_threads = std::getenv("STEAM_QUICK_RESUME_PIPELINE_THREADS");
+        env_threads && env_threads[0] != '\0') {
+        unsigned long req = std::strtoul(env_threads, nullptr, 10);
+        if (req >= 1 && req <= 32) {
+            auto_workers = static_cast<size_t>(req);
+        }
+    }
+    const size_t max_pipe_workers = auto_workers;
     auto run_pipeline_wave = [&](const std::vector<VkPipeline>& wave) -> sqr_ipc_status_t {
         if (wave.empty()) return SQR_STATUS_OK;
         if (wave.size() < 16 || max_pipe_workers <= 1) {
@@ -3456,9 +3471,9 @@ sqr_ipc_status_t VramEvictionController::restore_device(
     }
     const double step15_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_step15_start).count();
-    SQR_LOG_INFO("THAW: step 15 complete (%zu graphics, %zu compute, %zu via module_identifier, threads=%zu) in %.1f ms",
+    SQR_LOG_INFO("THAW: step 15 complete (%zu graphics, %zu compute, %zu via module_identifier, threads=%zu/%u) in %.1f ms",
                  recreated_graphics.load(), recreated_compute.load(), recreated_mod_id.load(),
-                 max_pipe_workers, step15_ms);
+                 max_pipe_workers, hw_threads, step15_ms);
 
     SQR_LOG_INFO("THAW: restore_device step 16-18 (dpools=%zu dsets=%zu utmpl=%zu pdata=%zu cpools=%zu cbufs=%zu fences=%zu sems=%zu qpools=%zu events=%zu)...",
                  dev.descriptor_pools.size(), dev.descriptor_sets.size(),
