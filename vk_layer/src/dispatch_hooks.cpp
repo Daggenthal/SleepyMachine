@@ -5480,6 +5480,7 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkGetQueryPoolResults(
     VkQueryPool real_qp = queryPool;
     VkQueryPoolCreateInfo ci{};
     bool in_post_thaw_window = false;
+    bool fast_burst_unblock = false;
     {
         std::lock_guard<std::mutex> lock(dev.state_mutex);
         auto it = dev.query_pools.find(queryPool);
@@ -5488,8 +5489,15 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkGetQueryPoolResults(
             ci = it->second.create_info;
         }
         if (dev.has_thawed_once) {
-            const auto elapsed = std::chrono::steady_clock::now() - dev.last_thaw_time;
-            in_post_thaw_window = (elapsed < std::chrono::seconds(30));
+            const auto now_chk = std::chrono::steady_clock::now();
+            const auto elapsed = now_chk - dev.last_thaw_time;
+            const bool recent_unblock =
+                dev.has_unblocked_query_since_thaw &&
+                (now_chk - dev.last_query_unblock_time < std::chrono::seconds(5));
+            in_post_thaw_window = (elapsed < std::chrono::seconds(30)) || recent_unblock;
+            fast_burst_unblock =
+                dev.has_unblocked_query_since_thaw &&
+                (now_chk - dev.last_query_unblock_time < std::chrono::seconds(2));
         }
     }
 
@@ -5505,9 +5513,12 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkGetQueryPoolResults(
         return fn(wdev->real, real_qp, firstQuery, queryCount, dataSize, pData, stride, flags);
     }
 
-    // Inside the 30s post-THAW grace window: protect against queries stranded as VK_NOT_READY
+    // Inside the post-THAW grace window: protect against queries stranded as VK_NOT_READY
     // by a FREEZE or dropped torn-frame submit (which otherwise spin-lock RenderThread forever!).
-    constexpr auto kStrandedQueryTimeout = std::chrono::milliseconds(400);
+    // Once a stranded query burst is detected, drop per-query timeout from 150ms to 10ms so
+    // draining dozens of stranded occlusion queries takes <1s instead of stalling past 30s.
+    const auto stranded_timeout =
+        fast_burst_unblock ? std::chrono::milliseconds(10) : std::chrono::milliseconds(150);
     if ((flags & VK_QUERY_RESULT_WAIT_BIT) != 0) {
         const VkQueryResultFlags poll_flags = flags & ~VK_QUERY_RESULT_WAIT_BIT;
         const auto start = std::chrono::steady_clock::now();
@@ -5516,12 +5527,18 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkGetQueryPoolResults(
             if (r != VK_NOT_READY) {
                 return r;
             }
-            if (std::chrono::steady_clock::now() - start >= kStrandedQueryTimeout) {
+            if (std::chrono::steady_clock::now() - start >= stranded_timeout) {
                 fill_synthetic_available_query_results(ci, queryCount, dataSize, pData, stride, flags);
+                {
+                    std::lock_guard<std::mutex> lock(dev.state_mutex);
+                    dev.has_unblocked_query_since_thaw = true;
+                    dev.last_query_unblock_time = std::chrono::steady_clock::now();
+                }
                 if (dev.query_unblock_log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
                     SQR_LOG_WARN(
-                        "[POST-THAW] Unblocked stranded WAIT vkGetQueryPoolResults(qp=%p, first=%u, count=%u, flags=0x%x) after 400ms",
-                        static_cast<void*>(queryPool), firstQuery, queryCount, static_cast<unsigned>(flags));
+                        "[POST-THAW] Unblocked stranded WAIT vkGetQueryPoolResults(qp=%p, first=%u, count=%u, flags=0x%x) after %lld ms",
+                        static_cast<void*>(queryPool), firstQuery, queryCount, static_cast<unsigned>(flags),
+                        static_cast<long long>(stranded_timeout.count()));
                 }
                 return VK_SUCCESS;
             }
@@ -5544,15 +5561,17 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkGetQueryPoolResults(
             std::lock_guard<std::mutex> lock(dev.state_mutex);
             auto it = dev.query_not_ready_since.find(qkey);
             if (it == dev.query_not_ready_since.end()) {
-                if (dev.query_not_ready_since.size() < 256) {
+                if (dev.query_not_ready_since.size() < 4096) {
                     dev.query_not_ready_since[qkey] = now;
                 }
             } else {
                 const auto dt = now - it->second;
-                if (dt >= kStrandedQueryTimeout) {
+                if (dt >= stranded_timeout) {
                     stranded = true;
                     waited_ms = std::chrono::duration_cast<std::chrono::milliseconds>(dt).count();
                     dev.query_not_ready_since.erase(it);
+                    dev.has_unblocked_query_since_thaw = true;
+                    dev.last_query_unblock_time = now;
                 }
             }
         }

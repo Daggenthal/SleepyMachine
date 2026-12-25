@@ -14,6 +14,7 @@
 #include <sys/mman.h>
 #include <thread>
 #include <unistd.h>
+#include <unordered_set>
 
 namespace sqr {
 
@@ -530,21 +531,19 @@ void complete_dropped_query_slots(
                        ? (dev.queue_family_props[queue_family_index].timestampValidBits > 0)
                        : true;
         resolved.reserve(dropped_queries.size());
+        std::unordered_set<uint64_t> seen_slots;
+        seen_slots.reserve(dropped_queries.size());
         for (const auto& dq : dropped_queries) {
             auto it = dev.query_pools.find(dq.app_pool);
             if (it == dev.query_pools.end() || it->second.real_handle == VK_NULL_HANDLE ||
                 dq.query >= it->second.create_info.queryCount) {
                 continue;
             }
-            // Deduplicate identical (real_pool, query) slots
-            bool dup = false;
-            for (const auto& r : resolved) {
-                if (r.real_pool == it->second.real_handle && r.query == dq.query) {
-                    dup = true;
-                    break;
-                }
-            }
-            if (!dup) {
+            // O(1) deduplication of identical (real_pool, query) slots (UE5 batches >512 occlusion queries!)
+            const uint64_t slot_key =
+                (reinterpret_cast<uint64_t>(it->second.real_handle) * 0x9E3779B97F4A7C15ULL) ^
+                static_cast<uint64_t>(dq.query);
+            if (seen_slots.insert(slot_key).second) {
                 resolved.push_back({it->second.real_handle, it->second.create_info.queryType, dq.query});
             }
         }
@@ -1677,6 +1676,7 @@ void VramEvictionController::teardown_device_for_criu(DeviceData& dev) {
         }
     }
     dev.query_not_ready_since.clear();
+    dev.has_unblocked_query_since_thaw = false;
     if (dev.dispatch.DestroyEvent) {
         for (auto& [_, rec] : dev.events) {
             if (rec.real_handle != VK_NULL_HANDLE) {
@@ -3585,6 +3585,7 @@ sqr_ipc_status_t VramEvictionController::restore_device(
     dev.has_thawed_once = true;
     dev.last_thaw_time = std::chrono::steady_clock::now();
     dev.query_not_ready_since.clear();
+    dev.has_unblocked_query_since_thaw = false;
     dev.query_unblock_log_budget.store(16, std::memory_order_relaxed);
 
     for (auto& [_, evrec] : dev.events) {

@@ -401,8 +401,10 @@ struct DeviceData {
     uint32_t torn_frame_submits_dropped = 0;
     bool has_thawed_once = false;
     std::chrono::steady_clock::time_point last_thaw_time{};
+    bool has_unblocked_query_since_thaw = false;
+    std::chrono::steady_clock::time_point last_query_unblock_time{};
     std::unordered_map<uint64_t, std::chrono::steady_clock::time_point> query_not_ready_since;
-    std::atomic<uint32_t> query_unblock_log_budget{16};
+    std::atomic<int32_t> query_unblock_log_budget{16};
     std::atomic<uint32_t> wait_present_err_log_budget{4};
 };
 

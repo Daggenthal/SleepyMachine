@@ -194,7 +194,7 @@ struct WrappedCommandBuffer {
     std::shared_ptr<DeviceData> device_data;
 
     static constexpr size_t kMaxReplayOps = 256;
-    static constexpr size_t kMaxRecordedQueries = 512;
+    static constexpr size_t kMaxRecordedQueries = 32768;
 
     bool is_recording = false;
     bool is_executable = false;

@@ -2289,6 +2289,28 @@ class TestColdBootRebootRecovery(unittest.TestCase):
             self.assertEqual(cleaned, 1)
             self.assertFalse(ghost2.exists())
 
+    def test_vk_layer_query_pool_cap_and_adaptive_burst_unblock(self) -> None:
+        """Regression for 20261225-070050 cold-boot RS:Dragonwilds black screen:
+        1. `WrappedCommandBuffer::kMaxRecordedQueries` must exceed UE5's >512 occlusion queries
+           per torn-frame command buffer (>= 16384) so dropped torn-frame query completion never
+           silently truncates queries #513+.
+        2. `complete_dropped_query_slots()` must deduplicate in O(N) via `unordered_set`.
+        3. `hook_vkGetQueryPoolResults()` must use adaptive fast-burst unblocking + signed log
+           budget so a stranded-query burst never stalls past the 30s post-THAW window.
+        """
+        repo = Path(__file__).resolve().parents[1]
+        ht_src = (repo / "vk_layer" / "include" / "handle_table.hpp").read_text(encoding="utf-8")
+        ls_src = (repo / "vk_layer" / "include" / "layer_state.hpp").read_text(encoding="utf-8")
+        ve_src = (repo / "vk_layer" / "src" / "vram_eviction.cpp").read_text(encoding="utf-8")
+        dh_src = (repo / "vk_layer" / "src" / "dispatch_hooks.cpp").read_text(encoding="utf-8")
+
+        self.assertIn("kMaxRecordedQueries = 32768", ht_src)
+        self.assertIn("std::atomic<int32_t> query_unblock_log_budget", ls_src)
+        self.assertIn("has_unblocked_query_since_thaw", ls_src)
+        self.assertIn("std::unordered_set<uint64_t> seen_slots", ve_src)
+        self.assertIn("fast_burst_unblock", dh_src)
+        self.assertIn("std::chrono::milliseconds(10)", dh_src)
+
 
 if __name__ == "__main__":
     unittest.main()

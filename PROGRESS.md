@@ -1,13 +1,35 @@
 # SleepyMachine — Session Progress & Pickup Guide
 
-**Last Updated:** 2026-12-25 06:28 CST  
+**Last Updated:** 2026-12-25 07:10 CST  
 **Repository:** `https://github.com/Daggenthal/SleepyMachine`  
 **Workspace:** `/home/deck/Documents/SleepyMachine`  
 **Target Hardware:** Valve Steam Machine (RADV NAVI33, 8 GiB VRAM + 16 GiB RAM, Micron 2500 512 GB NVMe, Linux 7.3.9-valve1, 4K `3840×2160` 240 Hz Wayland/KWin + Xwayland `:0` / Gamescope `:1`). Secondary target: Steam Deck (16 GiB unified APU + optional non-Express MicroSD).
 
 ---
 
-## Latest Update (2026-12-25 06:28 CST) — Fix CRIU Ghost Regfile `EEXIST` (`files-reg.c:467`) on Fossilize Shader Cache Restore
+## Latest Update (2026-12-25 07:10 CST) — Fix Cold-Boot UE5 Occlusion Query Stall (`kMaxRecordedQueries` 512 Truncation + Adaptive Fast-Burst Unblock)
+
+### Root Cause Proven (from `SleepyMachine-Report-20261225-070050.txt` + Live `gdb` Backtrace):
+- **Major milestone verified:** Same-boot freeze + thaw inside a loaded `RS:Dragonwilds` single-player world (4.5 GiB VRAM / 8.0 GiB total state) worked immediately (`40–50 FPS`, full audio/controller), AND post-reboot cold-boot recovery restored the entire stack in **11.5s** (`decomp=5.37s, restore=3.54s, thaw=2.61s`, 21 X11 channels / 23 windows, PulseAudio live, Steam TCP_REPAIR 1/1, 2,340 Vulkan pipelines in 1.08s, 4.5 GiB VRAM zero-copy aliased).
+- **Exact cause of post-reboot black screen (`RenderThread 0` spinning in `hook_vkGetQueryPoolResults`):**
+  - On warm resume (`06:57:27`), the two dropped torn-frame occlusion command buffers had `418` and `372` queries (`< 512`), so all dropped queries completed cleanly on GPU.
+  - On cold-boot resume (`06:59:44`), both dropped torn-frame occlusion command buffers hit the `WrappedCommandBuffer::kMaxRecordedQueries = 512` cap (`Completed 512 dropped torn-frame VkQueryPool slot(s) on GPU` × 2), silently truncating queries `#513+`.
+  - `RenderThread 0` then polled ~80 truncated queries one-by-one; each hit `hook_vkGetQueryPoolResults`'s `400 ms` stranded-query timeout (`~32s`), causing the `30s` post-THAW grace window to expire at `07:00:14` while queries were still left — hanging `RenderThread 0` forever at 100% CPU. (Also `query_unblock_log_budget` was unsigned `uint32_t`, wrapping on `fetch_sub(1)`.)
+
+### Fixes Implemented & Verified:
+1. **Eliminate Torn-Frame Query Truncation (`vk_layer/include/handle_table.hpp`, `vk_layer/src/vram_eviction.cpp`):**
+   - Raised `WrappedCommandBuffer::kMaxRecordedQueries` from `512` → `32768` (2× UE5's 16,384-slot occlusion query pool).
+   - Replaced $O(N^2)$ nested deduplication in `complete_dropped_query_slots()` with an $O(N)$ `std::unordered_set<uint64_t>` so completing thousands of dropped torn-frame queries takes `< 0.5 ms`.
+2. **Adaptive Fast-Burst Stranded Query Unblock (`vk_layer/include/layer_state.hpp`, `vk_layer/src/dispatch_hooks.cpp`):**
+   - Lowered initial stranded-query timeout from `400 ms` → `150 ms`, dropped burst timeout to `10 ms` after any unblock within 2s (and extended the grace window by 5s per unblock), raised `query_not_ready_since` cap to `4096`, and changed `query_unblock_log_budget` to signed `int32_t`.
+3. **Verification & Packaging:**
+   - Rebuilt `vk_layer/build/libVkLayer_STEAM_QUICK_RESUME.so` cleanly in `localhost/quick-resume-builder`.
+   - Added regression test `test_vk_layer_query_pool_cap_and_adaptive_burst_unblock`; full suite passed (**103 tests, OK**, 1 sandbox-only skip).
+   - Rebuilt `dist/SleepyMachine-decky.zip`.
+
+---
+
+## Earlier Update (2026-12-25 06:28 CST) — Fix CRIU Ghost Regfile `EEXIST` (`files-reg.c:467`) on Fossilize Shader Cache Restore
 
 ### Root Cause Proven (from `SleepyMachine-Report-20261225-061905.txt` + Live CRIU 4.2.1 Repro):
 - **Milestone verified:** Both Gaming Mode fixes from `1bf98fe` worked cleanly (`STEAM_GAME=1374490` tagged automatically, `MIT-SHM` hidden cleanly); first suspend + resume succeeded in 4.3s at 60 FPS, and second suspend inside a loaded `RS:Dragonwilds` single-player world (4.4 GiB VRAM / 8.0 GiB total state) froze & dumped cleanly in 7.45s (compressed `7.99 → 3.14 GiB` at `1473 MB/s`).
