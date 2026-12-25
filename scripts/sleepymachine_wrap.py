@@ -374,7 +374,11 @@ def _serve_session(spec_path: Path) -> int:
                 f"(PROTON_NO_NTSYNC=1, WINE_DISABLE_QPC_TSC=1, zink={use_zink}): {launch_cmd[0]}"
             )
         elif launch_cmd != cmd:
-            _log(f"Stripped Steam launcher wrapper(s) for CRIU: {launch_cmd[0]}")
+            if os.environ.get("SQR_USE_ZINK") != "0":
+                use_zink = True
+            _log(f"Stripped Steam launcher wrapper(s) for CRIU (zink={use_zink}): {launch_cmd[0]}")
+        elif os.environ.get("SQR_USE_ZINK") != "0":
+            use_zink = True
 
         session.launch(cmd=launch_cmd, use_zink=use_zink, wait_ipc_timeout=60.0, is_proton=is_proton)
         if store.config.live_logging:
@@ -642,7 +646,7 @@ def main() -> int:
         )
         os.environ["VK_ADD_IMPLICIT_LAYER_PATH"] = str(LAYER_BUILD)
         os.environ["STEAM_QUICK_RESUME"] = "1"
-        if os.environ.get("SQR_USE_ZINK") == "1" or app_id in _AUTO_ZINK_APPIDS:
+        if os.environ.get("SQR_USE_ZINK") != "0":
             os.environ["__GLX_VENDOR_LIBRARY_NAME"] = "mesa"
             os.environ["MESA_LOADER_DRIVER_OVERRIDE"] = "zink"
         return _exec_untouched(cmd)
@@ -941,9 +945,12 @@ def main() -> int:
     # 3. Hand off to detached SleepyMachine session host so Steam Overlay/Proton/Input are preserved
     #    and Steam tracks only SteamIpcProxy's ephemeral sentinel PID!
     if sess_sock_path is None:
-        use_zink = os.environ.get("SQR_USE_ZINK") == "1" or (
-            app_id in _AUTO_ZINK_APPIDS and os.environ.get("SQR_USE_ZINK") != "0"
-        )
+        # Enable Mesa Zink by default for ALL wrapped games (Native Linux AND Proton) unless
+        # explicitly opted out via SQR_USE_ZINK=0. Native Vulkan games completely ignore Mesa
+        # GLX/EGL overrides, while Native OpenGL games (e.g. Unity OpenGLCore like Tricky Madness,
+        # Stardew Valley, Godot/SDL OpenGL titles) transparently route through Vulkan so
+        # VK_LAYER_STEAM_QUICK_RESUME attaches and full CRIU Quick Resume works out-of-the-box!
+        use_zink = os.environ.get("SQR_USE_ZINK") != "0"
         ready_file = Path(tempfile.mktemp(prefix="sleepymachine-ready-", dir="/tmp"))
         spec_file = Path(tempfile.mktemp(prefix="sleepymachine-spec-", dir="/tmp"))
         spec_file.write_text(

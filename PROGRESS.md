@@ -1,13 +1,36 @@
 # SleepyMachine — Session Progress & Pickup Guide
 
-**Last Updated:** 2026-12-25 14:25 CST  
+**Last Updated:** 2026-12-25 14:48 CST  
 **Repository:** `https://github.com/Daggenthal/SleepyMachine`  
 **Workspace:** `/home/deck/Documents/SleepyMachine`  
 **Target Hardware:** Valve Steam Machine (RADV NAVI33, 8 GiB VRAM + 16 GiB RAM, Micron 2500 512 GB NVMe, Linux 7.3.9-valve1, 4K `3840×2160` 240 Hz Wayland/KWin + Xwayland `:0` / Gamescope `:1`). Secondary target: Steam Deck (16 GiB unified APU + optional non-Express MicroSD).
 
 ---
 
-## Latest Update (2026-12-25 14:25 CST) — Isolate SteamUI Patches from `MainMenu_uid*` CEF Overlay Popups & Clean Up Post-Resume Yama `ptrace` Noise
+## Latest Update (2026-12-25 14:48 CST) — Fix `Playrooms` `wineserver /dmabuf:` CRIU Dump Error & Enable Mesa Zink by Default for All Native Linux OpenGL Games (`Tricky Madness`)
+
+### Root Causes Proven (from `SleepyMachine-Report-20261225-144212.txt`, `criu-5037510-dump-*.log`, & `Tricky Madness/Player.log`):
+1. **`Playrooms` (`AppID 5037510`, Proton/DXVK — 6.20 GiB VRAM):**
+   - `VK_LAYER_STEAM_QUICK_RESUME` cleanly froze all 3 Vulkan processes (`6.20 GiB VRAM`, 2 `VkDevice`s, 731 pipelines, `open /dev/dri/renderD* fds: 0, VMAs: 0`) and rolled back cleanly in `908 ms` (`86.5 FPS`), **but `criu dump` failed on `pid 6` (`wineserver`)**:
+     `Error (criu/files-ext.c:94): Can't dump file 652 of that type [600] (unknown /dmabuf:)`
+   - Cause: DXVK/Wine shared resources (`D3D11_RESOURCE_MISC_SHARED` / `vkGetMemoryFdKHR`) pass an exported `/dmabuf:` fd into `wineserver`'s Win32 handle table. `sqr_dev_plugin.c` previously rejected non-`S_ISCHR` fds with `-ENOTSUP`.
+2. **`Tricky Madness` (`AppID 2743850`, Native Linux Unity 2022.3.62f3):**
+   - `Player.log` proved the game defaulted to raw Mesa RadeonSI **OpenGL 4.6** (`Renderer: AMD Steam Machine (radeonsi, navi33, ...)`), so Vulkan (`VK_LAYER_STEAM_QUICK_RESUME`) never loaded and `session.launch()` timed out waiting 60 s for `layer.sock`.
+   - Cause: `scripts/sleepymachine_wrap.py` only auto-enabled Mesa Zink (`use_zink=True`) for Proton games and hardcoded `AppID 413150` (`Stardew Valley`), leaving all other Native Linux OpenGL games unhooked.
+
+### Fixes Implemented & Verified:
+1. **`/dmabuf:` & `sync_file` Support in CRIU Plugin (`vk_layer/src/sqr_dev_plugin.c`):**
+   - Detects Linux `dmabuf` (`DMA_BUF_MAGIC = 0x444d4142`, `/dmabuf:*`, `anon_inode:dmabuf`) and `anon_inode:sync_file` fds during `sqr_dump_file()`, recording flags + `st_size` in `sqr-dev-<id>.meta`.
+   - Restores them in `sqr_restore_file()` as sparse `S_IFREG` `memfd_create("sqr-dmabuf", 0)` handles (0 physical RAM, exact `st_size` preserved for `wineserver` `fstat()`/`dup()`/`close()`, and natively checkpointable on subsequent cycles).
+   - Rebuilt `vk_layer/build/criu_plugins/sqr_dev_plugin.so`.
+2. **Universal Default Mesa Zink for Native Linux Games (`scripts/sleepymachine_wrap.py`):**
+   - Enabled `use_zink = os.environ.get("SQR_USE_ZINK") != "0"` for **all** wrapped games (Native Linux and Proton). Native Linux Vulkan games ignore GLX/EGL overrides at zero cost, while Native Linux OpenGL games (`Tricky Madness`, Unity OpenGLCore, Godot/SDL/FNA OpenGL) automatically route through Vulkan so `VK_LAYER_STEAM_QUICK_RESUME` attaches immediately.
+3. **Verification & Packaging:**
+   - Rebuilt `vk_layer` (`cmake --build vk_layer/build --target sqr_dev_plugin`), added regression test `test_dmabuf_plugin_handling_and_universal_native_linux_zink`, ran the full test suite (**113 tests, OK**, 1 sandbox-only skip), and rebuilt `dist/SleepyMachine-decky.zip`.
+
+---
+
+## Earlier Update (2026-12-25 14:25 CST) — Isolate SteamUI Patches from `MainMenu_uid*` CEF Overlay Popups & Clean Up Post-Resume Yama `ptrace` Noise
 
 ### Verified Audio Fix & Root Cause of Rapid-Menu GameMode Freeze (`SleepyMachine-Report-20261225-141439.txt` + Steam CEF Logs):
 - **Confirmed fixed:** `Old School Rally` (`AppID 2824660`) warm-resumed (`1.08 s`) and cold-boot reboot-resumed (`1.29 s`, `1st_frame=1.49 s`) with **working audio & controller** (`AUDIO POST-RESUME: d_pcm=27/27, pcm_nonzero=191/191, req_b=11328`).

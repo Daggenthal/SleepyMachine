@@ -6,8 +6,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/vfs.h>
 #include <unistd.h>
+
+#ifndef DMA_BUF_MAGIC
+#define DMA_BUF_MAGIC 0x444d4142L
+#endif
 
 /* CRIU 4.2 plugin ABI (matches CR_PLUGIN_DESC in /usr/lib/criu/{amdgpu,cuda}_plugin.so) */
 #define CR_PLUGIN_DESC_VERSION (2u << 8)
@@ -242,12 +248,22 @@ static void strip_deleted_suffix(char *path) {
     }
 }
 
+static int is_supported_ephemeral_gpu_fd(int fd, const char *path) {
+    struct statfs sfs;
+    if (fstatfs(fd, &sfs) == 0 && (long)sfs.f_type == DMA_BUF_MAGIC) {
+        return 1;
+    }
+    return (strncmp(path, "/dmabuf:", 8) == 0) ||
+           (strcmp(path, "dmabuf") == 0) ||
+           (strncmp(path, "anon_inode:dmabuf", 17) == 0) ||
+           (strncmp(path, "anon_inode:[dmabuf", 18) == 0) ||
+           (strncmp(path, "anon_inode:sync_file", 20) == 0) ||
+           (strncmp(path, "anon_inode:[sync_file", 21) == 0);
+}
+
 static int sqr_dump_file(int fd, int id) {
     struct stat st;
     if (fstat(fd, &st) != 0) {
-        return -ENOTSUP;
-    }
-    if (!S_ISCHR(st.st_mode)) {
         return -ENOTSUP;
     }
 
@@ -266,17 +282,33 @@ static int sqr_dump_file(int fd, int id) {
        instead of falling back to /dev/null! */
     strip_deleted_suffix(dev_path);
 
-    if (!is_supported_input_chr(dev_path)) {
-        return -ENOTSUP;
-    }
-
     int flags = fcntl(fd, F_GETFL);
     if (flags < 0) {
         flags = O_RDWR | O_NONBLOCK;
     }
 
+    int is_dmabuf = is_supported_ephemeral_gpu_fd(fd, dev_path);
+    if (!is_dmabuf) {
+        if (!S_ISCHR(st.st_mode) || !is_supported_input_chr(dev_path)) {
+            return -ENOTSUP;
+        }
+    }
+
     struct dev_identity ident;
-    query_dev_identity_for_path(dev_path, &ident);
+    memset(&ident, 0, sizeof(ident));
+    if (is_dmabuf) {
+        /* Proton/DXVK shared resources (D3D11_RESOURCE_MISC_SHARED / vkGetMemoryFdKHR)
+           pass an exported /dmabuf: fd into wineserver's Win32 handle table while the
+           client's VkDeviceMemory is already evicted & restored by VK_LAYER_STEAM_QUICK_RESUME.
+           Persist size + flags so restore supplies a sparse S_IFREG memfd placeholder. */
+        snprintf(ident.kind, sizeof(ident.kind), "dmabuf");
+        snprintf(ident.id_str, sizeof(ident.id_str), "%lld", (long long)st.st_size);
+        snprintf(ident.name, sizeof(ident.name), "%s", dev_path);
+        sanitize_field(ident.name);
+        snprintf(dev_path, sizeof(dev_path), "__SQR_DMABUF__");
+    } else {
+        query_dev_identity_for_path(dev_path, &ident);
+    }
 
     int img_dir_fd = criu_get_image_dir();
     if (img_dir_fd < 0) {
@@ -366,8 +398,27 @@ static int sqr_restore_file(int id) {
         snprintf(want.phys, sizeof(want.phys), "%s", next_tab_field(&cur));
     }
 
-    char resolved_path[PATH_MAX] = "";
     int rfd = -1;
+    if (strcmp(dev_path, "__SQR_DMABUF__") == 0 || strcmp(want.kind, "dmabuf") == 0) {
+        rfd = memfd_create("sqr-dmabuf", 0);
+        if (rfd >= 0) {
+            long long orig_sz = want.id_str[0] ? strtoll(want.id_str, NULL, 10) : 0;
+            if (orig_sz > 0 && orig_sz <= (1LL << 30)) {
+                (void)ftruncate(rfd, (off_t)orig_sz);
+            }
+            if (orig_flags & O_NONBLOCK) {
+                int cur_fl = fcntl(rfd, F_GETFL);
+                if (cur_fl >= 0) {
+                    (void)fcntl(rfd, F_SETFL, cur_fl | O_NONBLOCK);
+                }
+            }
+            return rfd;
+        }
+        rfd = open("/dev/null", O_RDWR);
+        return (rfd < 0) ? -errno : rfd;
+    }
+
+    char resolved_path[PATH_MAX] = "";
     int open_flags = (orig_flags & (O_ACCMODE | O_NONBLOCK));
     if (resolve_dev_by_identity(dev_path, &want, resolved_path, sizeof(resolved_path)) == 0 &&
         resolved_path[0] != '\0') {

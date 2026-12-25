@@ -3108,6 +3108,25 @@ class TestColdBootRebootRecovery(unittest.TestCase):
         self.assertIn("def _snapshot_tree_processes(self, include_syscall: bool = True)", criu_src)
         self.assertIn("self._snapshot_tree_processes(include_syscall=False)", criu_src)
 
+    def test_dmabuf_plugin_handling_and_universal_native_linux_zink(self) -> None:
+        """Regression for 20261225-144212:
+        1) Playrooms (5037510) wineserver /dmabuf: fd MUST be handled by sqr_dev_plugin.c
+           (dump via DMA_BUF_MAGIC / /dmabuf: check, restore via sparse memfd_create).
+        2) Native Linux OpenGL games (Tricky Madness 2743850) MUST enable Mesa Zink by default
+           unless SQR_USE_ZINK=0 so VK_LAYER_STEAM_QUICK_RESUME attaches automatically."""
+        repo_root = Path(__file__).resolve().parents[1]
+        plugin_src = (repo_root / "vk_layer" / "src" / "sqr_dev_plugin.c").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("DMA_BUF_MAGIC", plugin_src)
+        self.assertIn('strncmp(path, "/dmabuf:", 8) == 0', plugin_src)
+        self.assertIn("__SQR_DMABUF__", plugin_src)
+        self.assertIn('memfd_create("sqr-dmabuf", 0)', plugin_src)
+
+        wrap_src = (repo_root / "scripts" / "sleepymachine_wrap.py").read_text(encoding="utf-8")
+        self.assertIn('use_zink = os.environ.get("SQR_USE_ZINK") != "0"', wrap_src)
+        self.assertNotIn("app_id in _AUTO_ZINK_APPIDS and", wrap_src)
+
 
 if __name__ == "__main__":
     unittest.main()
