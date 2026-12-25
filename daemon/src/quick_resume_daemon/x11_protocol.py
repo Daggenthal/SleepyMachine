@@ -40,7 +40,7 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Deque, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Set, Tuple
 
 from .wayland_proxy import UnixStreamProxy, _ProxyChannel, _close_fds, _recv_with_fds
 
@@ -361,6 +361,11 @@ class _X11ChannelProto:
     ext_error_s2c: Dict[int, int] = field(default_factory=dict)
     # Pending requests during translation (by server_seq & 0xFFFF -> (tag, meta))
     pending_trans: Dict[int, Tuple[str, Any]] = field(default_factory=dict)
+    # Sequence numbers of QueryExtension("MIT-SHM") replies that must be masked as present=0
+    # in non-translating observation mode (prevents cross-IPC-namespace SysV SHM collisions).
+    pending_hide_ext_seqs: Set[int] = field(default_factory=set)
+    u2c_patching: bool = False
+    u2c_already_sent: int = 0
     # Replies/Errors that arrived AFTER pause_for_checkpoint() while buffered in
     # `ch.buffered_from_upstream` (never delivered to the frozen game before `criu dump`).
     # Stored in client-space wire format; cleared on `resume_after_restore()`.
@@ -375,8 +380,15 @@ class X11ProtocolProxy(UnixStreamProxy):
         upstream_path: Path,
         listen_path: Path,
         name: str = "X11Proxy",
+        hide_mit_shm: Optional[bool] = None,
+        on_window_event: Optional[Callable[[int], None]] = None,
     ) -> None:
         super().__init__(upstream_path=upstream_path, listen_path=listen_path, name=name)
+        self.hide_mit_shm: bool = (
+            (os.environ.get("SQR_KEEP_MIT_SHM") != "1") if hide_mit_shm is None else bool(hide_mit_shm)
+        )
+        self._on_window_event: Optional[Callable[[int], None]] = on_window_event
+        self._pending_window_events: List[int] = []
         self._protos: Dict[int, _X11ChannelProto] = {}
 
         # Global resource tables (all keys/values stored in client-facing / original-boot ID space!)
@@ -482,6 +494,11 @@ class X11ProtocolProxy(UnixStreamProxy):
                 proto.paused_u2c_replies.clear()
         super().resume_after_restore()
 
+    def set_window_callback(self, callback: Optional[Callable[[int], None]]) -> None:
+        """Register a non-blocking callback invoked with upstream window IDs on top-level Create/Map."""
+        with self._lock:
+            self._on_window_event = callback
+
     def get_window_remap(self) -> Dict[int, int]:
         with self._lock:
             return dict(self._window_remap)
@@ -563,6 +580,8 @@ class X11ProtocolProxy(UnixStreamProxy):
                         self._cleanup_channel_resources_locked(cid)
             return
 
+        pending_wids: List[int] = []
+        win_cb: Optional[Callable[[int], None]] = None
         with self._lock:
             ch = self._channels.get(cid)
             if ch is None or ch.upstream_sock is None:
@@ -585,6 +604,17 @@ class X11ProtocolProxy(UnixStreamProxy):
                     proto.c2u_buf.clear()
                 ch.buffered_from_client.append((data, fds))
                 self._flush_c2u_locked(ch)
+            if self._pending_window_events:
+                pending_wids = self._pending_window_events
+                self._pending_window_events = []
+                win_cb = self._on_window_event
+
+        if win_cb is not None and pending_wids:
+            for wid in pending_wids:
+                try:
+                    win_cb(wid)
+                except Exception:
+                    pass
 
     def _handle_upstream_readable(self, cid: int) -> None:
         with self._lock:
@@ -640,12 +670,17 @@ class X11ProtocolProxy(UnixStreamProxy):
                         self._flush_u2c_locked(ch)
             else:
                 try:
-                    self._observe_u2c_locked(proto, data)
+                    out_data = self._observe_u2c_locked(proto, data)
                 except Exception:
                     proto.u2c_buf.clear()
-                ch.buffered_from_upstream.append((data, fds))
-                if not self._paused and not paused:
-                    self._flush_u2c_locked(ch)
+                    proto.u2c_patching = False
+                    proto.u2c_already_sent = 0
+                    proto.pending_hide_ext_seqs.clear()
+                    out_data = data
+                if out_data or fds:
+                    ch.buffered_from_upstream.append((out_data, fds))
+                    if not self._paused and not paused:
+                        self._flush_u2c_locked(ch)
 
     def _drain_client_to_upstream_locked(self, ch: _ProxyChannel) -> None:
         cli = ch.client_sock
@@ -722,18 +757,18 @@ class X11ProtocolProxy(UnixStreamProxy):
             proto.client_seq = (proto.client_seq + 1) & 0xFFFFFFFF
             self._record_client_request_locked(proto, pkt, bo)
 
-    def _observe_u2c_locked(self, proto: _X11ChannelProto, data: bytes) -> None:
+    def _observe_u2c_locked(self, proto: _X11ChannelProto, data: bytes) -> bytes:
         if not data:
-            return
+            return b""
         bo = "<" if proto.byte_order == "l" else ">"
         if not proto.server_setup_done:
             proto.server_setup_buf.extend(data)
             if len(proto.server_setup_buf) < 8:
-                return
+                return data
             add_words = struct.unpack_from(f"{bo}H", proto.server_setup_buf, 6)[0]
             setup_len = 8 + add_words * 4
             if len(proto.server_setup_buf) < setup_len:
-                return
+                return data
             setup_pkt = bytes(proto.server_setup_buf[:setup_len])
             rem = bytes(proto.server_setup_buf[setup_len:])
             proto.server_setup_buf.clear()
@@ -749,14 +784,59 @@ class X11ProtocolProxy(UnixStreamProxy):
                     self._xid_mask = proto.old_resource_mask
             if rem:
                 proto.u2c_buf.extend(rem)
-        else:
-            proto.u2c_buf.extend(data)
+            while True:
+                msg = _pop_complete_server_msg(proto.u2c_buf, bo)
+                if msg is None:
+                    break
+                self._record_server_msg_locked(proto, msg, bo)
+            return data
 
+        if not proto.u2c_patching and not proto.pending_hide_ext_seqs:
+            proto.u2c_buf.extend(data)
+            while True:
+                msg = _pop_complete_server_msg(proto.u2c_buf, bo)
+                if msg is None:
+                    break
+                self._record_server_msg_locked(proto, msg, bo)
+            return data
+
+        # Patch mode: selectively mask QueryExtension("MIT-SHM") reply as present=0 while
+        # preserving exact byte framing even across split/coalesced Unix socket reads.
+        if not proto.u2c_patching:
+            proto.u2c_patching = True
+            proto.u2c_already_sent = len(proto.u2c_buf)
+        proto.u2c_buf.extend(data)
+        out_parts: List[bytes] = []
         while True:
             msg = _pop_complete_server_msg(proto.u2c_buf, bo)
             if msg is None:
                 break
-            self._record_server_msg_locked(proto, msg, bo)
+            msg_out = msg
+            if msg[0] == 1 and len(msg) >= 12:
+                seq16 = struct.unpack_from(f"{bo}H", msg, 2)[0]
+                if seq16 in proto.pending_hide_ext_seqs:
+                    proto.pending_hide_ext_seqs.discard(seq16)
+                    mb = bytearray(msg)
+                    mb[8] = 0
+                    mb[9] = 0
+                    mb[10] = 0
+                    mb[11] = 0
+                    msg_out = bytes(mb)
+            self._record_server_msg_locked(proto, msg_out, bo)
+            if proto.u2c_already_sent > 0:
+                skip = min(proto.u2c_already_sent, len(msg_out))
+                proto.u2c_already_sent -= skip
+                if skip < len(msg_out):
+                    out_parts.append(msg_out[skip:])
+            else:
+                out_parts.append(msg_out)
+
+        if not proto.pending_hide_ext_seqs:
+            if len(proto.u2c_buf) > proto.u2c_already_sent:
+                out_parts.append(bytes(proto.u2c_buf[proto.u2c_already_sent:]))
+            proto.u2c_already_sent = 0
+            proto.u2c_patching = False
+        return b"".join(out_parts)
 
     def _record_client_request_locked(self, proto: _X11ChannelProto, pkt: bytes, bo: str) -> None:
         """Record client-space X11 state mutations from `pkt` (used in BOTH normal & translating modes!)."""
@@ -788,6 +868,13 @@ class X11ProtocolProxy(UnixStreamProxy):
                 mapped=False,
                 created_order=order,
             )
+            if (
+                self._on_window_event is not None
+                and wclass != 2
+                and (proto.old_root_window == 0 or parent == proto.old_root_window)
+            ):
+                up_wid = self.map_xid_c2s(wid) if proto.translating else wid
+                self._pending_window_events.append(up_wid)
         elif op == 2 and len(pkt) >= hdr + 8:  # ChangeWindowAttributes
             wid, vmask = struct.unpack_from(f"{bo}II", pkt, hdr)
             vals = _parse_value_list(pkt, bo, vmask, hdr + 8, max_bit=14)
@@ -816,11 +903,25 @@ class X11ProtocolProxy(UnixStreamProxy):
             wst = self._windows.get(wid)
             if wst is not None:
                 wst.mapped = True
+                if (
+                    self._on_window_event is not None
+                    and wst.wclass != 2
+                    and (proto.old_root_window == 0 or wst.parent == proto.old_root_window)
+                ):
+                    up_wid = self.map_xid_c2s(wid) if proto.translating else wid
+                    self._pending_window_events.append(up_wid)
         elif op == 9 and len(pkt) >= hdr + 4:  # MapSubwindows
             wid = struct.unpack_from(f"{bo}I", pkt, hdr)[0]
             for st in self._windows.values():
                 if st.parent == wid:
                     st.mapped = True
+                    if (
+                        self._on_window_event is not None
+                        and st.wclass != 2
+                        and (proto.old_root_window == 0 or st.parent == proto.old_root_window)
+                    ):
+                        up_wid = self.map_xid_c2s(st.wid) if proto.translating else st.wid
+                        self._pending_window_events.append(up_wid)
         elif op == 10 and len(pkt) >= hdr + 4:  # UnmapWindow
             wid = struct.unpack_from(f"{bo}I", pkt, hdr)[0]
             wst = self._windows.get(wid)
@@ -921,6 +1022,8 @@ class X11ProtocolProxy(UnixStreamProxy):
             if hdr + 4 + nlen <= len(pkt):
                 name = pkt[hdr + 4 : hdr + 4 + nlen].decode("latin1", errors="replace")
                 proto.pending_obs[seq16] = ("query_ext", name)
+                if self.hide_mit_shm and name == "MIT-SHM" and not proto.translating:
+                    proto.pending_hide_ext_seqs.add(seq16)
         elif op >= 128:
             ext_name = proto.major_to_ext.get(op)
             if ext_name:
@@ -1392,16 +1495,22 @@ class X11ProtocolProxy(UnixStreamProxy):
                     self._patch_u32(buf, bo, 12, self.map_xid_s2c)
                 elif tag == "query_ext":
                     name = str(meta)
-                    present = buf[8]
-                    if present and name in proto.extensions:
-                        old_maj, old_ev, old_err = proto.extensions[name]
-                        new_maj, new_ev, new_err = buf[9], buf[10], buf[11]
-                        if new_maj >= 128:
-                            proto.ext_major_c2s[old_maj] = new_maj
-                            proto.ext_major_s2c[new_maj] = old_maj
-                        buf[9] = old_maj
-                        buf[10] = old_ev
-                        buf[11] = old_err
+                    if self.hide_mit_shm and name == "MIT-SHM":
+                        buf[8] = 0
+                        buf[9] = 0
+                        buf[10] = 0
+                        buf[11] = 0
+                    else:
+                        present = buf[8]
+                        if present and name in proto.extensions:
+                            old_maj, old_ev, old_err = proto.extensions[name]
+                            new_maj, new_ev, new_err = buf[9], buf[10], buf[11]
+                            if new_maj >= 128:
+                                proto.ext_major_c2s[old_maj] = new_maj
+                                proto.ext_major_s2c[new_maj] = old_maj
+                            buf[9] = old_maj
+                            buf[10] = old_ev
+                            buf[11] = old_err
             out_msg = bytes(buf)
             if self._paused and len(proto.paused_u2c_replies) < 64:
                 proto.paused_u2c_replies.append(out_msg)
@@ -1626,6 +1735,7 @@ class X11ProtocolProxy(UnixStreamProxy):
         xauth_path: Optional[Path] = None,
         upstream_display_num: str = "0",
         defer_map_windows: Optional[Set[int]] = None,
+        steam_game_id: int = 0,
     ) -> Dict[int, int]:
         """Reconnect all saved X11 channels to the new boot's X11 server, replay resources,
         and arm bidirectional wire translation. Returns `{old_window_id: new_window_id}`.
@@ -1664,6 +1774,8 @@ class X11ProtocolProxy(UnixStreamProxy):
         opened: List[Tuple[int, _ProxyChannel, _X11ChannelProto, Dict[str, Any]]] = []
         atoms_replayed = False
         server_time_probed = False
+        new_steam_game_atom = 0
+        steam_game_int = int(steam_game_id or 0)
 
         for ch_spec in channels_spec:
             old_cid = int(ch_spec["channel_id"])
@@ -1737,6 +1849,8 @@ class X11ProtocolProxy(UnixStreamProxy):
             # Replay QueryExtension, BIG-REQUESTS, extension QueryVersion, and InternAtom safely
             try:
                 for ext_name, (old_maj, old_ev, old_err) in proto.extensions.items():
+                    if self.hide_mit_shm and ext_name == "MIT-SHM":
+                        continue
                     nb = ext_name.encode("latin1", errors="ignore")
                     pad = b"\x00" * (_pad4(len(nb)) - len(nb))
                     req_words = (8 + len(nb) + len(pad)) // 4
@@ -1823,6 +1937,21 @@ class X11ProtocolProxy(UnixStreamProxy):
                                 self._atom_c2s[old_atom_id] = new_atom
                                 self._atom_s2c[new_atom] = old_atom_id
                     atoms_replayed = True
+
+                if steam_game_int > 0 and new_steam_game_atom == 0:
+                    old_sg = self._atoms_by_name.get("STEAM_GAME")
+                    if old_sg is not None and old_sg in self._atom_c2s:
+                        new_steam_game_atom = self._atom_c2s[old_sg]
+                    else:
+                        sg_b = b"STEAM_GAME"
+                        sg_pad = b"\x00" * (_pad4(len(sg_b)) - len(sg_b))
+                        sg_words = (8 + len(sg_b) + len(sg_pad)) // 4
+                        sg_req = struct.pack(f"{bo}BBHHH", 16, 0, sg_words, len(sg_b), 0) + sg_b + sg_pad
+                        _send_all_blocking(up, sg_req)
+                        proto.server_seq += 1
+                        sg_rep = self._read_reply_for_seq(up, bo, proto.server_seq)
+                        if sg_rep and sg_rep[0] == 1:
+                            new_steam_game_atom = struct.unpack_from(f"{bo}I", sg_rep, 8)[0]
 
                 # Probe Boot 2's live X11 server `CurrentTime` ONCE (ICCCM Section 2.1 trick:
                 # 0-byte ChangeProperty(Append) on a 1x1 InputOnly scratch window -> PropertyNotify
@@ -2001,8 +2130,11 @@ class X11ProtocolProxy(UnixStreamProxy):
             )
 
             # Replay ChangeProperty (crucial for STEAM_GAME, WM_NAME, WM_CLASS, _NET_WM_STATE, etc.!)
+            replayed_steam_game = False
             for pa_s, pval in (wspec.get("properties") or {}).items():
                 pa = int(pa_s)
+                if self._atoms_by_id.get(pa) == "STEAM_GAME":
+                    replayed_steam_game = True
                 ta, fmt, b64_data = int(pval[0]), int(pval[1]), str(pval[2])
                 raw_data = base64.b64decode(b64_data)
                 wst.properties[pa] = (ta, fmt, raw_data)
@@ -2037,6 +2169,30 @@ class X11ProtocolProxy(UnixStreamProxy):
                     )
                     _send_all_blocking(ch.upstream_sock, preq)
                     proto.server_seq += 1
+
+            # Ensure top-level game windows carry STEAM_GAME = CARDINAL(steam_game_id) on cold-boot
+            # replay even when STEAM_GAME was stamped out-of-band (gameoverlayrenderer.so stripped).
+            if (
+                not replayed_steam_game
+                and steam_game_int > 0
+                and new_steam_game_atom > 0
+                and int(wspec["wclass"]) != 2
+                and (proto.old_root_window == 0 or parent == proto.old_root_window)
+            ):
+                sg_req = struct.pack(
+                    f"{bo}BBHIIIB3xII",
+                    18,
+                    0,  # Replace
+                    7,  # (24 + 4) / 4
+                    new_wid,
+                    new_steam_game_atom,
+                    6,  # XA_CARDINAL
+                    32,
+                    1,
+                    steam_game_int & 0xFFFFFFFF,
+                )
+                _send_all_blocking(ch.upstream_sock, sg_req)
+                proto.server_seq += 1
 
             # Replay XISelectEvents on each channel that selected XI2 input on this window
             for xi_cid, xi_b64 in wspec.get("xi_event_masks") or []:

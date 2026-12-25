@@ -212,6 +212,8 @@ class _MockX11Server:
                     name = pkt[8 : 8 + nlen].decode("latin1")
                     if name == "XInputExtension":
                         rep = struct.pack("<BBHIBBBB20x", 1, 0, seq & 0xFFFF, 0, 1, self.xi_major, 66, 129)
+                    elif name == "MIT-SHM":
+                        rep = struct.pack("<BBHIBBBB20x", 1, 0, seq & 0xFFFF, 0, 1, 130, 65, 128)
                     else:
                         rep = struct.pack("<BBHIBBBB20x", 1, 0, seq & 0xFFFF, 0, 0, 0, 0, 0)
                     conn.sendall(rep)
@@ -1991,6 +1993,214 @@ class TestColdBootRebootRecovery(unittest.TestCase):
         self.assertIn("held_idle_inodes = set(self.bundle.get_held_idle_client_inodes())", cs_src)
         self.assertIn("keepalive_inodes=self.dumped_keepalive_inodes if self.dumped_keepalive_inodes else None", cs_src)
         self.assertIn('Path(tok).name != "gameoverlayrenderer.so"', cs_src)
+
+    def test_x11_proxy_hides_mit_shm_and_tags_steam_game_windows(self) -> None:
+        """Regressions for 20261225-054905 & 055246 reports:
+        1. `X11ProtocolProxy` masks `QueryExtension("MIT-SHM")` as `present=0` in BOTH
+           normal passthrough mode (including split-read chunks!) and cold-boot translating mode,
+           preventing fatal `BadValue (X_ShmPutImage)` crashes across `CLONE_NEWIPC` namespaces,
+           while leaving other extensions (e.g. `DRI3`) untouched.
+        2. `X11ProtocolProxy` fires `on_window_event` on top-level non-InputOnly CreateWindow /
+           MapWindow (ignoring InputOnly & child windows) AND stamps `STEAM_GAME = CARDINAL(app_id)`
+           during `cold_reconnect_from_state()` even when not present in Boot 1's recorded properties.
+        """
+        with tempfile.TemporaryDirectory(prefix="sqr-x11-shm-sg-") as td:
+            root = Path(td)
+            srv1 = _MockX11Server(root / "up1", resource_base=0x00400000, root_window=0x100)
+            srv2 = _MockX11Server(root / "up2", resource_base=0x00A00000, root_window=0x500)
+            seen_wids: list[int] = []
+            prx1 = X11ProtocolProxy(
+                root / "up1", root / "prx1", name="X11MitShm1", on_window_event=seen_wids.append
+            )
+            prx2 = X11ProtocolProxy(root / "up2", root / "prx2", name="X11MitShm2")
+
+            def _recv_exact(sock: socket.socket, n: int) -> bytes:
+                buf = bytearray()
+                while len(buf) < n:
+                    chunk = sock.recv(n - len(buf))
+                    if not chunk:
+                        raise EOFError("unexpected EOF")
+                    buf.extend(chunk)
+                return bytes(buf)
+
+            try:
+                prx1.start()
+                cli = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                cli.settimeout(3.0)
+                cli.connect(str(root / "prx1"))
+                cli.sendall(struct.pack("<BxHHHH2x", ord("l"), 11, 0, 0, 0))
+                shdr = _recv_exact(cli, 8)
+                _recv_exact(cli, struct.unpack_from("<H", shdr, 6)[0] * 4)
+
+                # QueryExtension("MIT-SHM") MUST return present=0, major=0, ev=0, err=0!
+                shm_name = b"MIT-SHM"
+                shm_pad = b"\x00" * ((4 - (len(shm_name) % 4)) % 4)
+                cli.sendall(
+                    struct.pack("<BBHHH", 98, 0, (8 + len(shm_name) + len(shm_pad)) // 4, len(shm_name), 0)
+                    + shm_name
+                    + shm_pad
+                )
+                shm_rep = _recv_exact(cli, 32)
+                self.assertEqual(shm_rep[0], 1)
+                self.assertEqual(list(shm_rep[8:12]), [0, 0, 0, 0])
+
+                # Other extensions (e.g. XInputExtension) MUST still pass through as present=1!
+                xi_name = b"XInputExtension"
+                xi_pad = b"\x00" * ((4 - (len(xi_name) % 4)) % 4)
+                cli.sendall(
+                    struct.pack("<BBHHH", 98, 0, (8 + len(xi_name) + len(xi_pad)) // 4, len(xi_name), 0)
+                    + xi_name
+                    + xi_pad
+                )
+                xi_rep = _recv_exact(cli, 32)
+                self.assertEqual(xi_rep[0], 1)
+                self.assertEqual(xi_rep[8], 1)
+                self.assertGreaterEqual(xi_rep[9], 128)
+
+                # Create top-level InputOutput window (0x00400001), InputOnly (0x00400002), and child (0x00400003)
+                top_wid = 0x00400001
+                io_wid = 0x00400002
+                child_wid = 0x00400003
+                cli.sendall(struct.pack("<BBHIIhhHHHHII", 1, 24, 8, top_wid, 0x100, 0, 0, 1280, 800, 0, 1, 0x21, 0))
+                cli.sendall(struct.pack("<BBHIIhhHHHHII", 1, 0, 8, io_wid, 0x100, 0, 0, 1, 1, 0, 2, 0, 0))
+                cli.sendall(struct.pack("<BBHIIhhHHHHII", 1, 24, 8, child_wid, top_wid, 0, 0, 640, 480, 0, 1, 0x21, 0))
+                cli.sendall(struct.pack("<BBHI", 8, 0, 2, top_wid))  # MapWindow(top_wid)
+                # Sync with GetInputFocus
+                cli.sendall(struct.pack("<BBH", 43, 0, 1))
+                _recv_exact(cli, 32)
+
+                # Callback fired ONLY for top_wid (on CreateWindow + MapWindow), never InputOnly or child!
+                self.assertIn(top_wid, seen_wids)
+                self.assertNotIn(io_wid, seen_wids)
+                self.assertNotIn(child_wid, seen_wids)
+
+                # Verify split-chunk MIT-SHM masking in _observe_u2c_locked directly
+                proto = prx1._ensure_proto_locked(99)
+                proto.server_setup_done = True
+                proto.byte_order = "l"
+                # 10 bytes of an earlier event already sent to client
+                ev_full = bytes([28, 0]) + struct.pack("<H", 50) + (b"\xAA" * 28)
+                proto.u2c_buf.extend(ev_full[:10])
+                proto.pending_obs[51] = ("query_ext", "MIT-SHM")
+                proto.pending_hide_ext_seqs.add(51)
+                raw_shm_rep = struct.pack("<BBHI", 1, 0, 51, 0) + bytes([1, 130, 65, 128]) + (b"\x00" * 20)
+                chunk1 = ev_full[10:] + raw_shm_rep[:16]
+                chunk2 = raw_shm_rep[16:] + b"\xBB" * 8
+                out1 = prx1._observe_u2c_locked(proto, chunk1)
+                self.assertEqual(out1, ev_full[10:])
+                out2 = prx1._observe_u2c_locked(proto, chunk2)
+                self.assertEqual(len(out2), 32 + 8)
+                self.assertEqual(list(out2[8:12]), [0, 0, 0, 0])
+                self.assertEqual(out2[32:], b"\xBB" * 8)
+                self.assertFalse(proto.u2c_patching)
+                prx1._protos.pop(99, None)
+
+                # Pause & export state for cold-boot reconnect with steam_game_id=1374490
+                prx1.pause_for_checkpoint()
+                inodes = prx1.get_active_client_peer_inodes()
+                state = prx1.export_state(allowed_inodes=set(inodes))
+                cli.close()
+                prx1.stop()
+
+                prx2.start()
+                remap = prx2.cold_reconnect_from_state(state, steam_game_id=1374490)
+                new_top = remap[top_wid]
+                sg_atom = srv2.atoms.get("STEAM_GAME")
+                self.assertIsNotNone(sg_atom, "cold_reconnect_from_state must intern STEAM_GAME")
+                # Verify ChangeProperty(STEAM_GAME = CARDINAL(1374490)) was emitted for new_top
+                sg_props = [
+                    pkt
+                    for op, _seq, pkt in srv2.received_requests
+                    if op == 18
+                    and struct.unpack_from("<III", pkt, 4) == (new_top, sg_atom, 6)
+                    and struct.unpack_from("<I", pkt, 24)[0] == 1374490
+                ]
+                self.assertEqual(len(sg_props), 1, f"Expected STEAM_GAME=1374490 ChangeProperty on {hex(new_top)}")
+
+                # Also verify translating mode hides MIT-SHM
+                pairs = prx2.prepare_restore_inherit_fds(allowed_inodes=set(inodes))
+                rcli = pairs[inodes[0]]
+                rcli.settimeout(3.0)
+                prx2.resume_after_restore()
+                rcli.sendall(
+                    struct.pack("<BBHHH", 98, 0, (8 + len(shm_name) + len(shm_pad)) // 4, len(shm_name), 0)
+                    + shm_name
+                    + shm_pad
+                )
+                shm_rep2 = _recv_exact(rcli, 32)
+                self.assertEqual(shm_rep2[0], 1)
+                self.assertEqual(list(shm_rep2[8:12]), [0, 0, 0, 0])
+                rcli.close()
+            finally:
+                prx1.stop()
+                prx2.stop()
+                srv1.stop()
+                srv2.stop()
+
+    def test_terminate_serializes_concurrent_callers_and_saves_game_log_independently(self) -> None:
+        """Regression for missing session-*-game.log on early exit (`05:47:59` & `05:48:56`):
+        1. Concurrent `terminate()` calls must serialize on `_terminate_lock` so `serve_forever()`
+           never exits while a worker thread is still saving `game.log` & cleaning `session_dir`.
+        2. A failure copying to `/tmp/sleepymachine-last-game.log` must NOT prevent saving
+           persistent `session-<app_id>-*-game.log`, and fatal X11 errors in `game.log` must be
+           surfaced into the session log.
+        """
+        import shutil
+        from unittest import mock
+        from quick_resume_daemon.criu_session import CriuGameSession
+
+        with tempfile.TemporaryDirectory(prefix="sqr-term-race-") as td:
+            root = Path(td)
+            plog_dir = root / "logs"
+            plog_dir.mkdir()
+            sess_dir = root / "sess"
+            sess_dir.mkdir()
+            logs: list[str] = []
+
+            sess = CriuGameSession(
+                title="RSDragonwilds",
+                app_id="1374490",
+                cwd=root,
+                session_dir=sess_dir,
+                log_fn=logs.append,
+            )
+            sess.state = "RUNNING"
+            sess.game_log.write_text(
+                "line1\nX Error of failed request:  BadValue (integer parameter out of range)\n"
+                "  Major opcode of failed request:  130 (MIT-SHM)\n"
+                "  Minor opcode of failed request:  3 (X_ShmPutImage)\n",
+                encoding="utf-8",
+            )
+
+            orig_copyfile = shutil.copyfile
+            copy_started = threading.Event()
+
+            def _slow_failing_tmp_copy(src, dst, *a, **kw):
+                if str(dst).startswith("/tmp/sleepymachine-last-"):
+                    raise PermissionError("simulated /tmp copy failure")
+                copy_started.set()
+                time.sleep(0.15)
+                return orig_copyfile(src, dst, *a, **kw)
+
+            with (
+                mock.patch("quick_resume_daemon.criu_session.get_persistent_log_dir", return_value=plog_dir),
+                mock.patch("quick_resume_daemon.criu_session.shutil.copyfile", side_effect=_slow_failing_tmp_copy),
+            ):
+                t1 = threading.Thread(target=sess.terminate)
+                t1.start()
+                self.assertTrue(copy_started.wait(timeout=2.0))
+                # Second caller MUST block until t1 finishes saving game.log & deleting sess_dir!
+                t0 = time.monotonic()
+                sess.terminate()
+                elapsed = time.monotonic() - t0
+                t1.join(timeout=2.0)
+
+            self.assertGreaterEqual(elapsed, 0.08, "Second terminate() returned early before first finished!")
+            saved_game_logs = list(plog_dir.glob("session-1374490-*-game.log"))
+            self.assertEqual(len(saved_game_logs), 1)
+            self.assertIn("MIT-SHM", saved_game_logs[0].read_text(encoding="utf-8"))
+            self.assertTrue(any("game.log fatal tail:" in ln and "BadValue" in ln for ln in logs))
+            self.assertFalse(sess_dir.exists(), "session_dir should be cleaned up after terminate()")
 
 
 if __name__ == "__main__":

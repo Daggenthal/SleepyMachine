@@ -1212,10 +1212,16 @@ class GameProxyBundle:
             return x11_prx.export_state(allowed_inodes=allowed_inodes)
         return {}
 
+    def set_x11_window_callback(self, callback: Optional[object]) -> None:
+        x11_prx = self.proxies.get("x11")
+        if x11_prx is not None and hasattr(x11_prx, "set_window_callback"):
+            x11_prx.set_window_callback(callback)
+
     def cold_reconnect_x11(
         self,
         state: Dict[str, object],
         defer_map_windows: Optional[set[int]] = None,
+        steam_game_id: int = 0,
     ) -> Dict[int, int]:
         x11_prx = self.proxies.get("x11")
         if x11_prx is None or not hasattr(x11_prx, "cold_reconnect_from_state"):
@@ -1226,6 +1232,7 @@ class GameProxyBundle:
             xauth_path=self.xauthority_src,
             upstream_display_num=up_num,
             defer_map_windows=defer_map_windows,
+            steam_game_id=steam_game_id,
         )
 
     def export_pulse_state(self, allowed_inodes: Optional[set[int]] = None) -> Dict[str, object]:

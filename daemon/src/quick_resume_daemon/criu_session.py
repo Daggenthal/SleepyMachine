@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import shutil
 import signal
 import socket
@@ -53,6 +54,7 @@ from .x11_window import (
     hide_windows,
     list_client_windows,
     show_windows,
+    tag_windows_steam_game,
     thumbnail_to_data_url,
 )
 
@@ -930,6 +932,10 @@ class CriuGameSession:
         self._live_stop: Optional[threading.Event] = None
         self._live_thread: Optional[threading.Thread] = None
         self._live_poll_lock = threading.Lock()
+        self._terminate_lock = threading.Lock()
+        self._steam_tag_queue: Optional[queue.Queue[Optional[int]]] = None
+        self._steam_tag_thread: Optional[threading.Thread] = None
+        self._steam_game_tagged_wids: Set[int] = set()
         self._post_resume_watch_until: float = 0.0
         self._startup_watch_until: float = 0.0
         self._last_stall_diag_ts: float = 0.0
@@ -1733,6 +1739,31 @@ class CriuGameSession:
                         if self.last_error.startswith("Startup hang detected"):
                             self.last_error = ""
 
+                    # Catch-all STEAM_GAME X11 tagging for Gamescope Gaming Mode focus in case
+                    # a top-level game window appeared before the proxy window callback armed.
+                    app_id_int = self._steam_app_id_int()
+                    if app_id_int > 0 and not self._steam_game_tagged_wids:
+                        try:
+                            found_wids = find_windows_for_pid(
+                                self.pid,
+                                display=self.upstream_display,
+                                extra_pids=[self.ns_pid],
+                                only_mapped=False,
+                            )
+                            untagged = [w for w in found_wids if w not in self._steam_game_tagged_wids]
+                            if untagged:
+                                n_tag = tag_windows_steam_game(
+                                    untagged, app_id_int, display=self.upstream_display
+                                )
+                                if n_tag > 0:
+                                    self._steam_game_tagged_wids.update(untagged)
+                                    self._log(
+                                        f"Tagged X11 window(s) {[hex(w) for w in untagged]} with "
+                                        f"STEAM_GAME={app_id_int} (Gamescope focus ready)"
+                                    )
+                        except Exception:
+                            pass
+
                     if self.live_logging:
                         self._live_log(
                             f"[LIVE] state={self.state} fps={fps:.1f} pres={cur_pres}(+{d_pres}) "
@@ -1824,6 +1855,145 @@ class CriuGameSession:
         except OSError:
             return None
 
+    def _steam_app_id_int(self) -> int:
+        s = str(self.app_id or "").strip()
+        if s.isdigit():
+            val = int(s)
+            if val > 0:
+                return val
+        return 0
+
+    def _arm_steam_game_window_tagger(self) -> None:
+        """Tag newly-created/mapped top-level X11 windows with `STEAM_GAME = CARDINAL(app_id)`.
+
+        Replaces `gameoverlayrenderer.so`'s `XCreateWindow` hook out-of-band so Gamescope in
+        SteamOS Gaming Mode immediately switches away from the Steam loading spinner to the
+        game window without injecting `gameoverlayrenderer.so` into Wine/Proton.
+        """
+        app_id_int = self._steam_app_id_int()
+        if app_id_int <= 0 or "x11" not in self.bundle.proxies:
+            return
+        if self._steam_tag_thread is not None and self._steam_tag_thread.is_alive():
+            self.bundle.set_x11_window_callback(self._enqueue_steam_game_tag)
+            return
+
+        q: queue.Queue[Optional[int]] = queue.Queue(maxsize=256)
+        self._steam_tag_queue = q
+
+        def _tag_worker() -> None:
+            while True:
+                try:
+                    wid = q.get(timeout=1.0)
+                except queue.Empty:
+                    if self.state == "CLOSED":
+                        break
+                    continue
+                if wid is None:
+                    break
+                if wid in self._steam_game_tagged_wids or self.state == "CLOSED":
+                    continue
+                # Retry briefly because X11ProtocolProxy notifies as soon as the client's
+                # CreateWindow/MapWindow is forwarded to Xwayland (may take a few ms to materialize).
+                for delay in (0.0, 0.05, 0.15, 0.35):
+                    if self.state == "CLOSED":
+                        break
+                    if delay > 0:
+                        time.sleep(delay)
+                    try:
+                        tagged = tag_windows_steam_game(
+                            [wid], app_id_int, display=self.upstream_display
+                        )
+                    except Exception:
+                        tagged = 0
+                    if tagged > 0:
+                        first_tag = len(self._steam_game_tagged_wids) == 0
+                        self._steam_game_tagged_wids.add(wid)
+                        if first_tag:
+                            self._log(
+                                f"Tagged X11 window {hex(wid)} with STEAM_GAME={app_id_int} "
+                                "(Gamescope focus ready)"
+                            )
+                        break
+
+        th = threading.Thread(target=_tag_worker, name=f"SteamGameTag-{self.app_id}", daemon=True)
+        self._steam_tag_thread = th
+        th.start()
+        self.bundle.set_x11_window_callback(self._enqueue_steam_game_tag)
+
+    def _enqueue_steam_game_tag(self, wid: int) -> None:
+        q = self._steam_tag_queue
+        if q is None or wid <= 0 or wid in self._steam_game_tagged_wids:
+            return
+        try:
+            q.put_nowait(int(wid))
+        except queue.Full:
+            pass
+
+    def _stop_steam_game_window_tagger(self) -> None:
+        try:
+            self.bundle.set_x11_window_callback(None)
+        except Exception:
+            pass
+        q = self._steam_tag_queue
+        th = self._steam_tag_thread
+        if q is not None:
+            try:
+                q.put_nowait(None)
+            except queue.Full:
+                pass
+        if th is not None and th.is_alive() and th is not threading.current_thread():
+            th.join(timeout=1.5)
+        self._steam_tag_queue = None
+        self._steam_tag_thread = None
+
+    def _wait_for_lingering_host_wineserver(self, compat_data_path: str, timeout: float = 5.0) -> None:
+        """Wait briefly if an exiting host `wineserver` (e.g. Steam's pre-launch installscript
+        running with ntsync) still owns this Proton prefix's `/tmp/.wine-<uid>/server-*` dir."""
+        if not compat_data_path:
+            return
+        pfx = Path(compat_data_path) / "pfx"
+        try:
+            st = pfx.stat()
+        except OSError:
+            return
+        server_dir = f"/tmp/.wine-{self.uid}/server-{st.st_dev:x}-{st.st_ino:x}"
+        if not os.path.isdir(server_dir):
+            return
+
+        def _find_host_wineserver_pid() -> int:
+            try:
+                entries = os.listdir("/proc")
+            except OSError:
+                return 0
+            for name in entries:
+                if not name.isdigit():
+                    continue
+                try:
+                    comm = Path(f"/proc/{name}/comm").read_text(encoding="utf-8", errors="ignore").strip()
+                    if comm != "wineserver":
+                        continue
+                    cwd_link = os.readlink(f"/proc/{name}/cwd")
+                    if cwd_link == server_dir:
+                        return int(name)
+                except OSError:
+                    continue
+            return 0
+
+        ws_pid = _find_host_wineserver_pid()
+        if ws_pid <= 0:
+            return
+        self._log(
+            f"Waiting up to {timeout:.1f}s for lingering host wineserver (PID {ws_pid}) "
+            f"in {server_dir} to exit before launching isolated Proton…"
+        )
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if not is_pid_alive(ws_pid) or _find_host_wineserver_pid() <= 0:
+                self._log(f"Lingering host wineserver (PID {ws_pid}) exited cleanly.")
+                return
+            time.sleep(0.15)
+        self._log(f"Lingering host wineserver (PID {ws_pid}) still running after {timeout:.1f}s; continuing launch.")
+
     def _kill_process_tree(self, root_pid: int) -> None:
         if root_pid <= 0:
             return
@@ -1872,6 +2042,7 @@ class CriuGameSession:
             self.ipc_socket.unlink()
 
         proxy_env = self.bundle.start()
+        self._arm_steam_game_window_tagger()
         self._log(
             f"Started GameProxyBundle ({', '.join(sorted(self.bundle.proxies.keys()))}) "
             f"DISPLAY={proxy_env.get('DISPLAY', 'none')}"
@@ -1916,6 +2087,9 @@ class CriuGameSession:
                 env.pop("SDL_AUDIODRIVER", None)
         if extra_env:
             env.update(extra_env)
+
+        if detected_proton:
+            self._wait_for_lingering_host_wineserver(str(env.get("STEAM_COMPAT_DATA_PATH") or ""))
 
         # Strip Steam's Linux `gameoverlayrenderer.so` from `LD_PRELOAD` whenever Steam's Vulkan
         # overlay is disabled (`DISABLE_VK_LAYER_VALVE_steam_overlay_1=1` is set for CRIU safety).
@@ -2374,7 +2548,11 @@ class CriuGameSession:
                     self._log(f"Rollback THAW IPC warning on {fs.name}: {exc}")
             self._frozen_layer_sockets = []
             try:
-                show_windows(self.hidden_window_ids, display=self.upstream_display)
+                show_windows(
+                    self.hidden_window_ids,
+                    display=self.upstream_display,
+                    app_id=self._steam_app_id_int() or None,
+                )
             except Exception as exc:
                 self._log(f"Rollback show_windows warning: {exc}")
             self.hidden_window_ids = []
@@ -2813,6 +2991,7 @@ class CriuGameSession:
         proxy_env = sess.bundle.start(
             preferred_x11_display_num=int(pref_disp_num) if pref_disp_num is not None else None
         )
+        sess._arm_steam_game_window_tagger()
         sess._log(
             f"Cold-boot GameProxyBundle started ({', '.join(sorted(sess.bundle.proxies.keys()))}) "
             f"DISPLAY={proxy_env.get('DISPLAY', 'none')} (wanted :{pref_disp_num})"
@@ -2826,6 +3005,7 @@ class CriuGameSession:
             window_remap = sess.bundle.cold_reconnect_x11(
                 x11_state,
                 defer_map_windows=set(old_hidden),
+                steam_game_id=sess._steam_app_id_int(),
             )
             x11_prx_obj = sess.bundle.proxies.get("x11")
             toff = int(getattr(x11_prx_obj, "_time_offset", 0) or 0)
@@ -3349,6 +3529,7 @@ class CriuGameSession:
             display=self.upstream_display,
             wm_state_names=self.saved_wm_state_names or None,
             force_input_focus=was_cold_boot,
+            app_id=self._steam_app_id_int() or None,
         )
         self.hidden_window_ids = []
         self.saved_wm_state_names = {}
@@ -3448,36 +3629,79 @@ class CriuGameSession:
         )
 
     def terminate(self, store: Optional[SnapshotStore] = None, discard_slot: bool = False) -> None:
-        if self.state == "CLOSED":
-            return
-        self.state = "CLOSED"
-        self._stop_live_monitor()
-        self._cancel_bg_compress()
-        if discard_slot and store is not None and self.suspended_slot_id:
+        with self._terminate_lock:
+            if self.state == "CLOSED":
+                return
+            self.state = "CLOSED"
+            self._stop_live_monitor()
+            self._stop_steam_game_window_tagger()
+            self._cancel_bg_compress()
+            if discard_slot and store is not None and self.suspended_slot_id:
+                try:
+                    store.discard_slot(self.suspended_slot_id)
+                except OSError:
+                    pass
+                self.suspended_slot_id = None
+            # Preserve latest logs to BOTH persistent ~/.local/share/steam-quick-resume/logs/
+            # and /tmp with independent copyfile() calls so a /tmp permission/metadata error
+            # NEVER blocks saving session-*-game.log!
+            plog_dir: Optional[Path] = None
             try:
-                store.discard_slot(self.suspended_slot_id)
+                plog_dir = get_persistent_log_dir()
             except OSError:
-                pass
-            self.suspended_slot_id = None
-        # Preserve latest logs to BOTH /tmp and persistent ~/.local/share/steam-quick-resume/logs/
-        # so diagnostics survive unexpected crashes and hard reboots!
-        try:
-            plog_dir = get_persistent_log_dir()
+                plog_dir = None
             stamp = time.strftime("%Y%m%d-%H%M%S")
             if self.game_log.is_file():
-                shutil.copy2(self.game_log, Path("/tmp/sleepymachine-last-game.log"))
-                shutil.copy2(self.game_log, plog_dir / f"session-{self.app_id}-{stamp}-game.log")
+                # Surface fatal game.log tail errors directly in the session log for instant triage
+                try:
+                    tail = self.game_log.read_text(encoding="utf-8", errors="replace").splitlines()[-20:]
+                    err_lines = [
+                        ln.strip()
+                        for ln in tail
+                        if any(
+                            k in ln
+                            for k in (
+                                "X Error of failed request",
+                                "Major opcode of failed request",
+                                "Minor opcode of failed request",
+                                "Value in failed request",
+                                "Segmentation fault",
+                                "Assertion `",
+                            )
+                        )
+                    ]
+                    if err_lines:
+                        self._log("game.log fatal tail: " + " | ".join(err_lines[:6]))
+                except OSError:
+                    pass
+                if plog_dir is not None:
+                    try:
+                        shutil.copyfile(self.game_log, plog_dir / f"session-{self.app_id}-{stamp}-game.log")
+                    except OSError:
+                        pass
+                try:
+                    shutil.copyfile(self.game_log, Path("/tmp/sleepymachine-last-game.log"))
+                except OSError:
+                    pass
             wlog = self.session_dir / "wrapper.log"
             if wlog.is_file():
-                shutil.copy2(wlog, Path("/tmp/sleepymachine-last-wrapper.log"))
-                if self.persistent_log_path is None:
-                    shutil.copy2(wlog, plog_dir / f"session-{self.app_id}-{stamp}.log")
-            prune_old_logs(plog_dir, keep_latest=30)
-        except OSError:
-            pass
-        if self.pid > 0 and is_pid_alive(self.pid):
-            self._kill_process_tree(self.pid)
-        self.steam_proxy.stop()
-        self.bundle.stop_all()
-        if self.session_dir.exists():
-            shutil.rmtree(self.session_dir, ignore_errors=True)
+                if plog_dir is not None and self.persistent_log_path is None:
+                    try:
+                        shutil.copyfile(wlog, plog_dir / f"session-{self.app_id}-{stamp}.log")
+                    except OSError:
+                        pass
+                try:
+                    shutil.copyfile(wlog, Path("/tmp/sleepymachine-last-wrapper.log"))
+                except OSError:
+                    pass
+            if plog_dir is not None:
+                try:
+                    prune_old_logs(plog_dir, keep_latest=30)
+                except OSError:
+                    pass
+            if self.pid > 0 and is_pid_alive(self.pid):
+                self._kill_process_tree(self.pid)
+            self.steam_proxy.stop()
+            self.bundle.stop_all()
+            if self.session_dir.exists():
+                shutil.rmtree(self.session_dir, ignore_errors=True)

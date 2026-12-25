@@ -810,12 +810,65 @@ def get_window_wm_state_names(
         _close_display(x11, dpy, xauthority, old_xauth)
 
 
+def tag_windows_steam_game(
+    window_ids: Sequence[int],
+    app_id: int,
+    display: str = ":0",
+    xauthority: Optional[str] = None,
+) -> int:
+    """Stamp `STEAM_GAME = CARDINAL(app_id)` onto live X11 windows so Gamescope switches focus to them.
+
+    In SteamOS Gaming Mode, Gamescope keeps the Steam loading spinner on top until a game's
+    X11 window advertises `STEAM_GAME` with its Steam AppID. Valve's `gameoverlayrenderer.so`
+    normally stamps this inside its `XCreateWindow` hook; when SleepyMachine strips that
+    preload (to avoid AB-BA X11 locking deadlocks in UE5/Proton titles), stamping `STEAM_GAME`
+    out-of-band here provides identical Gamescope window matching with zero preload hooks.
+    """
+    app_id_int = int(app_id or 0)
+    if app_id_int <= 0:
+        return 0
+    deduped = _dedupe_win_ids(window_ids)
+    if not deduped:
+        return 0
+    x11, dpy, old_xauth = _open_display(display, xauthority)
+    if x11 is None or not dpy:
+        return 0
+    try:
+        atom_steam_game = x11.lib.XInternAtom(dpy, b"STEAM_GAME", 0)
+        if not atom_steam_game:
+            return 0
+        val = ctypes.c_ulong(app_id_int)
+        tagged = 0
+        for win_id in deduped:
+            attrs = _get_window_attrs(x11, dpy, win_id)
+            if attrs is None or attrs.c_class == _INPUT_ONLY:
+                continue
+            x11.last_error_code = 0
+            x11.lib.XChangeProperty(
+                dpy,
+                win_id,
+                atom_steam_game,
+                _XA_CARDINAL,
+                32,
+                _PROP_MODE_REPLACE,
+                ctypes.byref(val),
+                1,
+            )
+            x11.lib.XSync(dpy, 0)
+            if x11.last_error_code == 0:
+                tagged += 1
+        return tagged
+    finally:
+        _close_display(x11, dpy, xauthority, old_xauth)
+
+
 def show_windows(
     window_ids: Sequence[int],
     display: str = ":0",
     xauthority: Optional[str] = None,
     wm_state_names: Optional[Dict[int, Sequence[str]]] = None,
     force_input_focus: bool = False,
+    app_id: Optional[int] = None,
 ) -> int:
     """Re-map and raise live X11 windows (preserving _NET_WM_STATE_FULLSCREEN) and request EWMH focus."""
     deduped = _dedupe_win_ids(window_ids)
@@ -830,6 +883,8 @@ def show_windows(
         atom_active = x11.lib.XInternAtom(dpy, b"_NET_ACTIVE_WINDOW", 0)
         atom_wm_state = x11.lib.XInternAtom(dpy, b"_NET_WM_STATE", 0)
         atom_fullscreen = x11.lib.XInternAtom(dpy, b"_NET_WM_STATE_FULLSCREEN", 0)
+        app_id_int = int(app_id) if app_id is not None and str(app_id).isdigit() else 0
+        atom_steam_game = x11.lib.XInternAtom(dpy, b"STEAM_GAME", 0) if app_id_int > 0 else 0
         count = 0
         primary_win = 0
         primary_area = -1
@@ -838,6 +893,18 @@ def show_windows(
             if attrs is None or attrs.c_class == _INPUT_ONLY or (attrs.width <= 1 and attrs.height <= 1):
                 _SAVED_WM_STATES.pop(win_id, None)
                 continue
+            if atom_steam_game and app_id_int > 0:
+                sg_val = ctypes.c_ulong(app_id_int)
+                x11.lib.XChangeProperty(
+                    dpy,
+                    win_id,
+                    atom_steam_game,
+                    _XA_CARDINAL,
+                    32,
+                    _PROP_MODE_REPLACE,
+                    ctypes.byref(sg_val),
+                    1,
+                )
             saved_atoms = _SAVED_WM_STATES.pop(win_id, [])
             if not saved_atoms and wm_state_names and win_id in wm_state_names:
                 saved_atoms = [

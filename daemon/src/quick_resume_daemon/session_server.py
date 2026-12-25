@@ -210,6 +210,9 @@ class CriuSessionServer:
                 if not self._op_lock.locked():
                     if self.session.state == "CLOSED":
                         self.session._log("Session server stopping: session.state == CLOSED")
+                        # Wait for any in-flight terminate() on a worker thread to finish saving
+                        # session-*-game.log and cleaning up session_dir before exiting the process.
+                        self.session.terminate()
                         break
                     if self.session.state == "RUNNING" and self.session.pid > 0 and not is_pid_alive(self.session.pid):
                         self.session._log(f"Session server stopping: game host PID {self.session.pid} exited")
@@ -256,7 +259,7 @@ class CriuSessionServer:
             # Give in-flight TERMINATE/DISCARD/SUSPEND reply writers a brief moment to flush
             # before the server process exits (prevents "Empty response from SleepyMachine session").
             for t in list(active_workers):
-                t.join(timeout=0.5)
+                t.join(timeout=2.0)
             try:
                 srv.close()
             except OSError:

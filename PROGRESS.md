@@ -1,13 +1,44 @@
 # SleepyMachine — Session Progress & Pickup Guide
 
-**Last Updated:** 2026-12-25 05:38 CST  
+**Last Updated:** 2026-12-25 06:10 CST  
 **Repository:** `https://github.com/Daggenthal/SleepyMachine`  
 **Workspace:** `/home/deck/Documents/SleepyMachine`  
 **Target Hardware:** Valve Steam Machine (RADV NAVI33, 8 GiB VRAM + 16 GiB RAM, Micron 2500 512 GB NVMe, Linux 7.3.9-valve1, 4K `3840×2160` 240 Hz Wayland/KWin + Xwayland `:0` / Gamescope `:1`). Secondary target: Steam Deck (16 GiB unified APU + optional non-Express MicroSD).
 
 ---
 
-## Latest Update (2026-12-25 05:38 CST) — Fix 2nd Post-Reboot CRIU `SIGSEGV` (PID 13 Keepalive Handoff), Strip `gameoverlayrenderer.so` Preload, & Add `XLockDisplay` Ring Buffer
+## Latest Update (2026-12-25 06:10 CST) — Fix Gamescope `STEAM_GAME` Focus Tagging, Hide `MIT-SHM` Across `CLONE_NEWIPC`, Wait on Lingering `wineserver`, & Fix `terminate()` Log-Save Race
+
+### Root Causes Proven (from `SleepyMachine-Report-20261225-054905.txt`, `055246.txt`, & `/tmp/sleepymachine-sess-*/game.log`):
+- **Milestone verified:** Stripping `gameoverlayrenderer.so` completely eliminated the `RS:Dragonwilds` AB-BA X11 startup deadlock — both `05:46:37` and `05:51:45` booted in ~2s and ran smoothly at `60.2–60.3 fps` with full audio (`pulse=+1.58 MB/2s`).
+1. **Stuck on Steam Loading Spinner in Gaming Mode while Game Audio Played in Background:**
+   - Disassembly of `gameoverlayrenderer.so` (`XCreateWindow`) + `winex11.so` confirmed that `winex11.so` never sets the `STEAM_GAME` X11 property; only `gameoverlayrenderer.so`'s `XCreateWindow` hook stamps `STEAM_GAME = CARDINAL(app_id)`.
+   - Gamescope keeps the Steam loading spinner on top until a top-level X11 window advertises `STEAM_GAME = CARDINAL(app_id)`.
+2. **Repeatable `t=+4s` Crash on Reboot/Relaunch (`X Error of failed request: BadValue, Major opcode 130 (MIT-SHM), Minor opcode 3 (X_ShmPutImage), Value 0x300`):**
+   - Found verbatim in `/tmp/sleepymachine-sess-1374490-3792/game.log` and `4999/game.log`.
+   - Because CRIU games run inside `CLONE_NEWIPC`, `shmget()` allocates low SysV `shmid`s in the child IPC namespace while Xwayland resolves `X_ShmAttach(shmid)` in the host IPC namespace. Whenever a smaller host SHM segment shares that `shmid` (common right after boot/relaunch), `X_ShmAttach` silently attaches the wrong host segment and `X_ShmPutImage` aborts the game with `BadValue (0x300)`.
+   - Additionally, Steam's pre-launch Proton helper (`ntsync: up and running.`) lingered for 3s right before `sleepymachine-wrap` launched with `PROTON_NO_NTSYNC=1`.
+3. **Missing `session-*-game.log` & Leaked `/tmp/sleepymachine-sess-*` on Early Exit:**
+   - `CriuSessionServer._status_payload()` (on a daemon worker thread) and `serve_forever()` (on the main thread) raced into `CriuGameSession.terminate()`: the main thread saw `state == "CLOSED"` immediately and exited the process while the worker thread was still finishing `_stop_live_monitor()` before copying `game.log` and removing `session_dir`.
+
+### Fixes Implemented & Verified:
+1. **Out-of-Band `STEAM_GAME = CARDINAL(app_id)` Tagging (`x11_window.py`, `x11_protocol.py`, `wayland_proxy.py`, `criu_session.py`):**
+   - Added `tag_windows_steam_game()` and optional `app_id` stamping inside `show_windows()` BEFORE `XMapRaised`.
+   - Added `X11ProtocolProxy.set_window_callback()` firing outside `self._lock` on top-level non-InputOnly `CreateWindow`/`MapWindow`/`MapSubwindows`, plus `steam_game_id` property replay inside `cold_reconnect_from_state()`.
+   - Wired a non-blocking `SteamGameTag` worker + `_live_monitor_loop` catch-all in `CriuGameSession` so Gamescope immediately switches focus on launch, warm resume, and cold-boot resume with zero `gameoverlayrenderer.so` preload.
+2. **Mask `MIT-SHM` in `X11ProtocolProxy` (`x11_protocol.py`):**
+   - Masked `QueryExtension("MIT-SHM")` replies as `present=0` (overridable via `SQR_KEEP_MIT_SHM=1`) in both observation mode (preserving split/coalesced Unix stream framing) and cold-boot translating mode, cleanly eliminating cross-`CLONE_NEWIPC` `X_ShmPutImage` `BadValue` crashes with zero Vulkan/DXVK/VKD3D performance impact.
+3. **Lingering Host `wineserver` Wait + Serialized `terminate()` Log Saving (`criu_session.py`, `session_server.py`):**
+   - Added `_wait_for_lingering_host_wineserver()` (up to 5s, ~1ms no-op when none exists) before Proton launches.
+   - Serialized `CriuGameSession.terminate()` with `_terminate_lock`, replaced `shutil.copy2` with isolated `shutil.copyfile` calls (saving persistent `session-*-game.log` first), surfaced fatal `game.log` error lines into the session log, and made `CriuSessionServer.serve_forever()` wait for in-flight `terminate()` completion before exiting.
+4. **Verification:**
+   - Live-verified against the real Xwayland server (`MIT-SHM=0`, `DRI3=1`, `STEAM_GAME(CARDINAL)=[1374490]` automatically stamped on `XCreateSimpleWindow`).
+   - Added regression tests `test_x11_proxy_hides_mit_shm_and_tags_steam_game_windows` and `test_terminate_serializes_concurrent_callers_and_saves_game_log_independently`; full suite passed (**101 tests, OK**, 1 sandbox-only skip).
+   - Rebuilt `dist/SleepyMachine-decky.zip`.
+
+---
+
+## Earlier Update (2026-12-25 05:38 CST) — Fix 2nd Post-Reboot CRIU `SIGSEGV` (PID 13 Keepalive Handoff), Strip `gameoverlayrenderer.so` Preload, & Add `XLockDisplay` Ring Buffer
 
 ### Root Causes Proven (from `SleepyMachine-Report-20261225-050415.txt` + CRIU logs):
 - **Milestone verified:** `RS:Dragonwilds` (`1374490`) suspended & resumed twice in Gaming Mode AND survived a full system reboot (`RESUME COMPLETE: total=4317ms 1st_frame=4490ms`, running at `59.7 fps`).
